@@ -305,11 +305,11 @@ backward-compatible stages.
   host-scoped controller first pauses dedicated setups, then additively admits one more probe per
   healthy window; renewed congestion immediately returns the rate to zero. Stable queues do not
   activate it, and only sustained successful probes under traffic remove the limit (idle time does
-  not count as recovery). Every client IP gets its own group, generation, encryption key, and
-  marked IPsec associations. A standard group seeds a VNI-filtered carrier; multiplexed groups are
-  assigned to the least-loaded live carrier, so both paths use the same dataplane and UDP 4791.
-  Packet metadata and endpoint maps preserve per-client isolation. Same-host groups use the same
-  isolation policy with direct eBPF redirection and no VXLAN hairpin.
+  not count as recovery). Every client IP gets its own group, generation, and encryption key.
+  Across hosts each group has marked IPsec associations. A standard group creates a VNI-filtered
+  VXLAN carrier on UDP 4791. Multiplexed groups use the least-loaded live carrier. On one host,
+  each group encrypts traffic with MACsec over a shared veth pair. The receiving policy accepts
+  decrypted packets only on that group's MACsec interface.
 - `backends = ["peer-a", "peer-b"]` lists services this service may trigger. A peer with a nonzero
   `port` uses that port as its trigger; a declared portless peer remains saved but installs no
   trigger. A service may include itself; same-replica traffic remains a normal backend session.
@@ -487,6 +487,12 @@ Backend and egress VXLAN edges create dedicated interfaces on UDP 47890.
 Encrypted ingress uses VNI-filtered group carriers on UDP 4791; each carrier can host multiple
 independently keyed client groups. Both ports are separate from Docker Swarm's UDP 4789. Egress
 policy rules use priorities 1000–1015 and protocol 242; reserve these for Nullnet.
+For a registered Docker task on the gateway node, encrypted IPv4 TCP/UDP egress uses a
+task-local OUTPUT hook. It holds the first external packet until the MACsec path is ready.
+Reserve queue 240, packet mark `0x4e6e0001`, conntrack mark bit `0x40000000`,
+routing table 51441 and chain `NN_TASK_EGRESS`
+inside those task namespaces. The hook remains while the task is registered. The route
+through the encrypted interface disappears when its egress network is retired.
 Reserve TC blocks 7801–7832 and interface names `nn-tc-0` through `nn-tc-15`
 for Nullnet's shared classifiers. These down dummy interfaces carry no traffic. Startup removes
 stale holders using their reserved name, group, and device type before rebuilding the classifiers.

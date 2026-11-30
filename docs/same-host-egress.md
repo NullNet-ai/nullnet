@@ -1,5 +1,29 @@
 # Same-host egress
 
+Encrypted VXLAN now attaches the initiator endpoint to the registered task. Its OUTPUT
+queue holds the first external TCP or UDP packet until both ends are ready, then a marked
+route sends it over MACsec. Task-side masquerading gives the gateway an overlay address
+for the reply. The gateway applies the existing policy and tracks the decrypted flow.
+The direct-routing design below documents the unencrypted path and its original motivation.
+
+## Encrypted egress recovery
+
+A TCP connection established before task registration stopped echoing after the old OUTPUT
+hook was installed. Four packets hit the mark rule and none entered the NEW-flow queue.
+The revised hook records admission on the connection when a marked packet leaves on the
+edge interface. In the Linux namespace check, the open socket kept its original source
+address and new sockets used the edge address.
+
+Stopping the queue listener with an active edge previously removed the usable default route
+from table 51441 during reconciliation. With listener rebinding, the route table stayed
+identical, the open edge connection continued and a new connection succeeded. Removing
+the registration then removed the task hook.
+
+The November 30 two-node lab traffic run passed all 23 checks in 325 seconds with ten
+services and fourteen tasks. Both endpoints recorded MACsec traffic in both directions on
+six egress paths. The run closed fourteen distinct egress network IDs and passed the
+component restart, task replacement and final teardown checks.
+
 ## Reproduction
 
 Tested on Linux hosts 192.168.1.103 and 192.168.1.104, based on main
