@@ -1,0 +1,114 @@
+name: Nullnet traffic checks
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.NULLNET_LAB_READ_TOKEN || github.token }}
+          repository: NullNet-ai/nullnet-lab
+          ref: main
+          persist-credentials: false
+      - name: Record selected revisions
+        run: |
+          echo "Nullnet commit: \`$GITHUB_SHA\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Lab commit: \`$(git rev-parse HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/lab-preset
+        with:
+          ref: ${{ github.sha }}
+      - name: Deploy selected commit and prepare Swarm workload
+        id: start
+        run: |
+          python3 scripts/hosted-report.py start run
+          python3 scripts/hosted-report.py ready
+      - name: Readiness
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'setup'
+      - name: Clean start
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'baseline'
+      - name: Adaptive recovery
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'adaptive'
+      - name: Manager client restart
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'restart_manager'
+      - name: Proxy restart
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'restart_proxy'
+      - name: Multiplexed ingress
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'multiplexed'
+      - name: Server restart
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'restart_server'
+      - name: Worker client restart
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'restart_worker'
+      - name: Deployment restart
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'restart_deploy'
+      - name: Same-host probes
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'local'
+      - name: Cross-host probes
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'remote'
+      - name: Cross-host ESP
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'encryption'
+      - name: Replica selection
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'replicas'
+      - name: Backend MACsec
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'macsec'
+      - name: Ingress MACsec
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'ingress_macsec'
+      - name: Egress MACsec
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'egress_macsec'
+      - name: Cross-host VXLAN
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'vxlan'
+      - name: Nullnet sessions
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'sessions'
+      - name: Idle recovery
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'teardown'
+      - name: Ingress teardown
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'closed_ingress'
+      - name: Backend teardown
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'closed_backend'
+      - name: Egress teardown
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'closed_egress'
+      - name: Swarm task replacement
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: python3 scripts/hosted-report.py check 'task_replacement'
+      - name: Record final result
+        if: ${{ !cancelled() }}
+        run: |
+          if test -s "$RUNNER_TEMP/nullnet-e2e-run"; then
+            python3 scripts/hosted-report.py summary
+          else
+            echo "**FAIL** · Setup failed before the suite started. See the first failed step." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: traffic-checks-report
+          path: lab-result.json
+          if-no-files-found: ignore
+      - name: Stop workload VMs
+        if: always()
+        run: if test -f scripts/hosted-nodes.sh; then bash scripts/hosted-nodes.sh stop; fi
