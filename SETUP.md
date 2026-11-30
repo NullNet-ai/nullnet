@@ -489,7 +489,8 @@ independently keyed client groups. Both ports are separate from Docker Swarm's U
 policy rules use priorities 1000–1015 and protocol 242; reserve these for Nullnet.
 For a registered Docker task on the gateway node, encrypted IPv4 TCP/UDP egress uses a
 task-local OUTPUT hook. It holds the first external packet until the MACsec path is ready.
-Reserve queue 240, mark `0x4e6e0001`, routing table 51441 and chain `NN_TASK_EGRESS`
+Reserve queue 240, packet mark `0x4e6e0001`, conntrack mark bit `0x40000000`,
+routing table 51441 and chain `NN_TASK_EGRESS`
 inside those task namespaces. The hook remains while the task is registered. The route
 through the encrypted interface disappears when its egress network is retired.
 Reserve TC blocks 7801–7832 and interface names `nn-tc-0` through `nn-tc-15`

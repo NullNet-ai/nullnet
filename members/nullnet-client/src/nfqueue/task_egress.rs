@@ -16,6 +16,7 @@ use tokio::{
 };
 
 const MARK: u32 = 0x4e6e0001;
+const CONNECTION_BIT: &str = "0x40000000";
 const QUEUE: u16 = 240;
 const TABLE: &str = "51441";
 const CHAIN: &str = "NN_TASK_EGRESS";
@@ -78,6 +79,19 @@ async fn hooks(ns: &EndpointNamespace, ports: Option<&[u16]>) -> io::Result<()> 
         "-j",
         "MASQUERADE",
     ];
+    // POSTROUTING sees the mark returned by an accepting queue verdict.
+    let admitted = [
+        "-m",
+        "mark",
+        "--mark",
+        &mark,
+        "-o",
+        "ns_+",
+        "-j",
+        "CONNMARK",
+        "--or-mark",
+        CONNECTION_BIT,
+    ];
     let output = ["-m", "conntrack", "--ctdir", "ORIGINAL", "-j", CHAIN];
     let exists = command(ns, &["iptables", "-w", "-t", "mangle", "-S", CHAIN])
         .await?
@@ -92,6 +106,9 @@ async fn hooks(ns: &EndpointNamespace, ports: Option<&[u16]>) -> io::Result<()> 
             checked(ns, &["iptables", "-w", "-t", "mangle", "-N", CHAIN]).await?;
         }
         let mut rules = format!("*mangle\n-F {CHAIN}\n");
+        rules.push_str(&format!(
+            "-A {CHAIN} -m connmark --mark {CONNECTION_BIT}/{CONNECTION_BIT} -j MARK --set-mark {mark}\n"
+        ));
         for cidr in INTERNAL_RANGES {
             rules.push_str(&format!("-A {CHAIN} -d {cidr} -j RETURN\n"));
         }
@@ -101,7 +118,7 @@ async fn hooks(ns: &EndpointNamespace, ports: Option<&[u16]>) -> io::Result<()> 
                     "-A {CHAIN} -p {protocol} --dport {port} -j RETURN\n"
                 ));
             }
-            rules.push_str(&format!("-A {CHAIN} -p {protocol} -m conntrack --ctstate NEW -j NFQUEUE --queue-num {QUEUE}\n-A {CHAIN} -p {protocol} -j MARK --set-mark {mark}\n"));
+            rules.push_str(&format!("-A {CHAIN} -p {protocol} -m conntrack --ctstate NEW -j NFQUEUE --queue-num {QUEUE}\n"));
         }
         rules.push_str("COMMIT\n");
         let path = format!(
@@ -154,10 +171,12 @@ async fn hooks(ns: &EndpointNamespace, ports: Option<&[u16]>) -> io::Result<()> 
         checked(ns, &rule).await?;
     }
     if add {
+        jump(ns, "mangle", "POSTROUTING", &admitted, true).await?;
         jump(ns, "nat", "POSTROUTING", &nat, true).await?;
         jump(ns, "mangle", "OUTPUT", &output, true).await
     } else {
         jump(ns, "mangle", "OUTPUT", &output, false).await?;
+        jump(ns, "mangle", "POSTROUTING", &admitted, false).await?;
         jump(ns, "nat", "POSTROUTING", &nat, false).await?;
         checked(ns, &["iptables", "-w", "-t", "mangle", "-F", CHAIN]).await?;
         checked(ns, &["iptables", "-w", "-t", "mangle", "-X", CHAIN]).await?;
@@ -240,7 +259,7 @@ impl TaskQueues {
         self.inspected.retain(|inode| live.contains(inode));
         let mut retired = Vec::new();
         for (name, task) in &self.tasks {
-            if !names.contains(name) || task.ns.exited()? || task.listener.is_finished() {
+            if !names.contains(name) || task.ns.exited()? {
                 retired.push(name.clone());
             }
         }
@@ -260,6 +279,18 @@ impl TaskQueues {
                 .collect();
             ports.sort_unstable();
             if let Some(task) = self.tasks.get_mut(name) {
+                if task.listener.is_finished() {
+                    match Task::bind(&task.ns) {
+                        Ok(queue) => {
+                            task.listener =
+                                tokio::spawn(serve(queue, self.ctx.clone(), name.clone()));
+                        }
+                        Err(error) => {
+                            errors.push(format!("{name}: {error}"));
+                            continue;
+                        }
+                    }
+                }
                 if task.ports != ports {
                     match hooks(&task.ns, Some(&ports)).await {
                         Ok(()) => task.ports = ports,
@@ -301,6 +332,20 @@ impl Task {
         name: String,
         ports: Vec<u16>,
     ) -> io::Result<Self> {
+        let queue = Self::bind(&ns)?;
+        if let Err(e) = hooks(&ns, Some(&ports)).await {
+            hooks(&ns, None).await?;
+            return Err(e);
+        }
+        let listener = tokio::spawn(serve(queue, ctx, name));
+        Ok(Self {
+            ns,
+            listener,
+            ports,
+        })
+    }
+
+    fn bind(ns: &EndpointNamespace) -> io::Result<AsyncFd<Queue>> {
         let file = ns.file.try_clone()?;
         let queue = std::thread::spawn(move || -> io::Result<Queue> {
             if unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
@@ -315,17 +360,7 @@ impl Task {
         .join()
         .map_err(|_| io::Error::other("task queue thread panicked"))??;
         // Queue owns this descriptor and never replaces it while registered.
-        let queue = unsafe { AsyncFd::register(queue) }.map_err(io::Error::from)?;
-        if let Err(e) = hooks(&ns, Some(&ports)).await {
-            hooks(&ns, None).await?;
-            return Err(e);
-        }
-        let listener = tokio::spawn(serve(queue, ctx, name));
-        Ok(Self {
-            ns,
-            listener,
-            ports,
-        })
+        unsafe { AsyncFd::register(queue) }.map_err(io::Error::from)
     }
 }
 
