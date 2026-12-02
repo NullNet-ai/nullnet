@@ -34,11 +34,11 @@ mod users;
 pub(crate) use certs::CertRepository;
 pub(crate) use events::{EventInsert, EventRepository};
 pub(crate) use login_attempts::LoginAttemptRepository;
-pub(crate) use models::NewSessionRow;
 /// Only the session-history tests read rows back as a typed struct; production
 /// code goes through `SessionStore`, which hands out `SessionRecordJson`.
 #[cfg(test)]
 pub(crate) use models::SessionRow;
+pub(crate) use models::{EventRow, NewSessionRow};
 pub(crate) use models::{RouteRow, ServiceRow, ServiceTriggerRow};
 pub(crate) use observations::{ObservationRepository, ObservationRow, ObservedEdge};
 pub(crate) use refresh_tokens::RefreshTokenRepository;
@@ -66,6 +66,7 @@ type AsyncSqlite = SyncConnectionWrapper<SqliteConnection>;
 /// [`CertRepository`]/[`StackRepository`] instances for typed access.
 #[derive(Clone)]
 pub(crate) struct Db {
+    pub(crate) email_alert_commits: Option<tokio::sync::watch::Sender<()>>,
     conn: Arc<Mutex<AsyncSqlite>>,
 }
 
@@ -110,7 +111,10 @@ impl Db {
             .handle_err(location!())?;
 
         let conn = Arc::new(Mutex::new(conn));
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            email_alert_commits: None,
+        })
     }
 
     pub(crate) fn certs(&self) -> CertRepository {

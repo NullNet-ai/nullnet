@@ -16,6 +16,7 @@ mod certs;
 mod congestion;
 mod crypto;
 mod db;
+mod email_alerts;
 mod env;
 mod events;
 mod geo;
@@ -78,7 +79,7 @@ async fn main() -> Result<(), Error> {
     // automatically before anything else starts.
     let database_url =
         std::env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_DATABASE_URL.to_string());
-    let db = db::Db::open(&database_url).await?;
+    let mut db = db::Db::open(&database_url).await?;
     // Create the first admin account if none exists yet. Defaults to
     // 'admin'/'admin' when the bootstrap env vars aren't set, so a fresh
     // deployment is never locked out of its own admin UI — but that's a
@@ -121,6 +122,7 @@ async fn main() -> Result<(), Error> {
         .tls_config(tls_config)
         .handle_err(location!())?;
 
+    db.email_alert_commits = email_alerts::start(db.events(), &database_url).await;
     let nullnet = init_nullnet(db.clone()).await?;
     let certificates = nullnet.certificates();
     let app_state = http_server::AppState {
