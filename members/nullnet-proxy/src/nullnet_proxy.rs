@@ -50,8 +50,7 @@ impl NullnetProxy {
 
     /// Resolve the upstream for a proxy request.
     ///
-    /// `Err(UpstreamError::UnknownService)` means the control plane has never
-    /// heard of the name — callers log that rather than raising an event.
+    /// Names without a configured ingress entry point return `UnknownService`.
     pub async fn get_or_add_upstream(
         &self,
         proxy_req: ProxyRequest,
@@ -68,6 +67,7 @@ impl NullnetProxy {
         let response = match self.server.proxy(proxy_req).await {
             Ok(r) => r,
             Err(ProxyLookupError::UnknownService) => return Err(UpstreamError::UnknownService),
+            Err(ProxyLookupError::Reported(msg)) => return Err(UpstreamError::Reported(msg)),
             Err(ProxyLookupError::Failed(msg)) => return Err(UpstreamError::Failed(msg)),
         };
 
@@ -93,7 +93,7 @@ impl NullnetProxy {
                         .await;
                 });
             })
-            .map_err(|e| UpstreamError::Failed(format!("{e:?}")))?;
+            .map_err(|e| UpstreamError::Reported(format!("{e:?}")))?;
         let host_port =
             u16::try_from(response.port).map_err(|e| UpstreamError::Failed(format!("{e:?}")))?;
         let upstream = SocketAddr::new(veth_ip, host_port);
@@ -107,8 +107,9 @@ impl NullnetProxy {
 
 /// Why resolving an upstream failed.
 pub enum UpstreamError {
-    /// The control plane has no such service. Routine — logged, never evented.
+    /// The requested name has no configured ingress entry point.
     UnknownService,
+    Reported(String),
     Failed(String),
 }
 

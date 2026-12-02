@@ -140,10 +140,14 @@ async fn handle_datagram(
         // A name no stack declares — a probe or a stale alias. Logged, not
         // evented: only a name that is ours failing to resolve is an error.
         Err(UpstreamError::UnknownService) => {
-            eprintln!(
+            routine_log!(
                 "[udp] ignoring request for unknown service '{}' (client {src})",
                 entry.service_name
             );
+            return;
+        }
+        Err(UpstreamError::Reported(_reason)) => {
+            routine_log!("upstream lookup: {_reason}");
             return;
         }
         Err(UpstreamError::Failed(error_message)) => {
@@ -176,29 +180,36 @@ async fn handle_datagram(
         src.ip().to_string(),
     );
 
-    let upstream_socket = match UdpSocket::bind(("0.0.0.0", 0)).await {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[udp] failed to open upstream socket for {src}: {e}");
+    let socket = async {
+        let socket = UdpSocket::bind(("0.0.0.0", 0))
+            .await
+            .map_err(|e| format!("bind: {e}"))?;
+        socket
+            .connect(upstream_addr)
+            .await
+            .map_err(|e| format!("connect: {e}"))?;
+        Ok::<_, String>(socket)
+    }
+    .await;
+    let upstream_socket = match socket {
+        Ok(socket) => socket,
+        Err(error_message) => {
+            eprintln!("[udp] upstream {upstream_addr} failed (client {src}): {error_message}");
+            let _ = proxy
+                .server
+                .report_event(AgentEvent {
+                    event: Some(AgentEventKind::UdpUpstreamConnectFailed(
+                        AgentUdpUpstreamConnectFailed {
+                            service_name: entry.service_name,
+                            client_ip: src.ip().to_string(),
+                            error_message,
+                        },
+                    )),
+                })
+                .await;
             return;
         }
     };
-    if let Err(e) = upstream_socket.connect(upstream_addr).await {
-        eprintln!("[udp] connect to upstream {upstream_addr} failed (client {src}): {e}");
-        let _ = proxy
-            .server
-            .report_event(AgentEvent {
-                event: Some(AgentEventKind::UdpUpstreamConnectFailed(
-                    AgentUdpUpstreamConnectFailed {
-                        service_name: entry.service_name,
-                        client_ip: src.ip().to_string(),
-                        error_message: e.to_string(),
-                    },
-                )),
-            })
-            .await;
-        return;
-    }
     let upstream_socket = Arc::new(upstream_socket);
 
     let relay_socket = listen_socket.clone();

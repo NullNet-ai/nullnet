@@ -256,7 +256,10 @@ async fn decide_verdict(
                         Verdict::Drop
                     }
                 },
-                Ok(Err(e)) => {
+                Ok(Err(nullnet_grpc_lib::TriggerFailure::Reported)) => {
+                    after_failed_trigger(ctx, container, dst_port, &notify)
+                }
+                Ok(Err(nullnet_grpc_lib::TriggerFailure::Other(e))) => {
                     eprintln!(
                         "[nfqueue] backend_trigger '{service}' port {dst_port} container {container}: {e}"
                     );

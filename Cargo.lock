@@ -2772,6 +2772,7 @@ dependencies = [
 name = "nullnet-grpc-lib"
 version = "0.1.0"
 dependencies = [
+ "lru",
  "prost",
  "tokio",
  "tokio-rustls",
@@ -2853,6 +2854,7 @@ dependencies = [
  "ipnetwork",
  "jsonwebtoken",
  "libsqlite3-sys",
+ "lru",
  "mime_guess",
  "notify",
  "nullnet-grpc-lib",

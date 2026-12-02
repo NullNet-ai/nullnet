@@ -1,9 +1,13 @@
 use crate::nullnet_proxy::{ConnectionGuard, NullnetProxy, UpstreamError};
 use crate::port_mappings::MappingEntry;
+use nullnet_grpc_lib::FailureReports;
 use nullnet_grpc_lib::nullnet_grpc::{
     AgentEvent, AgentTcpListenerBindFailed, AgentTcpUpstreamConnectFailed,
     AgentUpstreamLookupFailed, ProxyRequest, agent_event::Event as AgentEventKind,
 };
+use std::{io::ErrorKind, sync::LazyLock, time::Instant};
+static DIAL_FAILURES: LazyLock<FailureReports<(String, ErrorKind)>> =
+    LazyLock::new(FailureReports::default);
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -102,13 +106,15 @@ async fn handle_connection(
             );
             u
         }
-        // A name no stack declares — a probe or a stale alias. Logged, not
-        // evented: only a name that is ours failing to resolve is an error.
         Err(UpstreamError::UnknownService) => {
-            eprintln!(
+            routine_log!(
                 "[tcp] ignoring request for unknown service '{}' (client {client_addr})",
                 entry.service_name
             );
+            return;
+        }
+        Err(UpstreamError::Reported(_reason)) => {
+            routine_log!("upstream lookup: {_reason}");
             return;
         }
         Err(UpstreamError::Failed(error_message)) => {
@@ -147,6 +153,10 @@ async fn handle_connection(
             s
         }
         Err(e) => {
+            if !DIAL_FAILURES.should_report((entry.service_name.clone(), e.kind()), Instant::now())
+            {
+                return;
+            }
             eprintln!("[tcp] dial upstream {upstream} failed (client {client_addr}): {e}");
             let _ = proxy
                 .server
@@ -155,7 +165,7 @@ async fn handle_connection(
                         AgentTcpUpstreamConnectFailed {
                             service_name: entry.service_name,
                             client_ip,
-                            error_message: e.to_string(),
+                            error_message: format!("{upstream}: {e}"),
                         },
                     )),
                 })
@@ -173,5 +183,25 @@ async fn handle_connection(
         Err(e) => {
             eprintln!("[tcp] {client_addr} ↔ {upstream} relay error: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dial_failures_are_limited_per_service_and_cause() {
+        let reports = FailureReports::default();
+        let now = Instant::now();
+        assert!(reports.should_report(("api", ErrorKind::ConnectionRefused), now));
+        for _ in 0..500 {
+            assert!(!reports.should_report(("api", ErrorKind::ConnectionRefused), now));
+        }
+        assert!(reports.should_report(("api", ErrorKind::TimedOut), now));
+        assert!(reports.should_report(("web", ErrorKind::ConnectionRefused), now));
+        assert!(reports.should_report(
+            ("api", ErrorKind::ConnectionRefused),
+            now + std::time::Duration::from_secs(60)
+        ));
     }
 }
