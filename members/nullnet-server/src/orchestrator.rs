@@ -3,9 +3,10 @@ use crate::events::{Event, EventStore};
 use crate::geo::{GeoCache, GeoInfo};
 use crate::net::{EgressRole, NetExt};
 use crate::net_id_pool::{ConflictSet, NetIdAllocationError, NetIdPool, generate_key};
-use crate::nullnet_grpc_impl::EDGE_CLAIM_TIMEOUT;
+use crate::nullnet_grpc_impl::{EDGE_CLAIM_TIMEOUT, RoutingFailure};
 use crate::services::changes::{apply_changes, detect_node_disconnect_changes};
 use crate::services::input::StackMap;
+use crate::services::service_info::ServiceInfo;
 use crate::sessions::SessionStore;
 use nullnet_grpc_lib::nullnet_grpc::{
     ContainerResume, ContainerSuspend, EgressPolicyChanged, GroupTransport, MsgId, Net, NetMessage,
@@ -315,15 +316,13 @@ impl Orchestrator {
         drop(clients);
 
         eprintln!("Control channel from '{client_ip}' closed");
-        self.events
-            .emit(Event::node_disconnected(client_ip.to_string()))
-            .await;
         self.apply_node_disconnect(client_ip, services).await;
         drop(lifecycle_guard);
     }
 
     async fn apply_node_disconnect(&self, client_ip: IpAddr, services: &Arc<RwLock<StackMap>>) {
         self.route_conflicts.write().unwrap().remove(&client_ip);
+        let mut unavailable = Vec::new();
         // A disconnected node may host replicas in multiple stacks; apply
         // the per-stack disconnect logic to each.
         let mut services_guard = services.write().await;
@@ -333,8 +332,31 @@ impl Orchestrator {
                 continue;
             };
             let changes = detect_node_disconnect_changes(stack_map, client_ip);
+            let affected: Vec<_> = changes
+                .iter()
+                .filter_map(|change| {
+                    if let crate::services::changes::ServiceChange::ReplicasRemoved {
+                        name, ..
+                    } = change
+                    {
+                        Some(name.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             apply_changes(changes, stack_map, None, self, &stack).await;
+            for name in affected {
+                if let Some(ServiceInfo::Unregistered(info)) = stack_map.get_mut(&name) {
+                    info.outage_reported = true;
+                    unavailable.push(format!("{stack}/{name}"));
+                }
+            }
         }
+        unavailable.sort_unstable();
+        self.events
+            .emit(Event::node_disconnected(client_ip.to_string(), unavailable))
+            .await;
         drop(services_guard);
 
         // Tear down egress edges anchored on the disconnected node, whether it
@@ -354,7 +376,7 @@ impl Orchestrator {
         initiator_ip: IpAddr,
         initiator_docker: Option<String>,
         proxy_ip: IpAddr,
-    ) -> Result<bool, Error> {
+    ) -> Result<bool, RoutingFailure> {
         let key = (initiator_ip, initiator_docker.clone());
         let generation = Uuid::new_v4();
         // Set when this call reclaimed a stranded reservation; emitted after the
@@ -423,32 +445,14 @@ impl Orchestrator {
             Err(error) => {
                 self.remove_egress_edges(|k, e| k == &key && e.generation == generation)
                     .await;
-                match error {
-                    NetIdAllocationError::Exhausted => {
-                        self.events
-                            .emit(Event::net_id_pool_exhausted(
-                                service.to_string(),
-                                initiator_ip.to_string(),
-                            ))
-                            .await;
-                        return Err("NET ID pool exhausted").handle_err(location!());
-                    }
-                    NetIdAllocationError::RouteConflicts => {
-                        self.events
-                            .emit(Event::net_id_route_conflicts(
-                                service.to_string(),
-                                initiator_ip.to_string(),
-                                proxy_ip.to_string(),
-                            ))
-                            .await;
-                        return Err("No NET ID is compatible with endpoint routes")
-                            .handle_err(location!());
-                    }
-                    NetIdAllocationError::ConflictDataUnavailable => {
-                        return Err("Endpoint route conflict data is unavailable")
-                            .handle_err(location!());
-                    }
+                if let Some(reason) = self
+                    .events
+                    .allocation_failure(error, service, initiator_ip, proxy_ip)
+                    .await
+                {
+                    return Err(RoutingFailure::Reported(reason));
                 }
+                Err("Endpoint route conflict data is unavailable").handle_err(location!())?
             }
         };
 
@@ -499,13 +503,15 @@ impl Orchestrator {
             || !self.send_net_ready(initiator_ip, net_id).await
         {
             self.events
-                .emit(Event::setup_timeout(net_id, service.to_string()))
+                .emit(Event::edge_setup_unconfirmed(net_id, service.to_string()))
                 .await;
             self.send_net_teardown(initiator_ip, initiator_docker, proxy_ip, None, net_id)
                 .await;
             self.remove_egress_edges(|k, e| k == &key && e.generation == generation)
                 .await;
-            return Err("egress edge NET setup failed").handle_err(location!());
+            return Err(RoutingFailure::Reported(
+                "Egress endpoint setup or activation was not confirmed",
+            ));
         }
 
         // Promote the reservation to a live edge with its allocated net_id.
@@ -2144,7 +2150,7 @@ mod egress_liveness_tests {
         assert!(build.await.unwrap().is_err());
         assert!(
             std::iter::from_fn(|| events.try_recv().ok())
-                .any(|event| matches!(event, Event::SetupTimeout { .. }))
+                .any(|event| matches!(event, Event::EdgeSetupUnconfirmed { .. }))
         );
         assert!(
             orch.egress_edges.read().await.contains_key(&key),

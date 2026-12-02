@@ -551,14 +551,6 @@ pub(crate) async fn apply_changes(
                 };
 
                 if is_last {
-                    orchestrator
-                        .events
-                        .emit(Event::all_replicas_removed(
-                            name.clone(),
-                            stack.to_string(),
-                            ip.to_string(),
-                        ))
-                        .await;
                     // Last replica gone — config-based cascade to transitive dependents
                     teardown_invalidated_service(&name, true, services, orchestrator).await;
                 } else {

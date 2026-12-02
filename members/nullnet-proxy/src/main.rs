@@ -362,13 +362,16 @@ impl ProxyHttp for NullnetProxy {
             // These can only ever fail — log them, but keep them out of the
             // event buffer that real errors have to share.
             Err(UpstreamError::UnknownService) => {
-                eprintln!(
+                routine_log!(
                     "Ignoring proxy request for unknown service '{url}' (client {client_ip})"
                 );
                 return Err(Error::explain(
                     ErrorType::BindError,
                     "Failed to retrieve upstream",
                 ));
+            }
+            Err(UpstreamError::Reported(reason)) => {
+                return Err(Error::explain(ErrorType::BindError, reason));
             }
             Err(UpstreamError::Failed(error_message)) => {
                 let server = self.server.clone();

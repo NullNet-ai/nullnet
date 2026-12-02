@@ -1287,14 +1287,24 @@ async fn backend_trigger_disambiguates_colocated_replica_by_container() {
 async fn backend_trigger_unknown_container_errors_without_ip_fallback() {
     let server = backend_disambiguation_setup().await;
 
-    let result = server
-        .handle_backend_trigger("A", 5555, ip(1, 1, 1, 1), Some("ghost"))
-        .await;
-
-    assert!(
-        result.is_err(),
-        "a container that matches no replica must not silently fall back to IP-only"
-    );
+    let mut rx = server.orchestrator().events.subscribe();
+    for _ in 0..2 {
+        let result = server
+            .handle_backend_trigger("A", 5555, ip(1, 1, 1, 1), Some("ghost"))
+            .await;
+        assert!(matches!(
+            result,
+            Err(crate::nullnet_grpc_impl::RoutingFailure::Reported(_))
+        ));
+    }
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(crate::events::Event::ReplicaUnregistered {
+            persistent: false,
+            ..
+        })
+    ));
+    assert!(rx.try_recv().is_err());
     assert_net_ids_in_use(&server, 0).await;
 }
 
@@ -2202,7 +2212,12 @@ async fn trigger_atomic_backend_owner_removed_during_setup_unwinds() {
         .await
         .unwrap();
     gate.add_permits(64);
-    let _ = build.await.unwrap();
+    assert!(matches!(
+        build.await.unwrap(),
+        Err(crate::nullnet_grpc_impl::RoutingFailure::Reported(
+            "No registered replica matches the trigger sender"
+        ))
+    ));
     assert_net_ids_in_use(&server, 0).await;
     assert!(
         !server
@@ -2486,7 +2501,12 @@ async fn a_bailed_setup_records_no_hold() {
     let ip_map = HashMap::from([("G", ip(7, 7, 7, 7))]);
     register_services(&server, &ip_map, 8080).await;
 
-    trigger_backend_edge(&server, "G", ip(7, 7, 7, 7), 7777).await;
+    assert!(matches!(
+        server
+            .handle_backend_trigger("G", 7777, ip(7, 7, 7, 7), None)
+            .await,
+        Err(crate::nullnet_grpc_impl::RoutingFailure::Reported(_))
+    ));
 
     assert!(
         !server
@@ -3165,4 +3185,136 @@ async fn backend_packets_are_released_only_after_both_setup_acks() {
         .collect();
     assert_eq!(ready.len(), 1);
     assert!(setup.contains(&ready[0]));
+}
+
+#[tokio::test]
+async fn replica_alerts_follow_the_completed_report() {
+    use crate::events::{Event, Severity};
+
+    let server = NullnetGrpcImpl::new_for_test(load_fixture("proxy_timeout").await);
+    let node = ip(10, 0, 0, 1);
+    let mut rx = server.orchestrator().events.subscribe();
+    let mut transitions = || {
+        let mut result = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let Event::ServiceReplicaCountChanged { before, after, .. } = event {
+                result.push((before, after, event.severity()));
+            }
+        }
+        result
+    };
+    server.match_index().write().await.insert(
+        "default".into(),
+        vec![crate::services::input::MatchEntry {
+            name: "A".into(),
+            port: Some(8001),
+            docker_container: Some("demo.web".into()),
+            process_path: None,
+            host_ip: None,
+        }],
+    );
+    let task = |slot: u8, id: char| {
+        (
+            "A".into(),
+            8001,
+            Some(format!("demo.web.{slot}.{}", id.to_string().repeat(25))),
+        )
+    };
+    for inventory in [
+        vec![task(1, 'a'), task(2, 'b')],
+        vec![task(1, 'a'), task(1, 'c'), task(2, 'b')],
+        vec![task(1, 'c'), task(2, 'b')],
+    ] {
+        server.apply_services_list(node, &inventory).await.unwrap();
+        assert!(transitions().is_empty());
+    }
+    server
+        .apply_services_list(node, &[task(1, 'c')])
+        .await
+        .unwrap();
+    assert_eq!(transitions(), [(2, 1, Severity::Warning)]);
+    server.apply_services_list(node, &[]).await.unwrap();
+    server.apply_services_list(node, &[]).await.unwrap();
+    assert_eq!(transitions(), [(1, 0, Severity::Error)]);
+    server
+        .apply_services_list(node, &[task(1, 'd')])
+        .await
+        .unwrap();
+    assert_eq!(transitions(), [(0, 1, Severity::Info)]);
+}
+
+#[tokio::test]
+async fn missing_ingress_and_node_loss_each_report_once() {
+    use crate::events::{Event, Severity};
+
+    let server = NullnetGrpcImpl::new_for_test(load_fixture("proxy_timeout").await);
+    let node = ip(10, 0, 0, 1);
+    let owner = std::sync::Weak::new();
+    let mut rx = server.orchestrator().events.subscribe();
+    for _ in 0..3 {
+        assert!(
+            server
+                .handle_proxy_request("A", node, "127.0.0.1", &owner)
+                .await
+                .is_err()
+        );
+    }
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Event::IngressServiceUnregistered { .. })
+    ));
+    assert!(rx.try_recv().is_err());
+
+    server
+        .apply_services_list(node, &[("A".into(), 8001, None), ("B".into(), 8002, None)])
+        .await
+        .unwrap();
+    server
+        .orchestrator()
+        .handle_node_disconnect(node, server.services())
+        .await;
+    assert!(
+        server
+            .handle_proxy_request("A", node, "127.0.0.1", &owner)
+            .await
+            .is_err()
+    );
+    let mut alerts = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if event.severity() != Severity::Info {
+            alerts.push(event);
+        }
+    }
+    assert!(
+        matches!(alerts.as_slice(), [Event::NodeDisconnected { unavailable_services, .. }] if unavailable_services == &["default/A", "default/B"])
+    );
+}
+
+#[tokio::test]
+async fn non_entry_point_lookup_is_quiet_and_backend_bail_reports_once() {
+    use crate::{events::Event, nullnet_grpc_impl::RoutingFailure};
+    let server = NullnetGrpcImpl::new_for_test(load_fixture(BACKEND_SERVICE_UNREGISTERED).await);
+    let node = ip(1, 1, 1, 1);
+    server
+        .apply_services_list(node, &[("A".into(), 8001, None)])
+        .await
+        .unwrap();
+    let mut rx = server.orchestrator().events.subscribe();
+    let failure = server
+        .handle_proxy_request("C", node, "127.0.0.1", &std::sync::Weak::new())
+        .await
+        .unwrap_err();
+    assert_eq!(tonic::Status::from(failure).code(), tonic::Code::NotFound);
+    assert!(rx.try_recv().is_err());
+    for _ in 0..2 {
+        assert!(matches!(
+            server.handle_backend_trigger("A", 5555, node, None).await,
+            Err(RoutingFailure::Reported(_))
+        ));
+    }
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Event::BackendTriggerSetupBailed { .. })
+    ));
+    assert!(rx.try_recv().is_err());
 }

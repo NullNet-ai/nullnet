@@ -1,4 +1,29 @@
 pub mod certificate_names;
+
+/// Bounds repeat diagnostics on failure paths without a background task.
+pub struct FailureReports<K>(std::sync::Mutex<lru::LruCache<K, std::time::Instant>>);
+
+impl<K: Eq + std::hash::Hash> Default for FailureReports<K> {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(lru::LruCache::new(
+            1024.try_into().unwrap(),
+        )))
+    }
+}
+
+impl<K: Eq + std::hash::Hash> FailureReports<K> {
+    pub fn should_report(&self, key: K, now: std::time::Instant) -> bool {
+        let mut recent = self.0.lock().unwrap();
+        if recent.get(&key).is_some_and(|last| {
+            now.saturating_duration_since(*last) < std::time::Duration::from_secs(60)
+        }) {
+            return false;
+        }
+        recent.put(key, now);
+        true
+    }
+}
+
 mod control_tls_verifier;
 mod proto;
 
@@ -33,12 +58,36 @@ const MAX_IN_FLIGHT_POLICY: usize = 32;
 // Diagnostic bursts must not consume routing admission.
 const MAX_IN_FLIGHT_EVENTS: usize = 8;
 
+#[derive(Debug)]
+pub enum TriggerFailure {
+    Reported(String),
+    Other(String),
+}
+
+impl std::fmt::Display for TriggerFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reported(reason) | Self::Other(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl From<tonic::Status> for TriggerFailure {
+    fn from(status: tonic::Status) -> Self {
+        if status.code() == tonic::Code::FailedPrecondition {
+            Self::Reported(status.to_string())
+        } else {
+            Self::Other(status.to_string())
+        }
+    }
+}
+
 /// Why a `proxy` lookup failed.
 #[derive(Debug)]
 pub enum ProxyLookupError {
-    /// No stack declares this name: a scanner, a stale alias, or an IP dialed
-    /// directly. Routine — callers log it rather than raising an event.
+    /// The requested name has no configured ingress entry point.
     UnknownService,
+    Reported(String),
     /// The name is one of ours and resolving it failed.
     Failed(String),
 }
@@ -209,6 +258,8 @@ impl NullnetGrpcInterface {
         result.map(tonic::Response::into_inner).map_err(|e| {
             if e.code() == tonic::Code::NotFound {
                 ProxyLookupError::UnknownService
+            } else if e.code() == tonic::Code::FailedPrecondition {
+                ProxyLookupError::Reported(e.message().to_string())
             } else {
                 ProxyLookupError::Failed(e.to_string())
             }
@@ -296,7 +347,7 @@ impl NullnetGrpcInterface {
         service_name: String,
         port: u32,
         initiator_container: String,
-    ) -> Result<(), String> {
+    ) -> Result<(), TriggerFailure> {
         self.unary(
             self.client
                 .clone()
@@ -308,7 +359,7 @@ impl NullnetGrpcInterface {
         )
         .await
         .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(TriggerFailure::from)
     }
 
     /// Fire an egress trigger: the sending host observed a registered service
@@ -321,7 +372,7 @@ impl NullnetGrpcInterface {
         initiator_container: String,
         dst_ip: String,
         dst_port: u32,
-    ) -> Result<(), String> {
+    ) -> Result<(), TriggerFailure> {
         self.unary(
             self.client
                 .clone()
@@ -334,7 +385,7 @@ impl NullnetGrpcInterface {
         )
         .await
         .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(TriggerFailure::from)
     }
 
     #[allow(clippy::missing_errors_doc)]
@@ -359,7 +410,7 @@ impl NullnetGrpcInterface {
         &self,
         initiator_container: String,
         dst_ip: String,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, TriggerFailure> {
         self.unary(
             self.client
                 .clone()
@@ -370,7 +421,7 @@ impl NullnetGrpcInterface {
         )
         .await
         .map(|resp| resp.into_inner().allowed)
-        .map_err(|e| e.to_string())
+        .map_err(TriggerFailure::from)
     }
 
     /// Ask whether the ingress country policy allows an external client at
