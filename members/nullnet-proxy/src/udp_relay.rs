@@ -146,8 +146,11 @@ async fn handle_datagram(
             );
             return;
         }
-        Err(UpstreamError::Reported(_reason)) => {
-            routine_log!("upstream lookup: {_reason}");
+        Err(UpstreamError::Reported(reason)) => {
+            eprintln!(
+                "[udp] upstream lookup failed for '{}' (client {src}): {reason}",
+                entry.service_name
+            );
             return;
         }
         Err(UpstreamError::Failed(error_message)) => {

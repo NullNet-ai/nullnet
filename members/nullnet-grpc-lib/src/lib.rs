@@ -60,14 +60,22 @@ const MAX_IN_FLIGHT_EVENTS: usize = 8;
 
 #[derive(Debug)]
 pub enum TriggerFailure {
-    Reported,
+    Reported(String),
     Other(String),
+}
+
+impl std::fmt::Display for TriggerFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reported(reason) | Self::Other(reason) => f.write_str(reason),
+        }
+    }
 }
 
 impl From<tonic::Status> for TriggerFailure {
     fn from(status: tonic::Status) -> Self {
         if status.code() == tonic::Code::FailedPrecondition {
-            Self::Reported
+            Self::Reported(status.to_string())
         } else {
             Self::Other(status.to_string())
         }

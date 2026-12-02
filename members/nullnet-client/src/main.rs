@@ -437,6 +437,10 @@ async fn declare_services(
             match bridge_cache.conflicting_cidrs(&container.real_name).await {
                 Ok(Some(conflicts)) => container.conflicting_cidrs = conflicts,
                 Ok(None) => {
+                    eprintln!(
+                        "route-conflict snapshot failed closed: No live namespace for container {}",
+                        container.real_name
+                    );
                     still_missing.insert(container.real_name.clone(), false);
                     container.conflicting_cidrs = vec!["10.0.0.0/8".to_string()];
                 }
@@ -610,6 +614,7 @@ async fn report_services_list_failure(
     message: String,
     num_services: u32,
 ) {
+    eprintln!("service declaration refresh failed: {message}");
     if previous
         .as_ref()
         .is_some_and(|(last, when)| last == &message && when.elapsed() < Duration::from_secs(300))
@@ -642,7 +647,6 @@ async fn send_services_list_failure(
     error_message: String,
     num_services: u32,
 ) -> bool {
-    eprintln!("service declaration refresh failed: {error_message}");
     matches!(
         tokio::time::timeout(
             Duration::from_secs(1),

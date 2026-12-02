@@ -299,12 +299,11 @@ async fn decide_verdict(ctx: &EgressCtx, flow: Option<Flow>) -> Decision {
                         tracked(Verdict::Drop)
                     }
                 },
-                Ok(Err(nullnet_grpc_lib::TriggerFailure::Reported)) => {
-                    tracked(after_failed_trigger(ctx, &container, &notify))
-                }
-                Ok(Err(nullnet_grpc_lib::TriggerFailure::Other(e))) => {
+                Ok(Err(e)) => {
                     eprintln!("[egress-nfq] egress_trigger {container}: {e}");
-                    report_trigger_send_failed(&ctx.grpc, &container, dst_ip, dst_port, e);
+                    if let nullnet_grpc_lib::TriggerFailure::Other(e) = e {
+                        report_trigger_send_failed(&ctx.grpc, &container, dst_ip, dst_port, e);
+                    }
                     tracked(after_failed_trigger(ctx, &container, &notify))
                 }
                 Err(_) => {
@@ -354,10 +353,11 @@ async fn policy_allows(ctx: &EgressCtx, container: &str, dst_ip: Ipv4Addr) -> bo
         }
         // Fail-closed means the flow is dropped, so the operator should see it:
         // a control-plane blip blackholes egress with no other symptom.
-        Ok(Err(nullnet_grpc_lib::TriggerFailure::Reported)) => false,
-        Ok(Err(nullnet_grpc_lib::TriggerFailure::Other(e))) => {
+        Ok(Err(e)) => {
             eprintln!("[egress-nfq] policy check {container} -> {dst_ip}: {e}; failing closed");
-            report_policy_check_failed(&ctx.grpc, container, dst_ip, e);
+            if let nullnet_grpc_lib::TriggerFailure::Other(e) = e {
+                report_policy_check_failed(&ctx.grpc, container, dst_ip, e);
+            }
             false
         }
         Err(_) => {

@@ -1739,8 +1739,14 @@ impl EventStore {
                 ),
                 "No NET ID is compatible with endpoint routes",
             ),
-            NetIdAllocationError::ConflictDataUnavailable => return None,
+            NetIdAllocationError::ConflictDataUnavailable => {
+                eprintln!(
+                    "Endpoint route conflict data is unavailable for {service} ({first} -> {second})"
+                );
+                return None;
+            }
         };
+        eprintln!("{reason} for {service} ({first} -> {second})");
         self.emit(event).await;
         Some(reason)
     }
@@ -1752,6 +1758,11 @@ impl EventStore {
         service: Option<&str>,
         operation: impl FnOnce() -> String,
     ) {
+        let operation = operation();
+        eprintln!(
+            "{operation} denied: no registered replica for {} on {node}",
+            container.unwrap_or("<host>")
+        );
         let key = (
             node,
             container.map(str::to_owned),
@@ -1777,7 +1788,7 @@ impl EventStore {
             self.emit(Event::replica_unregistered(
                 node.to_string(),
                 container.unwrap_or("<host>").to_string(),
-                operation(),
+                operation,
                 persistent,
             ))
             .await;

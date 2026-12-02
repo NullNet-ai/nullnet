@@ -113,8 +113,11 @@ async fn handle_connection(
             );
             return;
         }
-        Err(UpstreamError::Reported(_reason)) => {
-            routine_log!("upstream lookup: {_reason}");
+        Err(UpstreamError::Reported(reason)) => {
+            eprintln!(
+                "[tcp] upstream lookup failed for '{}' (client {client_addr}): {reason}",
+                entry.service_name
+            );
             return;
         }
         Err(UpstreamError::Failed(error_message)) => {
@@ -153,11 +156,11 @@ async fn handle_connection(
             s
         }
         Err(e) => {
+            eprintln!("[tcp] dial upstream {upstream} failed (client {client_addr}): {e}");
             if !DIAL_FAILURES.should_report((entry.service_name.clone(), e.kind()), Instant::now())
             {
                 return;
             }
-            eprintln!("[tcp] dial upstream {upstream} failed (client {client_addr}): {e}");
             let _ = proxy
                 .server
                 .report_event(AgentEvent {
