@@ -403,14 +403,28 @@ async fn declare_services(
     rtnetlink: RtNetLinkHandle,
 ) -> Result<(), Error> {
     let mut last_snapshot: Vec<String> = Vec::new();
+    let mut missing_namespaces = HashMap::<String, bool>::new();
+    let mut last_docker_error = None;
+    let mut last_conflict_error = None;
+    let mut last_root_error = None;
+    let mut last_rpc_error = None;
     let mut cached_root_conflicts: Option<(u64, Vec<String>)> = None;
     loop {
         // Report raw local observations; the server joins them against its
         // per-stack config to decide what this node hosts.
         let mut containers = match get_running_docker_containers().await {
-            Ok(containers) => containers,
+            Ok(containers) => {
+                last_docker_error = None;
+                containers
+            }
             Err(error) => {
-                report_services_list_failure(&grpc_server, error, last_snapshot.len() as u32);
+                report_services_list_failure(
+                    &grpc_server,
+                    &mut last_docker_error,
+                    error,
+                    last_snapshot.len() as u32,
+                )
+                .await;
                 if wait_for_declaration_refresh(&docker_changed).await {
                     cached_root_conflicts = None;
                 }
@@ -418,21 +432,50 @@ async fn declare_services(
             }
         };
         let mut conflict_error = None;
+        let mut still_missing = HashMap::new();
         for container in &mut containers {
             match bridge_cache.conflicting_cidrs(&container.real_name).await {
-                Ok(conflicts) => container.conflicting_cidrs = conflicts,
+                Ok(Some(conflicts)) => container.conflicting_cidrs = conflicts,
+                Ok(None) => {
+                    still_missing.insert(container.real_name.clone(), false);
+                    container.conflicting_cidrs = vec!["10.0.0.0/8".to_string()];
+                }
                 Err(error) => {
                     conflict_error.get_or_insert(error);
                     container.conflicting_cidrs = vec!["10.0.0.0/8".to_string()];
                 }
             }
         }
+        let mut newly_persistent =
+            pending_namespace_alerts(&missing_namespaces, &mut still_missing);
+        missing_namespaces = still_missing;
+        if !newly_persistent.is_empty() {
+            newly_persistent.sort_unstable();
+            if send_services_list_failure(
+                &grpc_server,
+                format!(
+                    "No live namespace on consecutive Docker inventories: {}",
+                    newly_persistent.join(", ")
+                ),
+                containers.len() as u32,
+            )
+            .await
+            {
+                for name in newly_persistent {
+                    missing_namespaces.insert(name, true);
+                }
+            }
+        }
         if let Some(error) = conflict_error {
             report_services_list_failure(
                 &grpc_server,
+                &mut last_conflict_error,
                 format!("route-conflict snapshot failed closed: {error}"),
                 containers.len() as u32,
-            );
+            )
+            .await;
+        } else {
+            last_conflict_error = None;
         }
         let conflict_revision = bridge_cache.conflict_revision();
         let root_conflicts = match &cached_root_conflicts {
@@ -441,11 +484,18 @@ async fn declare_services(
         };
         let conflicting_cidrs = match root_conflicts {
             Ok(conflicts) => {
+                last_root_error = None;
                 cached_root_conflicts = Some((conflict_revision, conflicts.clone()));
                 conflicts
             }
             Err(error) => {
-                report_services_list_failure(&grpc_server, error, containers.len() as u32);
+                report_services_list_failure(
+                    &grpc_server,
+                    &mut last_root_error,
+                    error,
+                    containers.len() as u32,
+                )
+                .await;
                 cached_root_conflicts = None;
                 vec!["10.0.0.0/8".to_string()]
             }
@@ -485,9 +535,11 @@ async fn declare_services(
         // attached to the services the server matched us to.
         match grpc_server.services_list(report).await {
             Err(e) => {
-                report_services_list_failure(&grpc_server, e, num_services);
+                report_services_list_failure(&grpc_server, &mut last_rpc_error, e, num_services)
+                    .await;
             }
             Ok(response) => {
+                last_rpc_error = None;
                 let firewall_result = firewall_allow_ports.lock().unwrap().update_ingress(
                     &response.ingress_allow_tcp_ports,
                     &response.ingress_allow_udp_ports,
@@ -552,16 +604,49 @@ async fn declare_services(
     }
 }
 
-fn report_services_list_failure(
+async fn report_services_list_failure(
+    grpc: &NullnetGrpcInterface,
+    previous: &mut Option<(String, std::time::Instant)>,
+    message: String,
+    num_services: u32,
+) {
+    if previous
+        .as_ref()
+        .is_some_and(|(last, when)| last == &message && when.elapsed() < Duration::from_secs(300))
+    {
+        return;
+    }
+    if send_services_list_failure(grpc, message.clone(), num_services).await {
+        *previous = Some((message, std::time::Instant::now()));
+    }
+}
+
+fn pending_namespace_alerts(
+    previous: &HashMap<String, bool>,
+    current: &mut HashMap<String, bool>,
+) -> Vec<String> {
+    let mut pending = Vec::new();
+    for (name, reported) in current {
+        if let Some(&acked) = previous.get(name) {
+            *reported = acked;
+            if !acked {
+                pending.push(name.clone());
+            }
+        }
+    }
+    pending
+}
+
+async fn send_services_list_failure(
     grpc: &NullnetGrpcInterface,
     error_message: String,
     num_services: u32,
-) {
+) -> bool {
     eprintln!("service declaration refresh failed: {error_message}");
-    let grpc = grpc.clone();
-    tokio::spawn(async move {
-        let _ = grpc
-            .report_event(AgentEvent {
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            grpc.report_event(AgentEvent {
                 event: Some(AgentEventKind::ServicesListUpdateFailed(
                     AgentServicesListUpdateFailed {
                         error_message,
@@ -569,8 +654,10 @@ fn report_services_list_failure(
                     },
                 )),
             })
-            .await;
-    });
+        )
+        .await,
+        Ok(Ok(()))
+    )
 }
 
 async fn wait_for_declaration_refresh(docker_changed: &Notify) -> bool {
@@ -683,6 +770,33 @@ async fn setup_tap(
 
 #[cfg(test)]
 mod container_report_tests {
+    #[test]
+    fn missing_namespace_retries_until_reported_and_rearms_after_recovery() {
+        let mut previous = super::HashMap::new();
+        for (missing, delivered, expected) in [
+            (true, false, false),
+            (true, false, true),
+            (true, true, true),
+            (true, false, false),
+            (false, false, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let mut current = super::HashMap::new();
+            if missing {
+                current.insert("worker".to_owned(), false);
+            }
+            let pending = super::pending_namespace_alerts(&previous, &mut current);
+            assert_eq!(!pending.is_empty(), expected);
+            if delivered {
+                for name in pending {
+                    current.insert(name, true);
+                }
+            }
+            previous = current;
+        }
+    }
+
     #[test]
     fn reports_pause_state_for_standalone_and_swarm() {
         let report =

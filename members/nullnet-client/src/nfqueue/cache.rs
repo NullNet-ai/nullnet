@@ -110,39 +110,49 @@ impl BridgeIpCache {
         &self,
         container: &str,
     ) -> Result<Arc<EndpointNamespace>, String> {
+        self.live_namespace(container)
+            .await
+            .ok_or_else(|| format!("No live namespace for container {container}"))
+    }
+
+    async fn live_namespace(&self, container: &str) -> Option<Arc<EndpointNamespace>> {
         if self.watching.load(Ordering::Acquire)
             && let Some(namespace) = self.cached_namespace(container)
         {
-            return Ok(namespace);
+            return Some(namespace);
         }
         let _refresh = self.refresh_lock.lock().await;
         if self.watching.load(Ordering::Acquire)
             && let Some(namespace) = self.cached_namespace(container)
         {
-            return Ok(namespace);
+            return Some(namespace);
         }
         self.refresh_unlocked().await;
         self.cached_namespace(container)
-            .ok_or_else(|| format!("No live namespace for container {container}"))
     }
 
-    pub(crate) async fn conflicting_cidrs(&self, container: &str) -> Result<Vec<String>, String> {
+    pub(crate) async fn conflicting_cidrs(
+        &self,
+        container: &str,
+    ) -> Result<Option<Vec<String>>, String> {
         let identifier = container.strip_prefix('/').unwrap_or(container);
         if self.watching.load(Ordering::Acquire)
             && let Some(conflicts) = self.conflicts.read().unwrap().get(identifier)
         {
-            return Ok(conflicts.clone());
+            return Ok(Some(conflicts.clone()));
         }
-        let namespace = self.namespace(identifier).await?;
+        let Some(namespace) = self.live_namespace(identifier).await else {
+            return Ok(None);
+        };
         if let Some(conflicts) = self.conflicts.read().unwrap().get(identifier) {
-            return Ok(conflicts.clone());
+            return Ok(Some(conflicts.clone()));
         }
         let conflicts = crate::commands::route_conflicts::collect(&namespace.handle).await?;
         self.conflicts
             .write()
             .unwrap()
             .insert(identifier.to_string(), conflicts.clone());
-        Ok(conflicts)
+        Ok(Some(conflicts))
     }
 
     pub(crate) fn conflict_revision(&self) -> u64 {
