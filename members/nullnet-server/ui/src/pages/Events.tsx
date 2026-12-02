@@ -28,8 +28,15 @@ function eventDetail(e: EventJson): string {
     case 'event_persistence_recovered':
       return `Persistence recovered · ${e.queued_events} events draining`;
     case 'node_connected':
-    case 'node_disconnected':
       return e.ip;
+    case 'node_disconnected':
+      return e.unavailable_services?.length ? `${e.ip} · unavailable: ${e.unavailable_services.join(', ')}` : e.ip;
+    case 'service_replica_count_changed':
+      return `${e.stack}/${e.service} · ${e.before} → ${e.after} registered replicas · ${e.node}`;
+    case 'replica_unregistered':
+      return `${e.node} · ${e.container} · ${e.operation} denied while unregistered`;
+    case 'egress_replica_unregistered':
+      return `${e.node} · ${e.container} → ${e.dst_ip} · egress denied while unregistered`;
     case 'service_registered':
     case 'service_unregistered':
       return `${e.name} · ${e.stack}`;
@@ -39,6 +46,8 @@ function eventDetail(e: EventJson): string {
       return `net ${e.net_id} · ${e.service} ← ${e.client_ip}`;
     case 'setup_ack':
       return `net ${e.net_id} · ${e.service} · ${e.latency_ms}ms`;
+    case 'edge_setup_unconfirmed':
+      return `net ${e.net_id} · ${e.service} · endpoint setup or activation was not confirmed`;
     case 'setup_timeout':
       return `net ${e.net_id} · ${e.service}`;
     case 'ingress_owner_lost':
@@ -77,8 +86,11 @@ function eventDetail(e: EventJson): string {
     case 'ingress_congestion_recovery_started':
       return `${e.node_ip} · dedicated setup recovery test started`;
     case 'net_id_pool_exhausted':
-    case 'ingress_setup_failed':
       return `${e.service} · ${e.client_ip}`;
+    case 'ingress_setup_failed':
+      return [e.service, e.client_ip, e.reason].filter(Boolean).join(' · ');
+    case 'ingress_service_unregistered':
+      return `${e.stack}/${e.service} · ingress requested with no registered replica`;
     case 'net_id_route_conflicts':
       return `${e.service} · ${e.first_ip} ↔ ${e.second_ip} · no compatible network ID`;
     case 'backend_trigger_setup_bailed':
