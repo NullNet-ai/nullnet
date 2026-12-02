@@ -2,7 +2,10 @@ mod persistence;
 #[cfg(test)]
 pub(crate) const PERSISTENCE_QUEUE_CAPACITY: usize = persistence::QUEUE_CAPACITY;
 
-use std::sync::{Arc, OnceLock};
+use crate::net_id_pool::NetIdAllocationError;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::db::Db;
@@ -81,6 +84,7 @@ pub(crate) enum Event {
     },
     NodeDisconnected {
         ip: String,
+        unavailable_services: Vec<String>,
         timestamp: u64,
     },
     ServiceRegistered {
@@ -111,7 +115,7 @@ pub(crate) enum Event {
         latency_ms: u64,
         timestamp: u64,
     },
-    SetupTimeout {
+    EdgeSetupUnconfirmed {
         net_id: u32,
         service: String,
         timestamp: u64,
@@ -203,10 +207,19 @@ pub(crate) enum Event {
         service: String,
         timestamp: u64,
     },
-    AllReplicasRemoved {
+    ServiceReplicaCountChanged {
         service: String,
         stack: String,
-        ip: String,
+        node: String,
+        before: usize,
+        after: usize,
+        timestamp: u64,
+    },
+    ReplicaUnregistered {
+        node: String,
+        container: String,
+        operation: String,
+        persistent: bool,
         timestamp: u64,
     },
     ServiceReachabilityToggled {
@@ -247,7 +260,13 @@ pub(crate) enum Event {
         second_ip: String,
         timestamp: u64,
     },
+    IngressServiceUnregistered {
+        stack: String,
+        service: String,
+        timestamp: u64,
+    },
     IngressSetupFailed {
+        reason: String,
         service: String,
         client_ip: String,
         timestamp: u64,
@@ -565,7 +584,7 @@ impl Event {
             Self::ServiceDeclarationSkipped { .. } => "service_declaration_skipped",
             Self::SetupStarted { .. } => "setup_started",
             Self::SetupAck { .. } => "setup_ack",
-            Self::SetupTimeout { .. } => "setup_timeout",
+            Self::EdgeSetupUnconfirmed { .. } => "edge_setup_unconfirmed",
             Self::EgressReservationReclaimed { .. } => "egress_reservation_reclaimed",
             Self::EdgePromotionLost { .. } => "edge_promotion_lost",
             Self::IngressOwnerLost { .. } => "ingress_owner_lost",
@@ -578,7 +597,8 @@ impl Event {
             Self::PortMappingConflict { .. } => "port_mapping_conflict",
             Self::RouteConflict { .. } => "route_conflict",
             Self::ServiceNameConflict { .. } => "service_name_conflict",
-            Self::AllReplicasRemoved { .. } => "all_replicas_removed",
+            Self::ServiceReplicaCountChanged { .. } => "service_replica_count_changed",
+            Self::ReplicaUnregistered { .. } => "replica_unregistered",
             Self::ServiceReachabilityToggled { .. } => "service_reachability_toggled",
             Self::ProxyClientTimedOut { .. } => "proxy_client_timed_out",
             Self::MaxNetworksLimitEnforced { .. } => "max_networks_limit_enforced",
@@ -586,6 +606,7 @@ impl Event {
             Self::IngressCongestionRecoveryStarted { .. } => "ingress_congestion_recovery_started",
             Self::NetIdPoolExhausted { .. } => "net_id_pool_exhausted",
             Self::NetIdRouteConflicts { .. } => "net_id_route_conflicts",
+            Self::IngressServiceUnregistered { .. } => "ingress_service_unregistered",
             Self::IngressSetupFailed { .. } => "ingress_setup_failed",
             Self::BackendTriggerSetupBailed { .. } => "backend_trigger_setup_bailed",
             Self::FileWatchFailed { .. } => "file_watch_failed",
@@ -642,6 +663,84 @@ impl Event {
         }
     }
 
+    /// Repeated attempts share a cooldown by incident and reporting node.
+    /// Keep client addresses and transient network IDs in the example event.
+    fn repeat_scope(&self) -> Option<String> {
+        use Event::*;
+        Some(match self {
+            NetIdPoolExhausted { .. } | GatewayForwardInstallFailed { .. } => String::new(),
+            NetIdRouteConflicts {
+                service,
+                first_ip,
+                second_ip,
+                ..
+            } => format!("{service} {first_ip} {second_ip}"),
+            BackendTriggerSetupBailed { service, port, .. } => format!("{service}:{port}"),
+            BackendTriggerSendFailed {
+                service_name, port, ..
+            }
+            | BackendTriggerSetupTimedOut {
+                service_name, port, ..
+            } => format!("{service_name}:{port}"),
+            IngressSetupFailed {
+                service, reason, ..
+            } => format!("{service} {reason}"),
+            UpstreamLookupFailed {
+                service_name,
+                error_message,
+                ..
+            }
+            | EgressTriggerSendFailed {
+                service_name,
+                error_message,
+                ..
+            } => format!("{service_name} {}", rpc_failure_class(error_message)),
+            EgressPolicyCheckFailed {
+                docker_container,
+                error_message,
+                ..
+            } => format!("{docker_container} {}", rpc_failure_class(error_message)),
+            UdpUpstreamConnectFailed {
+                service_name,
+                error_message,
+                ..
+            } => format!("{service_name} {error_message}"),
+            UpstreamIpParseFailed { service_name, .. } => service_name.clone(),
+            ProxyClientNotInet { address_family, .. } => address_family.clone(),
+            EdgeSetupUnconfirmed { service, .. } => service.clone(),
+            NetTeardownUnconfirmed { node_ip, .. } => node_ip.clone(),
+            EgressSteerSetupTimedOut {
+                docker_container, ..
+            }
+            | ContainerResumeFailed {
+                docker_container, ..
+            }
+            | ContainerSuspendFailed {
+                docker_container, ..
+            } => docker_container.clone(),
+            EgressSteerInstallFailed {
+                docker_container, ..
+            } => docker_container.clone().unwrap_or_default(),
+            VxlanSetupFailed { error_code, .. } | VxlanTeardownFailed { error_code, .. } => {
+                error_code.to_string()
+            }
+            VlanSetupFailed { error_reason, .. } | VlanTeardownFailed { error_reason, .. } => {
+                error_reason.clone()
+            }
+            DnatInstallFailed { port, .. } | DnatRemovalFailed { port, .. } => port.to_string(),
+            HostMappingFailed {
+                hostname,
+                docker_container,
+                ..
+            } => format!(
+                "{hostname} {}",
+                docker_container.as_deref().unwrap_or("<host>")
+            ),
+            ControlChannelAckFailed { message_type, .. } => message_type.clone(),
+            _ => return None,
+        })
+    }
+
     pub(crate) fn severity(&self) -> Severity {
         match self {
             Self::VxlanEnvironmentFailed { .. } => Severity::Error,
@@ -669,7 +768,15 @@ impl Event {
                     Severity::Error
                 }
             }
-            Self::SessionPersistenceRecovered { .. }
+            Self::ServiceReplicaCountChanged { after: 0, .. } => Severity::Error,
+            Self::ServiceReplicaCountChanged { before: 0, .. }
+            | Self::ReplicaUnregistered {
+                persistent: false, ..
+            }
+            | Self::ControlChannelClosed { .. }
+            | Self::EdgePromotionLost { .. }
+            | Self::IngressOwnerLost { .. }
+            | Self::SessionPersistenceRecovered { .. }
             | Self::PersistenceRecovered { .. }
             | Self::NodeConnected { .. }
             | Self::ServiceRegistered { .. }
@@ -696,10 +803,13 @@ impl Event {
 
             Self::NodeDisconnected { .. }
             | Self::ServiceDeclarationSkipped { .. }
-            | Self::AllReplicasRemoved { .. }
+            | Self::ServiceReplicaCountChanged { .. }
+            | Self::ReplicaUnregistered {
+                persistent: true, ..
+            }
             | Self::EgressReservationReclaimed { .. }
+            | Self::IngressServiceUnregistered { .. }
             | Self::BackendTriggerSetupBailed { .. }
-            | Self::ControlChannelClosed { .. }
             | Self::ContainerSuspendFailed { .. }
             | Self::ProxyClientNotInet { .. }
             | Self::ProxyDisconnected { .. } => Severity::Warning,
@@ -708,9 +818,7 @@ impl Event {
             | Self::SessionPersistenceFailed { .. }
             | Self::PersistenceOverflow { .. }
             | Self::PersistenceFailed { .. }
-            | Self::SetupTimeout { .. }
-            | Self::EdgePromotionLost { .. }
-            | Self::IngressOwnerLost { .. }
+            | Self::EdgeSetupUnconfirmed { .. }
             | Self::NetTeardownUnconfirmed { .. }
             | Self::ConntrackFlushFailed { .. }
             | Self::CertificateCredentialsStoreFailed { .. }
@@ -773,9 +881,10 @@ impl Event {
         }
     }
 
-    pub(crate) fn node_disconnected(ip: String) -> Self {
+    pub(crate) fn node_disconnected(ip: String, unavailable_services: Vec<String>) -> Self {
         Self::NodeDisconnected {
             ip,
+            unavailable_services,
             timestamp: now_secs(),
         }
     }
@@ -814,8 +923,8 @@ impl Event {
         }
     }
 
-    pub(crate) fn setup_timeout(net_id: u32, service: String) -> Self {
-        Self::SetupTimeout {
+    pub(crate) fn edge_setup_unconfirmed(net_id: u32, service: String) -> Self {
+        Self::EdgeSetupUnconfirmed {
             net_id,
             service,
             timestamp: now_secs(),
@@ -931,11 +1040,34 @@ impl Event {
         }
     }
 
-    pub(crate) fn all_replicas_removed(service: String, stack: String, ip: String) -> Self {
-        Self::AllReplicasRemoved {
+    pub(crate) fn replica_count(
+        service: String,
+        stack: String,
+        node: String,
+        before: usize,
+        after: usize,
+    ) -> Self {
+        Self::ServiceReplicaCountChanged {
             service,
             stack,
-            ip,
+            node,
+            before,
+            after,
+            timestamp: now_secs(),
+        }
+    }
+
+    pub(crate) fn replica_unregistered(
+        node: String,
+        container: String,
+        operation: String,
+        persistent: bool,
+    ) -> Self {
+        Self::ReplicaUnregistered {
+            node,
+            container,
+            operation,
+            persistent,
             timestamp: now_secs(),
         }
     }
@@ -1012,8 +1144,17 @@ impl Event {
         }
     }
 
-    pub(crate) fn ingress_setup_failed(service: String, client_ip: String) -> Self {
+    pub(crate) fn ingress_unregistered(stack: String, service: String) -> Self {
+        Self::IngressServiceUnregistered {
+            stack,
+            service,
+            timestamp: now_secs(),
+        }
+    }
+
+    pub(crate) fn ingress_setup_failed(service: String, client_ip: String, reason: String) -> Self {
         Self::IngressSetupFailed {
+            reason,
             service,
             client_ip,
             timestamp: now_secs(),
@@ -1523,11 +1664,39 @@ pub(crate) struct EventPage {
     pub(crate) next_before_id: Option<i64>,
 }
 
+struct RegistrationMiss {
+    first: Instant,
+    warned: bool,
+}
+
+impl RegistrationMiss {
+    fn observe(&mut self, now: Instant) -> Option<bool> {
+        if !self.warned && now.duration_since(self.first) >= Duration::from_secs(10) {
+            self.warned = true;
+            return Some(true);
+        }
+        None
+    }
+}
+
+type RegistrationMisses = lru::LruCache<(IpAddr, Option<String>, Option<String>), RegistrationMiss>;
+
+fn rpc_failure_class(message: &str) -> &str {
+    // Tonic's per-request message can contain the client address or target.
+    message
+        .split_once(", message: ")
+        .map_or(message, |(code, _)| code)
+}
+
+type RepeatKey = (Option<IpAddr>, &'static str, String);
+
 /// Bounded persistence queue with batched commits and live SSE after commit.
 /// Unattached stores only broadcast, as used by in-process orchestrator tests.
 #[derive(Clone)]
 pub(crate) struct EventStore {
     writer: Arc<OnceLock<persistence::Writer>>,
+    registration_misses: Arc<Mutex<RegistrationMisses>>,
+    repeated_failures: Arc<nullnet_grpc_lib::FailureReports<RepeatKey>>,
     tx: broadcast::Sender<Event>,
 }
 
@@ -1544,7 +1713,86 @@ impl EventStore {
         let (tx, _) = broadcast::channel(512);
         Self {
             writer: Arc::new(OnceLock::new()),
+            repeated_failures: Arc::default(),
+            registration_misses: Arc::new(Mutex::new(lru::LruCache::new(1024.try_into().unwrap()))),
             tx,
+        }
+    }
+
+    pub(crate) async fn allocation_failure(
+        &self,
+        error: NetIdAllocationError,
+        service: &str,
+        first: IpAddr,
+        second: IpAddr,
+    ) -> Option<&'static str> {
+        let (event, reason) = match error {
+            NetIdAllocationError::Exhausted => (
+                Event::net_id_pool_exhausted(service.to_string(), first.to_string()),
+                "NET ID pool exhausted",
+            ),
+            NetIdAllocationError::RouteConflicts => (
+                Event::net_id_route_conflicts(
+                    service.to_string(),
+                    first.to_string(),
+                    second.to_string(),
+                ),
+                "No NET ID is compatible with endpoint routes",
+            ),
+            NetIdAllocationError::ConflictDataUnavailable => return None,
+        };
+        self.emit(event).await;
+        Some(reason)
+    }
+
+    pub(crate) async fn registration_miss(
+        &self,
+        node: IpAddr,
+        container: Option<&str>,
+        service: Option<&str>,
+        operation: impl FnOnce() -> String,
+    ) {
+        let key = (
+            node,
+            container.map(str::to_owned),
+            service.map(str::to_owned),
+        );
+        let persistent = {
+            let mut misses = self.registration_misses.lock().unwrap();
+            let now = Instant::now();
+            if let Some(miss) = misses.get_mut(&key) {
+                miss.observe(now)
+            } else {
+                misses.put(
+                    key,
+                    RegistrationMiss {
+                        first: now,
+                        warned: false,
+                    },
+                );
+                Some(false)
+            }
+        };
+        if let Some(persistent) = persistent {
+            self.emit(Event::replica_unregistered(
+                node.to_string(),
+                container.unwrap_or("<host>").to_string(),
+                operation(),
+                persistent,
+            ))
+            .await;
+        }
+    }
+
+    pub(crate) fn replica_registered(&self, node: IpAddr, container: Option<&str>, service: &str) {
+        let mut misses = self.registration_misses.lock().unwrap();
+        if !misses.is_empty() {
+            for scope in [None, Some(service.to_string())] {
+                misses.pop(&(node, None, scope.clone()));
+                if let Some(name) = container {
+                    misses.pop(&(node, Some(name.to_string()), scope));
+                }
+            }
         }
     }
 
@@ -1559,6 +1807,17 @@ impl EventStore {
     }
 
     pub(crate) async fn emit(&self, event: Event) {
+        self.emit_from(None, event).await;
+    }
+
+    pub(crate) async fn emit_from(&self, node: Option<IpAddr>, event: Event) {
+        if let Some(scope) = event.repeat_scope()
+            && !self
+                .repeated_failures
+                .should_report((node, event.kind(), scope), Instant::now())
+        {
+            return;
+        }
         if let Some(writer) = self.writer.get() {
             writer.emit(event).await;
         } else {
@@ -1640,6 +1899,177 @@ impl EventStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn retry_alerts_ignore_client_churn_and_keep_distinct_nodes_causes_and_transitions() {
+        let store = EventStore::new();
+        let mut rx = store.subscribe();
+        let node = Some(IpAddr::from([10, 0, 0, 1]));
+        let other = Some(IpAddr::from([10, 0, 0, 2]));
+        for client in 1..=64 {
+            store
+                .emit_from(
+                    node,
+                    Event::upstream_lookup_failed(
+                        "api".into(),
+                        format!("192.0.2.{client}"),
+                        tonic::Status::unavailable(format!("target {client}")).to_string(),
+                    ),
+                )
+                .await;
+        }
+        for (peer, service, cause) in [
+            (other, "api", tonic::Code::Unavailable),
+            (node, "web", tonic::Code::Unavailable),
+            (node, "api", tonic::Code::Internal),
+        ] {
+            store
+                .emit_from(
+                    peer,
+                    Event::upstream_lookup_failed(
+                        service.into(),
+                        "192.0.2.1".into(),
+                        tonic::Status::new(cause, "test").to_string(),
+                    ),
+                )
+                .await;
+        }
+        for _ in 0..2 {
+            store
+                .emit(Event::replica_count(
+                    "api".into(),
+                    "stack".into(),
+                    "node".into(),
+                    1,
+                    0,
+                ))
+                .await;
+        }
+        let kinds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|e| e.kind())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "upstream_lookup_failed",
+                "upstream_lookup_failed",
+                "upstream_lookup_failed",
+                "upstream_lookup_failed",
+                "service_replica_count_changed",
+                "service_replica_count_changed"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_and_udp_failures_do_not_alert_for_every_address() {
+        let store = EventStore::new();
+        let mut rx = store.subscribe();
+        for host in 1..=64 {
+            let addr = format!("192.0.2.{host}");
+            store
+                .emit(Event::egress_policy_check_failed(
+                    "api.1".into(),
+                    addr.clone(),
+                    "policy check timed out".into(),
+                ))
+                .await;
+            store
+                .emit(Event::udp_upstream_connect_failed(
+                    "api".into(),
+                    addr,
+                    "connect: network unreachable".into(),
+                ))
+                .await;
+        }
+        let kinds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|e| e.kind())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["egress_policy_check_failed", "udp_upstream_connect_failed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_allocation_failures_share_pool_alerts_and_preserve_distinct_conflicts() {
+        use NetIdAllocationError::{Exhausted, RouteConflicts};
+        let store = EventStore::new();
+        let mut rx = store.subscribe();
+        let first = IpAddr::from([10, 0, 0, 1]);
+        let second = IpAddr::from([10, 0, 0, 2]);
+        for service in ["api", "api", "web"] {
+            for error in [Exhausted, RouteConflicts] {
+                assert!(
+                    store
+                        .allocation_failure(error, service, first, second)
+                        .await
+                        .is_some()
+                );
+            }
+        }
+        let kinds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|e| e.kind())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "net_id_pool_exhausted",
+                "net_id_route_conflicts",
+                "net_id_route_conflicts"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn registration_warning_rearms_only_for_the_matching_service() {
+        let store = EventStore::new();
+        let mut rx = store.subscribe();
+        let node = IpAddr::from([10, 0, 0, 1]);
+        let observe = || {
+            store.registration_miss(node, None, Some("api"), || {
+                "backend trigger for api:80".into()
+            })
+        };
+        observe().await;
+        let key = (node, None, Some("api".to_string()));
+        store
+            .registration_misses
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .first -= Duration::from_secs(11);
+        store.replica_registered(node, None, "other");
+        observe().await;
+        observe().await;
+        store.replica_registered(node, None, "api");
+        observe().await;
+        let levels: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|e| e.severity())
+            .collect();
+        assert_eq!(levels, [Severity::Info, Severity::Warning, Severity::Info]);
+    }
+
+    #[test]
+    fn registration_burst_warns_only_when_it_persists() {
+        let start = Instant::now();
+        let mut miss = RegistrationMiss {
+            first: start,
+            warned: false,
+        };
+        for seconds in 0..10 {
+            assert_eq!(miss.observe(start + Duration::from_secs(seconds)), None);
+        }
+        assert_eq!(miss.observe(start + Duration::from_secs(10)), Some(true));
+        assert_eq!(miss.observe(start + Duration::from_secs(11)), None);
+        assert_eq!(miss.observe(start + Duration::from_secs(71)), None);
+        let mut sparse = RegistrationMiss {
+            first: start,
+            warned: false,
+        };
+        assert_eq!(sparse.observe(start + Duration::from_secs(90)), Some(true));
+    }
 
     #[test]
     fn edge_data_plane_status_serializes_failure_and_recovery_severity() {

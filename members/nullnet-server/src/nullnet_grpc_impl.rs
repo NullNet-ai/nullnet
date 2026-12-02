@@ -7,7 +7,7 @@ use crate::events::Event;
 #[cfg(debug_assertions)]
 use crate::graphviz::generate_graphviz;
 use crate::net::EgressRole;
-use crate::net_id_pool::{NetIdAllocationError, generate_key};
+use crate::net_id_pool::generate_key;
 use crate::orchestrator::{BackendKey, Orchestrator};
 use crate::services::changes::{apply_changes, detect_services_list_changes};
 use crate::services::clients::{Client, ClientInfo};
@@ -336,6 +336,12 @@ impl NullnetGrpcImpl {
         let (stacks, index, route_map, startup_conflicts) =
             ServicesToml::load_validated(&db).await?;
         let services = Arc::new(RwLock::new(stacks));
+        crate::services::input::report_incompatible_declarations(
+            &index,
+            None,
+            &orchestrator.events,
+        )
+        .await;
         let match_index = Arc::new(RwLock::new(index));
         let routes = Arc::new(RwLock::new(route_map));
 
@@ -482,7 +488,7 @@ impl NullnetGrpcImpl {
     async fn proxy_impl(
         &self,
         request: Request<ProxyRequest>,
-    ) -> Result<Response<Upstream>, ProxyFailure> {
+    ) -> Result<Response<Upstream>, RoutingFailure> {
         let peer = request
             .remote_addr()
             .ok_or("Could not get remote address for proxy request")
@@ -516,7 +522,7 @@ impl NullnetGrpcImpl {
         // have never heard of (scanner, stale alias, bare IP) from one of ours
         // that failed to resolve. Only the latter is worth an event.
         if find_service_stack(&*self.services.read().await, &service_name).is_none() {
-            return Err(ProxyFailure::UnknownService);
+            return Err(RoutingFailure::UnknownService);
         }
 
         let upstream = self
@@ -542,7 +548,7 @@ impl NullnetGrpcImpl {
         proxy_ip: IpAddr,
         client_ip: &str,
         owner: &std::sync::Weak<()>,
-    ) -> Result<Upstream, Error> {
+    ) -> Result<Upstream, RoutingFailure> {
         let key: ProxyKey = (service_name.to_string(), client_ip.to_string(), proxy_ip);
         let entry = {
             let mut inflight = self
@@ -603,15 +609,14 @@ impl NullnetGrpcImpl {
         proxy_ip: IpAddr,
         client_ip: &str,
         owner: &std::sync::Weak<()>,
-    ) -> Result<Upstream, Error> {
+    ) -> Result<Upstream, RoutingFailure> {
         routine_log!("Received proxy request for '{service_name}'");
 
         let proxy_client = Client::new(client_ip.to_string(), Some(proxy_ip));
         let (stack, max_networks, mut dedicated_count) = {
             let mut services = self.services.write().await;
             let stack = find_service_stack(&services, service_name)
-                .ok_or("Service not found in any stack")
-                .handle_err(location!())?
+                .ok_or(RoutingFailure::UnknownService)?
                 .to_string();
             let service = services
                 .get_mut(&stack)
@@ -619,10 +624,19 @@ impl NullnetGrpcImpl {
                 .ok_or("Service not found")
                 .handle_err(location!())?;
             if service.timeout().is_none() {
-                Err("Service is not a configured entry point").handle_err(location!())?;
+                return Err(RoutingFailure::UnknownService);
             }
-            let ServiceInfo::Registered(reg) = service else {
-                Err("Service is not registered").handle_err(location!())?
+            let reg = match service {
+                ServiceInfo::Registered(reg) => reg,
+                ServiceInfo::Unregistered(info) => {
+                    if !std::mem::replace(&mut info.outage_reported, true) {
+                        self.orchestrator
+                            .events
+                            .emit(Event::ingress_unregistered(stack, service_name.to_string()))
+                            .await;
+                    }
+                    return Err(RoutingFailure::Reported("Service is not registered"));
+                }
             };
             // Pin before releasing the lock used by ingress timeout cleanup.
             if let Some(upstream) = reg.is_client_setup(&proxy_client) {
@@ -726,7 +740,7 @@ impl NullnetGrpcImpl {
                 ))
                 .await;
 
-            return pin_upstream(upstream).await;
+            return Ok(pin_upstream(upstream).await?);
         }
 
         // One retry. An ingress edge unwound because its client entry was torn
@@ -826,7 +840,7 @@ impl NullnetGrpcImpl {
                                 .await;
                         }
                     }
-                    return pin_upstream(response.into_inner()).await;
+                    return Ok(pin_upstream(response.into_inner()).await?);
                 }
                 Ok(None) if attempt == 0 => {
                     if policy_eligible {
@@ -855,16 +869,18 @@ impl NullnetGrpcImpl {
                         .await;
                     break;
                 }
-                Err(e) => {
+                Err(RoutingFailure::Other(e)) => {
                     self.orchestrator
                         .events
                         .emit(Event::ingress_setup_failed(
                             service_name.to_string(),
                             client_ip.to_string(),
+                            e.to_str().to_string(),
                         ))
                         .await;
-                    return Err(e);
+                    return Err(RoutingFailure::Reported("Ingress edge setup failed"));
                 }
+                Err(reported) => return Err(reported),
             }
         }
         self.orchestrator
@@ -872,9 +888,12 @@ impl NullnetGrpcImpl {
             .emit(Event::ingress_setup_failed(
                 service_name.to_string(),
                 client_ip.to_string(),
+                "Ingress edge was torn down while it was being built".to_string(),
             ))
             .await;
-        Err("Ingress edge was torn down while it was being built").handle_err(location!())?
+        Err(RoutingFailure::Reported(
+            "Ingress edge was torn down while it was being built",
+        ))
     }
 
     async fn services_list_impl(
@@ -920,21 +939,10 @@ impl NullnetGrpcImpl {
                 if entry.host_ip.is_some_and(|ip| sender_ip != IpAddr::V4(ip)) {
                     continue;
                 }
-                if let Some(key) = &entry.docker_container {
+                if let Some(key) = &entry.docker_container
+                    && *NET_TYPE != Net::Vlan
+                {
                     for c in report.containers.iter().filter(|c| &c.match_key == key) {
-                        // Docker services need VXLAN: VLAN setup only puts a
-                        // veth IP on the host, not into the container's netns.
-                        if *NET_TYPE == Net::Vlan {
-                            self.orchestrator
-                                .events
-                                .emit(Event::service_declaration_skipped(
-                                    sender_ip.to_string(),
-                                    entry.name.clone(),
-                                    "Docker services require VXLAN network type".to_string(),
-                                ))
-                                .await;
-                            continue;
-                        }
                         service_list_by_stack
                             .entry(stack.clone())
                             .or_default()
@@ -958,7 +966,7 @@ impl NullnetGrpcImpl {
             .filter(|c| c.paused)
             .map(|c| c.real_name.clone())
             .collect();
-        self.apply_services_report(sender_ip, &service_list_by_stack, &paused)
+        self.apply_services_report(sender_ip, &service_list_by_stack, &paused, &index)
             .await?;
         drop(index);
 
@@ -989,7 +997,7 @@ impl NullnetGrpcImpl {
         &self,
         request: ProxyEdgeRequest<'_>,
         admission: Option<DedicatedAdmission>,
-    ) -> Result<Option<Response<Upstream>>, Error> {
+    ) -> Result<Option<Response<Upstream>>, RoutingFailure> {
         let key = (
             request.service_name.to_string(),
             request.client_ip.to_string(),
@@ -1054,7 +1062,7 @@ impl NullnetGrpcImpl {
         service_ip: IpAddr,
         service_docker: Option<&str>,
         port: u16,
-    ) -> Result<Option<BackendEdge>, Error> {
+    ) -> Result<Option<BackendEdge>, RoutingFailure> {
         let guard = self.services.read().await;
         let stack_map = guard
             .get(stack)
@@ -1065,7 +1073,10 @@ impl NullnetGrpcImpl {
             .ok_or("Service not found")
             .handle_err(location!())?;
         let ServiceInfo::Registered(registered) = service_info else {
-            Err("Service is not registered").handle_err(location!())?
+            drop(guard);
+            return Err(self
+                .trigger_registration_miss(service_ip, service_docker, Some((service_name, port)))
+                .await);
         };
         Ok(registered.backend_edge(service_name, service_ip, service_docker, port, stack_map))
     }
@@ -1075,7 +1086,7 @@ impl NullnetGrpcImpl {
         request: &ProxyEdgeRequest<'_>,
         key: &ProxyKey,
         admission: Option<DedicatedAdmission>,
-    ) -> Result<EdgeSetupOutcome, Error> {
+    ) -> Result<EdgeSetupOutcome, RoutingFailure> {
         let (service_name, client_ip, proxy_ip) = key;
         let mut entry = RegisteredEdge::new(
             *proxy_ip,
@@ -1096,7 +1107,7 @@ impl NullnetGrpcImpl {
             .await?
         {
             EdgeSetupOutcome::Built(None) => {
-                Err("No valid upstream IP found after NET edge setup").handle_err(location!())
+                Err("No valid upstream IP found after NET edge setup").handle_err(location!())?
             }
             other => Ok(other),
         }
@@ -1148,7 +1159,7 @@ impl NullnetGrpcImpl {
     async fn backend_trigger_impl(
         &self,
         request: Request<BackendTriggerRequest>,
-    ) -> Result<Response<Empty>, Error> {
+    ) -> Result<Response<Empty>, RoutingFailure> {
         let sender_ip = request
             .remote_addr()
             .ok_or("Could not get remote address for backend trigger")
@@ -1236,7 +1247,7 @@ impl NullnetGrpcImpl {
         port: u16,
         sender_ip: IpAddr,
         initiator_container: Option<&str>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), RoutingFailure> {
         routine_log!(
             "Received backend trigger for '{initiator_name}' (port {port}) from {sender_ip} (container: {})",
             initiator_container.unwrap_or("<none>"),
@@ -1252,29 +1263,27 @@ impl NullnetGrpcImpl {
                 .handle_err(location!())?
                 .to_string();
             let stack_map = &guard[&stack];
-            let si = &stack_map[initiator_name];
-            let ServiceInfo::Registered(reg) = si else {
-                Err("Initiator service is not registered").handle_err(location!())?
+            let source = match &stack_map[initiator_name] {
+                ServiceInfo::Registered(reg) => reg
+                    .replicas()
+                    .iter()
+                    .find(|r| {
+                        r.ip() == sender_ip
+                            && initiator_container.is_none_or(|c| r.docker_container() == Some(c))
+                    })
+                    .map(|replica| (reg, replica)),
+                ServiceInfo::Unregistered(_) => None,
             };
-            // Prefer the (ip, container) match when the client supplied a
-            // container name (Docker initiator). Fall back to IP-only when the
-            // container is unknown — host processes, or pre-NFQUEUE callers.
-            let replica = reg
-                .replicas()
-                .iter()
-                .find(|r| {
-                    r.ip() == sender_ip
-                        && initiator_container.is_some_and(|c| r.docker_container() == Some(c))
-                })
-                .or_else(|| {
-                    if initiator_container.is_none() {
-                        reg.replicas().iter().find(|r| r.ip() == sender_ip)
-                    } else {
-                        None
-                    }
-                })
-                .ok_or("No initiator replica found on sender host")
-                .handle_err(location!())?;
+            let Some((reg, replica)) = source else {
+                drop(guard);
+                return Err(self
+                    .trigger_registration_miss(
+                        sender_ip,
+                        initiator_container,
+                        Some((initiator_name, port)),
+                    )
+                    .await);
+            };
             let initiator_ip = replica.ip();
             let initiator_docker = replica.docker_container().map(String::from);
             let first_dep = reg.triggers().get(&port).cloned();
@@ -1335,6 +1344,7 @@ impl NullnetGrpcImpl {
                     &initiator_name,
                     initiator_ip,
                     initiator_docker.as_deref(),
+                    Some(port),
                 )
                 .await?;
                 this.setup_backend_edge_owned(
@@ -1353,10 +1363,29 @@ impl NullnetGrpcImpl {
                     .cancel_backend_session(&key, generation)
                     .await;
                 if matches!(result, Ok(false)) {
+                    let still_registered = this
+                        .services
+                        .read()
+                        .await
+                        .get(&stack)
+                        .and_then(|services| services.get(&initiator_name))
+                        .is_some_and(|service| {
+                            service.has_replica(initiator_ip, initiator_docker.as_deref())
+                        });
+                    if !still_registered {
+                        return Err(this
+                            .trigger_registration_miss(
+                                initiator_ip,
+                                initiator_docker.as_deref(),
+                                Some((&initiator_name, port)),
+                            )
+                            .await);
+                    }
                     this.orchestrator
                         .events
                         .emit(Event::backend_trigger_setup_bailed(initiator_name, port))
                         .await;
+                    return Err(RoutingFailure::Reported("No backend edge was built"));
                 }
             }
             result.map(|_| ())
@@ -1379,7 +1408,7 @@ impl NullnetGrpcImpl {
         initiator_ip: IpAddr,
         initiator_docker: Option<&str>,
         port: u16,
-    ) -> Result<bool, Error> {
+    ) -> Result<bool, RoutingFailure> {
         self.setup_backend_edge_owned(
             stack,
             initiator_name,
@@ -1400,19 +1429,12 @@ impl NullnetGrpcImpl {
         initiator_docker: Option<&str>,
         port: u16,
         owner: Option<(BackendKey, uuid::Uuid)>,
-    ) -> Result<bool, Error> {
+    ) -> Result<bool, RoutingFailure> {
         let Some(edge) = self
             .backend_branch(stack, initiator_name, initiator_ip, initiator_docker, port)
             .await?
         else {
             routine_log!("[trigger] no edge to build for '{initiator_name}' port {port}");
-            self.orchestrator
-                .events
-                .emit(Event::backend_trigger_setup_bailed(
-                    initiator_name.to_string(),
-                    port,
-                ))
-                .await;
             return Ok(false);
         };
 
@@ -1430,7 +1452,7 @@ impl NullnetGrpcImpl {
     async fn egress_trigger_impl(
         &self,
         request: Request<EgressTriggerRequest>,
-    ) -> Result<Response<Empty>, Error> {
+    ) -> Result<Response<Empty>, RoutingFailure> {
         let sender_ip = request
             .remote_addr()
             .ok_or("Could not get remote address for egress trigger")
@@ -1470,7 +1492,7 @@ impl NullnetGrpcImpl {
         &self,
         sender_ip: IpAddr,
         initiator_container: Option<&str>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), RoutingFailure> {
         routine_log!(
             "Received egress trigger from {sender_ip} (container: {})",
             initiator_container.unwrap_or("<none>"),
@@ -1485,7 +1507,9 @@ impl NullnetGrpcImpl {
             .resolve_registered_replica(sender_ip, initiator_container)
             .await
         else {
-            Err("No registered replica matches the egress sender").handle_err(location!())?
+            return Err(self
+                .trigger_registration_miss(sender_ip, initiator_container, None)
+                .await);
         };
 
         // Detached: the client abandons this RPC on its trigger timeout, and a
@@ -1514,6 +1538,7 @@ impl NullnetGrpcImpl {
                 &initiator_name,
                 initiator_ip,
                 initiator_docker.as_deref(),
+                None,
             )
             .await?;
             if built {
@@ -1521,10 +1546,31 @@ impl NullnetGrpcImpl {
                     "[egress] edge up for '{initiator_name}' ({initiator_ip}) -> proxy {proxy_ip}"
                 );
             }
-            Ok::<(), Error>(())
+            Ok::<(), RoutingFailure>(())
         })
         .await??;
         Ok(())
+    }
+
+    async fn trigger_registration_miss(
+        &self,
+        ip: IpAddr,
+        docker: Option<&str>,
+        backend: Option<(&str, u16)>,
+    ) -> RoutingFailure {
+        self.orchestrator
+            .events
+            .registration_miss(
+                ip,
+                docker,
+                backend.map(|(service, _)| service),
+                || match backend {
+                    Some((service, port)) => format!("backend trigger for {service}:{port}"),
+                    None => "egress trigger".to_string(),
+                },
+            )
+            .await;
+        RoutingFailure::Reported("No registered replica matches the trigger sender")
     }
 
     async fn resume_trigger_source(
@@ -1533,7 +1579,8 @@ impl NullnetGrpcImpl {
         service: &str,
         ip: IpAddr,
         docker: Option<&str>,
-    ) -> Result<(), Error> {
+        backend_port: Option<u16>,
+    ) -> Result<(), RoutingFailure> {
         let pending = {
             let services = self.services.read().await;
             let replica = services
@@ -1545,15 +1592,19 @@ impl NullnetGrpcImpl {
                         .iter()
                         .find(|r| r.matches_identity(ip, docker)),
                     ServiceInfo::Unregistered(_) => None,
-                })
-                .ok_or("trigger source disappeared")
-                .handle_err(location!())?;
+                });
+            let Some(replica) = replica else {
+                drop(services);
+                return Err(self
+                    .trigger_registration_miss(ip, docker, backend_port.map(|port| (service, port)))
+                    .await);
+            };
             replica.resume(&self.orchestrator)
         };
         if let Some(pending) = pending
             && !pending.wait().await
         {
-            return Err("trigger source could not be resumed").handle_err(location!());
+            Err("trigger source could not be resumed").handle_err(location!())?;
         }
         Ok(())
     }
@@ -1655,14 +1706,16 @@ impl NullnetGrpcImpl {
     async fn check_egress_destination_impl(
         &self,
         request: Request<EgressPolicyCheck>,
-    ) -> Result<Response<EgressPolicyVerdict>, Error> {
+    ) -> Result<Response<EgressPolicyVerdict>, Status> {
         let sender_ip = request
             .remote_addr()
-            .ok_or("Could not get remote address for egress policy check")
-            .handle_err(location!())?
+            .ok_or_else(|| Status::internal("Missing egress peer address"))?
             .ip();
         let req = request.into_inner();
-        let dst_ip: Ipv4Addr = req.dst_ip.parse().handle_err(location!())?;
+        let dst_ip: Ipv4Addr = req
+            .dst_ip
+            .parse()
+            .map_err(|_| Status::invalid_argument("Invalid egress destination IP"))?;
         let container = if req.initiator_container.is_empty() {
             None
         } else {
@@ -1692,7 +1745,13 @@ impl NullnetGrpcImpl {
             })
         };
         let Some((service_name, policy)) = resolved else {
-            Err("No registered replica matches the egress policy check").handle_err(location!())?
+            self.orchestrator
+                .events
+                .registration_miss(sender_ip, container, None, || format!("egress to {dst_ip}"))
+                .await;
+            return Err(Status::failed_precondition(
+                "No registered replica matches the egress policy check",
+            ));
         };
 
         let allowed = if policy.is_none() {
@@ -1830,7 +1889,8 @@ impl NullnetGrpcImpl {
         self.orchestrator
             .replace_route_conflicts(sender_ip, &[], &containers)
             .handle_err(location!())?;
-        self.apply_services_report(sender_ip, service_list_by_stack, &HashSet::new())
+        let index = self.match_index.read().await;
+        self.apply_services_report(sender_ip, service_list_by_stack, &HashSet::new(), &index)
             .await
     }
 
@@ -1839,9 +1899,18 @@ impl NullnetGrpcImpl {
         sender_ip: IpAddr,
         service_list_by_stack: &ReportedServicesByStack,
         paused: &HashSet<String>,
+        index: &MatchIndex,
     ) -> Result<(), Error> {
         let mut services_mut = self.services.write().await;
 
+        let capacity = |stack: &str, name: &str, service: &ServiceInfo| {
+            let docker = index
+                .get(stack)
+                .and_then(|entries| entries.iter().find(|e| e.name == name))
+                .and_then(|e| e.docker_container.as_deref());
+            service.alert_replica_count(docker)
+        };
+        let mut before_counts = HashMap::new();
         // For every known stack, detect what this sender no longer hosts.
         // Stacks the sender dropped entirely show up with an empty list and
         // get their replicas torn down.
@@ -1853,6 +1922,14 @@ impl NullnetGrpcImpl {
                 continue;
             };
             let changes = detect_services_list_changes(stack_map, sender_ip, stack_list);
+            for change in &changes {
+                if let crate::services::changes::ServiceChange::ReplicaRemoved { name, .. } = change
+                {
+                    before_counts
+                        .entry((stack.clone(), name.clone()))
+                        .or_insert_with(|| capacity(stack, name, &stack_map[name]));
+                }
+            }
             apply_changes(changes, stack_map, None, &self.orchestrator, stack).await;
         }
 
@@ -1867,6 +1944,11 @@ impl NullnetGrpcImpl {
                     .map(|si| !si.has_replica(sender_ip, docker_container.as_deref()))
                     .unwrap_or(false);
                 stack_map.entry(name.clone()).and_modify(|si| {
+                    if matches!(si, ServiceInfo::Unregistered(info) if info.outage_reported) {
+                        before_counts
+                            .entry((stack.clone(), name.clone()))
+                            .or_insert(0);
+                    }
                     si.add_replica(sender_ip, *port, docker_container.clone());
                     if is_new
                         && docker_container
@@ -1877,12 +1959,43 @@ impl NullnetGrpcImpl {
                         reg.mark_replica_suspended(sender_ip, docker_container.as_deref());
                     }
                 });
+                if is_new {
+                    self.orchestrator.events.replica_registered(
+                        sender_ip,
+                        docker_container.as_deref(),
+                        name,
+                    );
+                }
                 if is_new && crate::routine_diagnostics() {
                     self.orchestrator
                         .events
                         .emit(Event::service_registered(name.clone(), stack.clone()))
                         .await;
                 }
+            }
+        }
+
+        for ((stack, name), before) in before_counts {
+            let service = services_mut
+                .get_mut(&stack)
+                .unwrap()
+                .get_mut(&name)
+                .unwrap();
+            let after = capacity(&stack, &name, service);
+            if after < before || before == 0 {
+                if let ServiceInfo::Unregistered(info) = service {
+                    info.outage_reported = true;
+                }
+                self.orchestrator
+                    .events
+                    .emit(Event::replica_count(
+                        name,
+                        stack,
+                        sender_ip.to_string(),
+                        before,
+                        after,
+                    ))
+                    .await;
             }
         }
 
@@ -1901,7 +2014,7 @@ impl NullnetGrpcImpl {
         stack: &str,
         entry: RegisteredEdge,
         entry_setup: EntrySetupContext,
-    ) -> Result<EdgeSetupOutcome, Error> {
+    ) -> Result<EdgeSetupOutcome, RoutingFailure> {
         self.net_edge_setup_owned(
             stack,
             EdgeSetupRequest::Proxy(Box::new(entry), entry_setup),
@@ -1915,7 +2028,7 @@ impl NullnetGrpcImpl {
         stack: &str,
         request: EdgeSetupRequest,
         owner: Option<(BackendKey, uuid::Uuid)>,
-    ) -> Result<EdgeSetupOutcome, Error> {
+    ) -> Result<EdgeSetupOutcome, RoutingFailure> {
         let services = self.services.clone();
         let orchestrator = self.orchestrator.clone();
         let stack = stack.to_string();
@@ -1948,14 +2061,28 @@ where
     rx.await.handle_err(location!())
 }
 
-/// Why a proxy lookup failed, at the granularity the proxy acts on.
-pub(crate) enum ProxyFailure {
-    /// No stack declares this name. Routine: the proxy logs it and moves on.
+/// Keep server-reported routing failures distinct from transport and unreported errors.
+#[derive(Debug)]
+pub(crate) enum RoutingFailure {
+    Reported(&'static str),
+    /// This name is not an ingress entry point.
     UnknownService,
     Other(Error),
 }
 
-impl From<Error> for ProxyFailure {
+impl From<RoutingFailure> for Status {
+    fn from(error: RoutingFailure) -> Self {
+        match error {
+            RoutingFailure::UnknownService => {
+                Self::not_found("No configured entry point for this name")
+            }
+            RoutingFailure::Reported(reason) => Self::failed_precondition(reason),
+            RoutingFailure::Other(error) => Self::internal(error.to_str()),
+        }
+    }
+}
+
+impl From<Error> for RoutingFailure {
     fn from(e: Error) -> Self {
         Self::Other(e)
     }
@@ -2011,7 +2138,7 @@ async fn run_net_edge_setup(
     stack: String,
     request: EdgeSetupRequest,
     owner: Option<(BackendKey, uuid::Uuid)>,
-) -> Result<EdgeSetupOutcome, Error> {
+) -> Result<EdgeSetupOutcome, RoutingFailure> {
     let outcome = match request {
         EdgeSetupRequest::Proxy(edge, entry_setup) => {
             let (client_ethernet, client) = edge.client;
@@ -2071,6 +2198,7 @@ async fn run_net_edge_setup(
             }],
             false,
         ),
+        EdgeOutcome::Reported(reason) => return Err(RoutingFailure::Reported(reason)),
         EdgeOutcome::Failed => (Vec::new(), true),
     };
 
@@ -2319,39 +2447,20 @@ async fn setup_edge(
     ) {
         Ok(net_id) => net_id,
         Err(error) => {
-            match error {
-                NetIdAllocationError::Exhausted => {
-                    eprintln!("NET ID pool exhausted");
-                    orchestrator
-                        .events
-                        .emit(Event::net_id_pool_exhausted(
-                            server_name.clone(),
-                            client_ethernet.to_string(),
-                        ))
-                        .await;
-                }
-                NetIdAllocationError::RouteConflicts => {
-                    eprintln!("No NET ID is compatible with endpoint routes");
-                    orchestrator
-                        .events
-                        .emit(Event::net_id_route_conflicts(
-                            server_name.clone(),
-                            client_ethernet.to_string(),
-                            server_ethernet.to_string(),
-                        ))
-                        .await;
-                }
-                NetIdAllocationError::ConflictDataUnavailable => {
-                    eprintln!("Endpoint route conflict data is unavailable");
-                }
-            }
             // remove placeholder
             if let Some(stack_map) = services.write().await.get_mut(stack)
                 && let Some(ServiceInfo::Registered(reg)) = stack_map.get_mut(&server_name)
             {
                 reg.remove_pending_client_if(&client, &reservation);
             }
-            return EdgeOutcome::Failed;
+            return match orchestrator
+                .events
+                .allocation_failure(error, &server_name, client_ethernet, server_ethernet)
+                .await
+            {
+                Some(reason) => EdgeOutcome::Reported(reason),
+                None => EdgeOutcome::Failed,
+            };
         }
     };
 
@@ -2471,7 +2580,7 @@ async fn setup_edge(
         if client.is_proxy().is_some() {
             orchestrator
                 .events
-                .emit(Event::setup_timeout(net_id, server_name.clone()))
+                .emit(Event::edge_setup_unconfirmed(net_id, server_name.clone()))
                 .await;
         }
         // rollback
@@ -2491,7 +2600,11 @@ async fn setup_edge(
         {
             reg.remove_pending_client_if(&client, &reservation);
         }
-        return EdgeOutcome::Failed;
+        return if client.is_proxy().is_some() {
+            EdgeOutcome::Reported("Endpoint setup or activation was not confirmed")
+        } else {
+            EdgeOutcome::Failed
+        };
     }
 
     let (Some(net_ip_server), Some(net_ip_client)) = (server_ok, client_ok) else {
@@ -2613,6 +2726,7 @@ enum EdgeOutcome {
         ingress: Option<PendingIngress>,
     },
     Failed,
+    Reported(&'static str),
 }
 
 struct SuccessfulEdge {
@@ -2713,10 +2827,7 @@ impl NullnetGrpc for NullnetGrpcImpl {
     }
 
     async fn proxy(&self, req: Request<ProxyRequest>) -> Result<Response<Upstream>, Status> {
-        self.proxy_impl(req).await.map_err(|err| match err {
-            ProxyFailure::UnknownService => Status::not_found("Service not found in any stack"),
-            ProxyFailure::Other(e) => Status::internal(e.to_str()),
-        })
+        self.proxy_impl(req).await.map_err(Status::from)
     }
 
     async fn proxy_connection_closed(
@@ -2732,9 +2843,7 @@ impl NullnetGrpc for NullnetGrpcImpl {
         &self,
         req: Request<BackendTriggerRequest>,
     ) -> Result<Response<Empty>, Status> {
-        self.backend_trigger_impl(req)
-            .await
-            .map_err(|err| Status::internal(err.to_str()))
+        self.backend_trigger_impl(req).await.map_err(Status::from)
     }
 
     async fn backend_liveness(
@@ -2759,9 +2868,7 @@ impl NullnetGrpc for NullnetGrpcImpl {
         &self,
         req: Request<EgressTriggerRequest>,
     ) -> Result<Response<Empty>, Status> {
-        self.egress_trigger_impl(req)
-            .await
-            .map_err(|err| Status::internal(err.to_str()))
+        self.egress_trigger_impl(req).await.map_err(Status::from)
     }
 
     async fn report_egress_destination(
@@ -2777,9 +2884,7 @@ impl NullnetGrpc for NullnetGrpcImpl {
         &self,
         req: Request<EgressPolicyCheck>,
     ) -> Result<Response<EgressPolicyVerdict>, Status> {
-        self.check_egress_destination_impl(req)
-            .await
-            .map_err(|err| Status::internal(err.to_str()))
+        self.check_egress_destination_impl(req).await
     }
 
     async fn check_ingress(
@@ -2892,6 +2997,7 @@ impl NullnetGrpc for NullnetGrpcImpl {
     }
 
     async fn report_event(&self, req: Request<AgentEvent>) -> Result<Response<Empty>, Status> {
+        let node = req.remote_addr().map(|addr| addr.ip());
         let Some(kind) = req.into_inner().event else {
             return Ok(Response::new(Empty {}));
         };
@@ -3026,7 +3132,7 @@ impl NullnetGrpc for NullnetGrpcImpl {
             // Older proxies may still report this routine success event.
             AgentEventKind::ProxyRequestRouted(_) => return Ok(Response::new(Empty {})),
         };
-        self.orchestrator.events.emit(event).await;
+        self.orchestrator.events.emit_from(node, event).await;
         Ok(Response::new(Empty {}))
     }
 }

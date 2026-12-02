@@ -30,6 +30,43 @@ pub(crate) struct MatchEntry {
 /// Stack name → its services' match entries. Rebuilt on every load/reload.
 pub(crate) type MatchIndex = HashMap<String, Vec<MatchEntry>>;
 
+pub(crate) async fn report_incompatible_declarations(
+    index: &MatchIndex,
+    previous: Option<&MatchIndex>,
+    events: &crate::events::EventStore,
+) {
+    if *crate::env::NET_TYPE != nullnet_grpc_lib::nullnet_grpc::Net::Vlan {
+        return;
+    }
+    for (stack, entries) in index {
+        for entry in entries
+            .iter()
+            .filter(|entry| entry.docker_container.is_some())
+        {
+            let existing = previous
+                .and_then(|index| index.get(stack))
+                .is_some_and(|entries| {
+                    entries.iter().any(|old| {
+                        old.name == entry.name
+                            && old.docker_container.is_some()
+                            && old.host_ip == entry.host_ip
+                    })
+                });
+            if !existing {
+                events
+                    .emit(crate::events::Event::service_declaration_skipped(
+                        entry
+                            .host_ip
+                            .map_or_else(|| "all nodes".to_string(), |ip| ip.to_string()),
+                        entry.name.clone(),
+                        format!("{stack}: Docker services require VXLAN network type"),
+                    ))
+                    .await;
+            }
+        }
+    }
+}
+
 /// A parsed, validated `[[route]]` entry: an HTTP(S) dispatch rule matching
 /// `host` + a `path` prefix, to either an existing (in-stack, http-protocol)
 /// service or a literal redirect. See docs/http-path-routing-design.md.
