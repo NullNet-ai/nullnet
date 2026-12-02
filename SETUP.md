@@ -107,6 +107,15 @@ backward-compatible stages.
   created on first start along with any parent directories. Defaults to `/var/nullnet/data/nullnet.db`
   if unset.
 
+  To enable email alerts, set all three variables in the server's private environment file:
+  `SENDGRID_API_KEY` (Mail Send permission), `EMAIL_ALERT_FROM` (verified sender), and
+  `EMAIL_ALERT_TO` (one mailbox or distribution list). Restart the server to apply.
+  The first enable starts with new warning and error events. Subsequent starts resume
+  from `<DATABASE_URL>.email-alert-cursor`. Keep that file with its database.
+  The worker attempts each email once, logs failures in the server journal, and moves on.
+  A restart between the send attempt and the checkpoint write can repeat that attempt.
+  The server needs working DNS and outbound HTTPS to `api.sendgrid.com` on TCP port 443.
+
   Set `IPINFO_DISABLED=true` when GeoIP/ASN enrichment is not needed. This prevents provider
   lookups and the fallback GeoIP database downloads entirely.
 
