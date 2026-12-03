@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           token: ${{ secrets.NULLNET_LAB_READ_TOKEN || github.token }}
           repository: NullNet-ai/nullnet-lab
@@ -103,7 +103,7 @@ jobs:
             echo "**FAIL** · Setup failed before the suite started. See the first failed step." >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: traffic-checks-report
