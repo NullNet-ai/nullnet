@@ -1948,7 +1948,9 @@ impl NullnetGrpcImpl {
                         before_counts
                             .entry((stack.clone(), name.clone()))
                             .or_insert_with(|| match si {
-                                ServiceInfo::Unregistered(info) => info.outage_reported.then_some(0),
+                                ServiceInfo::Unregistered(info) => {
+                                    info.outage_reported.then_some(0)
+                                }
                                 ServiceInfo::Registered(_) => Some(capacity(stack, name, si)),
                             });
                     }

@@ -155,7 +155,18 @@ async fn run(
     mut commits: watch::Receiver<()>,
 ) {
     loop {
-        match events.alerts_after(cursor).await {
+        let rows = match events.alerts_after(cursor).await {
+            Err(error) => {
+                eprintln!(
+                    "Cannot read email alerts after event #{cursor}: {}. Retrying once in 5s.",
+                    error.to_str()
+                );
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                events.alerts_after(cursor).await
+            }
+            rows => rows,
+        };
+        match rows {
             Ok(rows) if !rows.is_empty() => {
                 for row in rows {
                     if let Err(e) = mailer.send(&url, &row).await {
@@ -268,7 +279,10 @@ mod tests {
             .emit(Event::net_id_pool_exhausted("second".into(), "node".into()))
             .await;
         store.flush().await;
-        for expected in ["\n\nfirst · unavailable: api\n\n{", "\n\nsecond · node\n\n{"] {
+        for expected in [
+            "\n\nfirst · unavailable: api\n\n{",
+            "\n\nsecond · node\n\n{",
+        ] {
             let body = tokio::time::timeout(Duration::from_secs(8), requests.recv())
                 .await
                 .unwrap()
@@ -290,7 +304,13 @@ mod tests {
         store.flush().await;
         let cursor = load_cursor(&db.events(), &checkpoint).await.unwrap();
         let receiver = db.email_alert_commits.as_ref().unwrap().subscribe();
-        let resumed = tokio::spawn(run(
+        // Make the first backlog read fail, then restore the table without a new alert.
+        use diesel::{Connection, RunQueryDsl, SqliteConnection};
+        let mut sql = SqliteConnection::establish(dir.join("test.db").to_str().unwrap()).unwrap();
+        diesel::sql_query("ALTER TABLE events RENAME TO unavailable_events")
+            .execute(&mut sql)
+            .unwrap();
+        let mut worker = Box::pin(run(
             db.events(),
             mailer(),
             url,
@@ -298,7 +318,13 @@ mod tests {
             cursor,
             receiver,
         ));
-        let body = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        assert!(futures::poll!(&mut worker).is_pending());
+        let resumed = tokio::spawn(worker);
+        drop(db.hold_connection().await);
+        diesel::sql_query("ALTER TABLE unavailable_events RENAME TO events")
+            .execute(&mut sql)
+            .unwrap();
+        let body = tokio::time::timeout(Duration::from_secs(10), requests.recv())
             .await
             .unwrap()
             .unwrap();

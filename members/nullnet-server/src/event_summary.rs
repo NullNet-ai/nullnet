@@ -71,11 +71,9 @@ pub(crate) fn event_summary(event: &Value) -> Option<String> {
             field("container"),
             field("dst_ip"),
         ),
-        "service_registered" | "service_unregistered" => format!(
-            "{} · {}",
-            field("name"),
-            field("stack"),
-        ),
+        "service_registered" | "service_unregistered" => {
+            format!("{} · {}", field("name"), field("stack"),)
+        }
         "service_declaration_skipped" => format!(
             "{} · {} · {}",
             field("service"),
@@ -163,11 +161,9 @@ pub(crate) fn event_summary(event: &Value) -> Option<String> {
                 "unreachable"
             },
         ),
-        "proxy_client_timed_out" | "net_id_pool_exhausted" => format!(
-            "{} · {}",
-            field("service"),
-            field("client_ip"),
-        ),
+        "proxy_client_timed_out" | "net_id_pool_exhausted" => {
+            format!("{} · {}", field("service"), field("client_ip"),)
+        }
         "max_networks_limit_enforced" => format!(
             "{} · proxy {} · net {} · limit {}",
             field("service"),
@@ -229,11 +225,9 @@ pub(crate) fn event_summary(event: &Value) -> Option<String> {
             field("error_reason"),
         ),
         "vlan_teardown_failed" => format!("vlan {} · {}", field("vlan_id"), field("error_reason")),
-        "dnat_install_failed" | "dnat_removal_failed" => format!(
-            "port {} → {}",
-            field("port"),
-            field("overlay_ip"),
-        ),
+        "dnat_install_failed" | "dnat_removal_failed" => {
+            format!("port {} → {}", field("port"), field("overlay_ip"),)
+        }
         "host_mapping_failed" => {
             let host = format!("{} → {}", field("hostname"), field("ip"));
             match event["docker_container"].as_str().filter(|s| !s.is_empty()) {
@@ -242,11 +236,9 @@ pub(crate) fn event_summary(event: &Value) -> Option<String> {
             }
         }
         "control_channel_closed" | "control_channel_established" => "—".into(),
-        "control_channel_ack_failed" => format!(
-            "{} · msg {}",
-            field("message_type"),
-            field("msg_id"),
-        ),
+        "control_channel_ack_failed" => {
+            format!("{} · msg {}", field("message_type"), field("msg_id"),)
+        }
         "services_list_update_failed" => format!(
             "{} services · {}",
             field("num_services"),
@@ -265,12 +257,12 @@ pub(crate) fn event_summary(event: &Value) -> Option<String> {
             field("dst_port"),
             field("error_message"),
         ),
-        "gateway_forward_install_failed" => format!(
-            "vxlan {} · {}",
-            field("vxlan_id"),
-            field("br_net"),
-        ),
-        "vxlan_environment_failed" | "conntrack_subscribe_failed" | "mss_clamp_install_failed" => field("error_message"),
+        "gateway_forward_install_failed" => {
+            format!("vxlan {} · {}", field("vxlan_id"), field("br_net"),)
+        }
+        "vxlan_environment_failed" | "conntrack_subscribe_failed" | "mss_clamp_install_failed" => {
+            field("error_message")
+        }
         "device_event_bypass_changed" => format!(
             "Device-event bypass {}: {}",
             if flag("available") {
@@ -294,11 +286,9 @@ pub(crate) fn event_summary(event: &Value) -> Option<String> {
             field("signal"),
         ),
         "firewall_rules_load_failed" => format!("{} · {}", field("path"), field("error_message")),
-        "container_suspend_failed" | "container_resume_failed" => format!(
-            "{} · {}",
-            field("docker_container"),
-            field("error_message"),
-        ),
+        "container_suspend_failed" | "container_resume_failed" => {
+            format!("{} · {}", field("docker_container"), field("error_message"),)
+        }
         "backend_trigger_setup_timed_out" => format!(
             "{}:{} · {} · {}",
             field("service_name"),
@@ -319,11 +309,9 @@ pub(crate) fn event_summary(event: &Value) -> Option<String> {
             event["docker_container"].as_str().unwrap_or("—"),
             field("error_message"),
         ),
-        "nfqueue_bind_failed" => format!(
-            "queue {} · {}",
-            field("queue_id"),
-            field("error_message"),
-        ),
+        "nfqueue_bind_failed" => {
+            format!("queue {} · {}", field("queue_id"), field("error_message"),)
+        }
         "egress_policy_check_failed" => format!(
             "{} → {} · {}",
             field("docker_container"),
@@ -334,7 +322,9 @@ pub(crate) fn event_summary(event: &Value) -> Option<String> {
         "vxlan_setup_completed" => format!("vxlan {} · {}", field("vxlan_id"), field("ns_name")),
         "vlan_setup_completed" => format!("vlan {}", field("vlan_id")),
         "services_list_updated" => format!("{} services", field("num_services")),
-        "upstream_lookup_failed" | "tcp_upstream_connect_failed" | "udp_upstream_connect_failed" => format!(
+        "upstream_lookup_failed"
+        | "tcp_upstream_connect_failed"
+        | "udp_upstream_connect_failed" => format!(
             "{} · {} · {}",
             field("service_name"),
             field("client_ip"),
@@ -359,12 +349,13 @@ pub(crate) fn event_summary(event: &Value) -> Option<String> {
                 "Retaining last loaded certificate"
             },
         ),
-        "ui_tls_certificate_active" | "certificate_installed" | "certificate_renewed" | "certificate_removed" => field("domain"),
-        "certificate_renewal_failed" | "certificate_credentials_store_failed" => format!(
-            "{} · {}",
-            field("domain"),
-            field("error_message"),
-        ),
+        "ui_tls_certificate_active"
+        | "certificate_installed"
+        | "certificate_renewed"
+        | "certificate_removed" => field("domain"),
+        "certificate_renewal_failed" | "certificate_credentials_store_failed" => {
+            format!("{} · {}", field("domain"), field("error_message"),)
+        }
         _ => return None,
     })
 }
