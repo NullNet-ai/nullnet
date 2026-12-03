@@ -18,6 +18,7 @@ mod crypto;
 mod db;
 mod email_alerts;
 mod env;
+mod event_summary;
 mod events;
 mod geo;
 mod graphviz;

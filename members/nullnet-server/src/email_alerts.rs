@@ -23,10 +23,12 @@ impl Mailer {
         );
         let timestamp = chrono::DateTime::from_timestamp(row.timestamp, 0)
             .map_or_else(|| row.timestamp.to_string(), |t| t.to_rfc3339());
-        let body = format!(
-            "{subject}\nEvent #{} at {timestamp}\n\n{}",
-            row.id, row.payload
-        );
+        let summary = serde_json::from_str(&row.payload)
+            .ok()
+            .and_then(|event| crate::event_summary::event_summary(&event))
+            .map(|line| format!("{line}\n\n"))
+            .unwrap_or_default();
+        let body = format!("{subject}\n{timestamp}\n\n{summary}{}", row.payload);
         let mail = serde_json::json!({
             "from": {"email": self.from},
             "personalizations": [{"to": [{"email": self.to}]}],
@@ -259,17 +261,20 @@ mod tests {
         store
             .emit(Event::node_connected("informational".into()))
             .await;
-        store.emit(warning("first")).await;
+        store
+            .emit(Event::node_disconnected("first".into(), vec!["api".into()]))
+            .await;
         store
             .emit(Event::net_id_pool_exhausted("second".into(), "node".into()))
             .await;
         store.flush().await;
-        for expected in ["first", "second"] {
+        for expected in ["\n\nfirst · unavailable: api\n\n{", "\n\nsecond · node\n\n{"] {
             let body = tokio::time::timeout(Duration::from_secs(8), requests.recv())
                 .await
                 .unwrap()
                 .unwrap();
             assert!(body.contains(expected), "{body}");
+            assert!(chrono::DateTime::parse_from_rfc3339(body.lines().nth(1).unwrap()).is_ok());
         }
         tokio::time::timeout(Duration::from_secs(5), async {
             while tokio::fs::read_to_string(&checkpoint).await.unwrap().trim() != "4" {

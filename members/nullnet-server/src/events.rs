@@ -37,6 +37,12 @@ impl Severity {
     }
 }
 
+pub(crate) fn add_event_summary(event: &mut serde_json::Value) {
+    if let Some(summary) = crate::event_summary::event_summary(event) {
+        event["summary"] = summary.into();
+    }
+}
+
 /// Wraps an event with its severity for serialization. Produces a flat JSON
 /// object: `{"type":"...","severity":"...","field":...}`.
 #[derive(Serialize)]
@@ -1882,18 +1888,17 @@ impl EventStore {
         let events = rows
             .into_iter()
             .map(|row| {
-                let mut obj = serde_json::from_str::<serde_json::Value>(&row.payload)
+                let obj = serde_json::from_str::<serde_json::Value>(&row.payload)
                     .ok()
                     .and_then(|v| match v {
                         serde_json::Value::Object(map) => Some(map),
                         _ => None,
                     })
                     .unwrap_or_default();
-                obj.insert(
-                    "severity".to_string(),
-                    serde_json::Value::String(row.severity),
-                );
-                serde_json::Value::Object(obj)
+                let mut event = serde_json::Value::Object(obj);
+                add_event_summary(&mut event);
+                event["severity"] = serde_json::Value::String(row.severity);
+                event
             })
             .collect();
         EventPage {

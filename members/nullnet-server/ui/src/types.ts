@@ -174,7 +174,7 @@ export interface UserJson {
 
 export type Severity = 'info' | 'warning' | 'error';
 
-type WithSeverity = { severity: Severity; timestamp: number };
+type WithSeverity = { summary: string; severity: Severity; timestamp: number };
 
 export type EventJson =
   | WithSeverity & { type: 'session_persistence_overflow'; dropped_updates: number }
