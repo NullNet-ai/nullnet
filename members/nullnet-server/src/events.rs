@@ -775,8 +775,10 @@ impl Event {
                 }
             }
             Self::ServiceReplicaCountChanged { after: 0, .. } => Severity::Error,
-            Self::ServiceReplicaCountChanged { before: 0, .. }
-            | Self::ReplicaUnregistered {
+            Self::ServiceReplicaCountChanged { before, after, .. } if after > before => {
+                Severity::Info
+            }
+            Self::ReplicaUnregistered {
                 persistent: false, ..
             }
             | Self::ControlChannelClosed { .. }

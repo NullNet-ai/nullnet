@@ -3233,9 +3233,13 @@ async fn replica_alerts_follow_the_completed_report() {
         .await
         .unwrap();
     assert_eq!(transitions(), [(2, 1, Severity::Warning)]);
+    let restored = [task(1, 'c'), task(2, 'd')];
+    server.apply_services_list(node, &restored).await.unwrap();
+    server.apply_services_list(node, &restored).await.unwrap();
+    assert_eq!(transitions(), [(1, 2, Severity::Info)]);
     server.apply_services_list(node, &[]).await.unwrap();
     server.apply_services_list(node, &[]).await.unwrap();
-    assert_eq!(transitions(), [(1, 0, Severity::Error)]);
+    assert_eq!(transitions(), [(2, 0, Severity::Error)]);
     server
         .apply_services_list(node, &[task(1, 'd')])
         .await
