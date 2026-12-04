@@ -174,7 +174,7 @@ export interface UserJson {
 
 export type Severity = 'info' | 'warning' | 'error';
 
-type WithSeverity = { severity: Severity; timestamp: number };
+type WithSeverity = { summary: string; severity: Severity; timestamp: number };
 
 export type EventJson =
   | WithSeverity & { type: 'session_persistence_overflow'; dropped_updates: number }
@@ -231,7 +231,7 @@ export type EventJson =
   | WithSeverity & { type: 'file_watch_failed'; target: string; error_message: string }
   | WithSeverity & { type: 'port_mapping_conflict'; stack_a: string; service_a: string; stack_b: string; service_b: string; protocol: string; listen_port: number }
   // Client error events
-  | WithSeverity & { type: 'vxlan_setup_failed'; vxlan_id: number; ns_name: string; error_code: number }
+  | WithSeverity & { type: 'vxlan_setup_failed'; vxlan_id: number; ns_name: string; error_code: number; detail?: string }
   | WithSeverity & { type: 'vlan_setup_failed'; vlan_id: number; local_veth: string; error_reason: string }
   | WithSeverity & { type: 'vxlan_teardown_failed'; vxlan_id: number; ns_name: string; error_code: number }
   | WithSeverity & { type: 'vlan_teardown_failed'; vlan_id: number; error_reason: string }

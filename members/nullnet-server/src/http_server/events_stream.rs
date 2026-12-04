@@ -1,6 +1,6 @@
 use super::auth::{AuthContext, require_scope};
 use crate::auth::Scope;
-use crate::events::EventEnvelope;
+use crate::events::{EventEnvelope, add_event_summary};
 use crate::http_server::AppState;
 use axum::extract::{Extension, State};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -29,9 +29,9 @@ pub(crate) async fn events_stream_handler(
                 severity: e.severity(),
                 event: &e,
             };
-            Ok::<_, Infallible>(
-                SseEvent::default().data(serde_json::to_string(&env).unwrap_or_default()),
-            )
+            let mut value = serde_json::to_value(env).unwrap_or_default();
+            add_event_summary(&mut value);
+            Ok::<_, Infallible>(SseEvent::default().data(value.to_string()))
         })
     });
 

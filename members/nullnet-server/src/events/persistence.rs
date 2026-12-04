@@ -163,8 +163,15 @@ async fn persist(
                 payload,
             })
             .collect();
+        let wake = db.email_alert_commits.as_ref().filter(|_| {
+            rows.iter()
+                .any(|row| matches!(row.severity, "warning" | "error"))
+        });
         match db.events().insert_batch(rows).await {
             Ok(()) => {
+                if let Some(wake) = wake {
+                    wake.send_replace(());
+                }
                 for event in events {
                     let _ = live.send(event.clone());
                 }

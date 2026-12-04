@@ -1,3 +1,5 @@
+import EmailAlertDialog from '../components/EmailAlertDialog';
+import { useAuth } from '../AuthContext';
 import RefreshStatus from '../components/RefreshStatus';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
@@ -12,186 +14,6 @@ const SEVERITY_COLOR: Record<Severity, string> = {
   warning: 'var(--amber)',
   error: 'var(--red, #f87171)',
 };
-
-function eventDetail(e: EventJson): string {
-  switch (e.type) {
-    case 'session_persistence_overflow':
-      return `${e.dropped_updates} session updates lost · history recording interrupted`;
-    case 'session_persistence_failed':
-      return `${e.queued_updates} session updates queued · networking continues · ${e.error_message}`;
-    case 'session_persistence_recovered':
-      return `Session persistence recovered · ${e.queued_updates} updates draining`;
-    case 'event_persistence_overflow':
-      return `${e.dropped_events} events dropped because persistence could not keep up`;
-    case 'event_persistence_failed':
-      return `${e.queued_events} queued · ${e.error_message}`;
-    case 'event_persistence_recovered':
-      return `Persistence recovered · ${e.queued_events} events draining`;
-    case 'node_connected':
-      return e.ip;
-    case 'node_disconnected':
-      return e.unavailable_services?.length ? `${e.ip} · unavailable: ${e.unavailable_services.join(', ')}` : e.ip;
-    case 'service_replica_count_changed':
-      return `${e.stack}/${e.service} · ${e.before} → ${e.after} registered replicas · ${e.node}`;
-    case 'replica_unregistered':
-      return `${e.node} · ${e.container} · ${e.operation} denied while unregistered`;
-    case 'egress_replica_unregistered':
-      return `${e.node} · ${e.container} → ${e.dst_ip} · egress denied while unregistered`;
-    case 'service_registered':
-    case 'service_unregistered':
-      return `${e.name} · ${e.stack}`;
-    case 'service_declaration_skipped':
-      return `${e.service} · ${e.node} · ${e.reason}`;
-    case 'setup_started':
-      return `net ${e.net_id} · ${e.service} ← ${e.client_ip}`;
-    case 'setup_ack':
-      return `net ${e.net_id} · ${e.service} · ${e.latency_ms}ms`;
-    case 'edge_setup_unconfirmed':
-      return `net ${e.net_id} · ${e.service} · endpoint setup or activation was not confirmed`;
-    case 'setup_timeout':
-      return `net ${e.net_id} · ${e.service}`;
-    case 'ingress_owner_lost':
-      return `${e.stack} · ingress edge unwound, its client was gone`;
-    case 'egress_reservation_reclaimed':
-      return `${e.service} · ${e.initiator_ip} · stranded ${e.stranded_secs}s, egress rebuilt`;
-    case 'edge_promotion_lost':
-      return `net ${e.net_id} · ${e.service} · replica ${e.replica_ip} gone mid-setup`;
-    case 'session_created':
-      return `net ${e.net_id} · ${e.service} ← ${e.client_ip}`;
-    case 'session_torn_down':
-      return `net ${e.net_id} · ${e.service} · ${e.client_ip}`;
-    case 'net_teardown_unconfirmed':
-      return `net ${e.net_id} · ${e.node_ip} teardown overdue; ID kept reserved`;
-    case 'observation_changed':
-      return `${e.stack} · observation #${e.observation_id} ${e.action}`;
-    case 'config_reloaded':
-    case 'config_stack_removed':
-      return e.stack;
-    case 'route_conflict':
-      return `${e.host}${e.path} · ${e.stack_a} vs ${e.stack_b}`;
-    case 'service_name_conflict':
-      return `${e.service} · ${e.stack_a} vs ${e.stack_b}`;
-    case 'all_replicas_removed':
-      return `${e.service} · ${e.stack} · ${e.ip}`;
-    case 'service_reachability_toggled':
-      return `${e.service} · ${e.stack} · ${e.reachable ? 'reachable' : 'unreachable'}`;
-    case 'proxy_client_timed_out':
-      return `${e.service} · ${e.client_ip}`;
-    case 'max_networks_limit_enforced':
-      return `${e.service} · proxy ${e.proxy_ip} · net ${e.net_id} · limit ${e.limit}`;
-    case 'ingress_congestion_control_changed':
-      return e.active
-        ? `${e.node_ip} · congestion multiplexing activated`
-        : `${e.node_ip} · congestion multiplexing deactivated`;
-    case 'ingress_congestion_recovery_started':
-      return `${e.node_ip} · dedicated setup recovery test started`;
-    case 'net_id_pool_exhausted':
-      return `${e.service} · ${e.client_ip}`;
-    case 'ingress_setup_failed':
-      return [e.service, e.client_ip, e.reason].filter(Boolean).join(' · ');
-    case 'ingress_service_unregistered':
-      return `${e.stack}/${e.service} · ingress requested with no registered replica`;
-    case 'net_id_route_conflicts':
-      return `${e.service} · ${e.first_ip} ↔ ${e.second_ip} · no compatible network ID`;
-    case 'backend_trigger_setup_bailed':
-      return `${e.service} · port ${e.port}`;
-    case 'file_watch_failed':
-      return `${e.target} · ${e.error_message}`;
-    case 'port_mapping_conflict':
-      return `${e.protocol}/${e.listen_port} · ${e.stack_a}/${e.service_a} vs ${e.stack_b}/${e.service_b}`;
-    // Client error
-    case 'vxlan_setup_failed':
-    case 'vxlan_teardown_failed':
-      return `vxlan ${e.vxlan_id} · ${e.ns_name} · code ${e.error_code}`;
-    case 'vlan_setup_failed':
-      return `vlan ${e.vlan_id} · ${e.local_veth} · ${e.error_reason}`;
-    case 'vlan_teardown_failed':
-      return `vlan ${e.vlan_id} · ${e.error_reason}`;
-    case 'dnat_install_failed':
-    case 'dnat_removal_failed':
-      return `port ${e.port} → ${e.overlay_ip}`;
-    case 'host_mapping_failed':
-      return `${e.hostname} → ${e.ip}${e.docker_container ? ` (${e.docker_container})` : ''}`;
-    case 'control_channel_closed':
-      return '—';
-    case 'control_channel_ack_failed':
-      return `${e.message_type} · msg ${e.msg_id}`;
-    case 'services_list_update_failed':
-      return `${e.num_services} services · ${e.error_message}`;
-    case 'backend_trigger_send_failed':
-      return `${e.service_name} · port ${e.port} · ${e.error_message}`;
-    case 'egress_trigger_send_failed':
-      return `${e.service_name} → ${e.dst_ip}:${e.dst_port} · ${e.error_message}`;
-    case 'gateway_forward_install_failed':
-      return `vxlan ${e.vxlan_id} · ${e.br_net}`;
-    case 'vxlan_environment_failed':
-      return e.error_message;
-    case 'device_event_bypass_changed':
-      return `Device-event bypass ${e.available ? 'active' : 'unavailable'}: ${e.detail}`;
-    case 'edge_data_plane_status':
-      return `net ${e.net_id} · ${e.docker_container} · ${e.local_ip} → ${e.destination_ip} · ${e.reachable ? 'recovered' : 'unreachable (likely EHOSTUNREACH)'} (${e.signal})`;
-    case 'firewall_rules_load_failed':
-      return `${e.path} · ${e.error_message}`;
-    case 'container_suspend_failed':
-    case 'container_resume_failed':
-      return `${e.docker_container} · ${e.error_message}`;
-    case 'backend_trigger_setup_timed_out':
-      return `${e.service_name}:${e.port} · ${e.docker_container} · ${e.error_message}`;
-    case 'egress_steer_setup_timed_out':
-      return `${e.docker_container} → ${e.dst_ip}:${e.dst_port} · ${e.error_message}`;
-    case 'egress_steer_install_failed':
-      return `vxlan ${e.vxlan_id} · ${e.docker_container ?? '—'} · ${e.error_message}`;
-    case 'nfqueue_bind_failed':
-      return `queue ${e.queue_id} · ${e.error_message}`;
-    case 'conntrack_subscribe_failed':
-      return e.error_message;
-    case 'mss_clamp_install_failed':
-      return e.error_message;
-    case 'egress_policy_check_failed':
-      return `${e.docker_container} → ${e.dst_ip} · ${e.error_message}`;
-    case 'conntrack_flush_failed':
-      return `${e.ip} · ${e.error_message}`;
-    // Client info
-    case 'vxlan_setup_completed':
-      return `vxlan ${e.vxlan_id} · ${e.ns_name}`;
-    case 'vlan_setup_completed':
-      return `vlan ${e.vlan_id}`;
-    case 'control_channel_established':
-      return '—';
-    case 'services_list_updated':
-      return `${e.num_services} services`;
-    // Proxy error
-    case 'upstream_lookup_failed':
-      return `${e.service_name} · ${e.client_ip} · ${e.error_message}`;
-    case 'upstream_ip_parse_failed':
-      return `${e.raw_ip} · ${e.service_name}`;
-    case 'proxy_client_not_inet':
-      return e.address_family;
-    case 'tls_certificate_invalid':
-      return `${e.domain} · ${e.reason}`;
-    case 'tcp_listener_bind_failed':
-    case 'udp_listener_bind_failed':
-      return `:${e.listen_port} · ${e.service_name} · ${e.error_message}`;
-    case 'tcp_upstream_connect_failed':
-    case 'udp_upstream_connect_failed':
-      return `${e.service_name} · ${e.client_ip} · ${e.error_message}`;
-    // Certificate events
-    case 'ui_tls_certificate_unavailable':
-      return `${e.domain} · ${e.reason} · ${e.using_self_signed ? 'Using self-signed setup certificate' : 'Retaining last loaded certificate'}`;
-    case 'ui_tls_certificate_active':
-    case 'certificate_installed':
-    case 'certificate_renewed':
-    case 'certificate_removed':
-      return e.domain;
-    case 'certificate_renewal_failed':
-    case 'certificate_credentials_store_failed':
-      return `${e.domain} · ${e.error_message}`;
-    // Proxy info
-    case 'proxy_connected':
-    case 'proxy_disconnected':
-      return e.ip;
-  }
-}
 
 const MAX_EVENTS = 500;
 const PAGE_SIZE = 100;
@@ -215,6 +37,8 @@ async function fetchEventsPage(
 }
 
 export default function Events() {
+  const { user } = useAuth();
+  const [emailOpen, setEmailOpen] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedKind = searchParams.get('kind') ?? '';
   const kindFilter = isSupportedEventKind(requestedKind) ? requestedKind : '';
@@ -349,7 +173,9 @@ export default function Events() {
           <span className="hero-label">
             {kindFilter ? `${kindFilter} events` : severityFilter ? `${severityFilter} events` : 'events loaded'}
           </span>
+          {user?.role === 'admin' && <button className="card-action" style={{ marginLeft: 'auto', background: 'none', border: 0, cursor: 'pointer' }} onClick={() => setEmailOpen(true)}>Email alerts</button>}
         </div>
+        {emailOpen && <EmailAlertDialog onClose={() => setEmailOpen(false)} />}
 
         <div className="card">
           <div className="card-head" style={{ gap: 8, flexWrap: 'wrap' }}>
@@ -456,7 +282,7 @@ export default function Events() {
                       </span>
                     </td>
                     <td style={{ fontFamily: "'JetBrains Mono',monospace", fontSize: 11, color: 'var(--t1)' }}>
-                      {eventDetail(e)}
+                      {e.summary}
                     </td>
                   </tr>
                 ))}

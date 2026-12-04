@@ -4,6 +4,7 @@ All Nullnet releases with the relative changes are documented in this file.
 
 ## [UNRELEASED]
 ### Added
+- Configure SendGrid delivery for persisted warning and error events from the Events page, with encrypted API-key storage ([#247](https://github.com/NullNet-ai/nullnet/pull/247)).
 - Report active-edge neighbor failures and recoveries with bounded route, link, underlay, MACsec, and XFRM counter snapshots, plus backend and egress setup timeouts, in the journal and Events page ([#223](https://github.com/NullNet-ai/nullnet/pull/223)).
 - Add per-stack observation mode with all-to-all backend triggers and configuration suggestions ([#194](https://github.com/NullNet-ai/nullnet/pull/194))
 - Show backend trigger sessions in session history with a destination service peer, gray N/A policy, and a Kind column ([#189](https://github.com/NullNet-ai/nullnet/pull/189))

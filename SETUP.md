@@ -107,6 +107,19 @@ backward-compatible stages.
   created on first start along with any parent directories. Defaults to `/var/nullnet/data/nullnet.db`
   if unset.
 
+  To configure email alerts, supply a separate `EMAIL_ALERT_ENCRYPTION_KEY` in the
+  server's private runtime environment (generate 32 random bytes with `openssl rand -hex 32`).
+  Keep a per-deployment copy in your secret manager. Restart the server, then open
+  **Events → Email alerts** as an admin. Enter a SendGrid API key with Mail Send permission,
+  an authorized sender, and one recipient or distribution list. Save applies immediately.
+  Later edits can leave the API key blank to retain it. Disable alerts clears the saved settings.
+  The first enable starts with new warning and error events. Subsequent starts resume
+  from `<DATABASE_URL>.email-alert-cursor`. Keep that file with its database.
+  When `UI_TLS_DOMAIN` is set, each email ends with a link to Events filtered by kind and severity.
+  The worker attempts each email once, logs failures in the server journal, and moves on.
+  A restart between the send attempt and the checkpoint write can repeat that attempt.
+  The server needs working DNS and outbound HTTPS to `api.sendgrid.com` on TCP port 443.
+
   Set `IPINFO_DISABLED=true` when GeoIP/ASN enrichment is not needed. This prevents provider
   lookups and the fallback GeoIP database downloads entirely.
 

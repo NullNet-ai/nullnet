@@ -588,7 +588,7 @@ message AgentEvent {
   }
 }
 
-message AgentVxlanSetupFailed       { uint32 vxlan_id = 1; string ns_name = 2; int32 error_code = 3; }
+message AgentVxlanSetupFailed       { uint32 vxlan_id = 1; string ns_name = 2; int32 error_code = 3; optional string detail = 4; }
 message AgentVlanSetupFailed        { uint32 vlan_id = 1; string local_veth = 2; string error_reason = 3; }
 message AgentVxlanTeardownFailed    { uint32 vxlan_id = 1; string ns_name = 2; int32 error_code = 3; }
 message AgentVlanTeardownFailed     { uint32 vlan_id = 1; string error_reason = 2; }

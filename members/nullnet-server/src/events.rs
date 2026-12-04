@@ -37,6 +37,12 @@ impl Severity {
     }
 }
 
+pub(crate) fn add_event_summary(event: &mut serde_json::Value) {
+    if let Some(summary) = crate::event_summary::event_summary(event) {
+        event["summary"] = summary.into();
+    }
+}
+
 /// Wraps an event with its severity for serialization. Produces a flat JSON
 /// object: `{"type":"...","severity":"...","field":...}`.
 #[derive(Serialize)]
@@ -289,6 +295,8 @@ pub(crate) enum Event {
         vxlan_id: u32,
         ns_name: String,
         error_code: i32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
         timestamp: u64,
     },
     VlanSetupFailed {
@@ -769,8 +777,10 @@ impl Event {
                 }
             }
             Self::ServiceReplicaCountChanged { after: 0, .. } => Severity::Error,
-            Self::ServiceReplicaCountChanged { before: 0, .. }
-            | Self::ReplicaUnregistered {
+            Self::ServiceReplicaCountChanged { before, after, .. } if after > before => {
+                Severity::Info
+            }
+            Self::ReplicaUnregistered {
                 persistent: false, ..
             }
             | Self::ControlChannelClosed { .. }
@@ -1169,11 +1179,17 @@ impl Event {
         }
     }
 
-    pub(crate) fn vxlan_setup_failed(vxlan_id: u32, ns_name: String, error_code: i32) -> Self {
+    pub(crate) fn vxlan_setup_failed(
+        vxlan_id: u32,
+        ns_name: String,
+        error_code: i32,
+        detail: Option<String>,
+    ) -> Self {
         Self::VxlanSetupFailed {
             vxlan_id,
             ns_name,
             error_code,
+            detail,
             timestamp: now_secs(),
         }
     }
@@ -1882,18 +1898,17 @@ impl EventStore {
         let events = rows
             .into_iter()
             .map(|row| {
-                let mut obj = serde_json::from_str::<serde_json::Value>(&row.payload)
+                let obj = serde_json::from_str::<serde_json::Value>(&row.payload)
                     .ok()
                     .and_then(|v| match v {
                         serde_json::Value::Object(map) => Some(map),
                         _ => None,
                     })
                     .unwrap_or_default();
-                obj.insert(
-                    "severity".to_string(),
-                    serde_json::Value::String(row.severity),
-                );
-                serde_json::Value::Object(obj)
+                let mut event = serde_json::Value::Object(obj);
+                add_event_summary(&mut event);
+                event["severity"] = serde_json::Value::String(row.severity);
+                event
             })
             .collect();
         EventPage {

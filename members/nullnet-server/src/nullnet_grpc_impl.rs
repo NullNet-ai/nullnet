@@ -1927,7 +1927,7 @@ impl NullnetGrpcImpl {
                 {
                     before_counts
                         .entry((stack.clone(), name.clone()))
-                        .or_insert_with(|| capacity(stack, name, &stack_map[name]));
+                        .or_insert_with(|| Some(capacity(stack, name, &stack_map[name])));
                 }
             }
             apply_changes(changes, stack_map, None, &self.orchestrator, stack).await;
@@ -1944,10 +1944,15 @@ impl NullnetGrpcImpl {
                     .map(|si| !si.has_replica(sender_ip, docker_container.as_deref()))
                     .unwrap_or(false);
                 stack_map.entry(name.clone()).and_modify(|si| {
-                    if matches!(si, ServiceInfo::Unregistered(info) if info.outage_reported) {
+                    if is_new {
                         before_counts
                             .entry((stack.clone(), name.clone()))
-                            .or_insert(0);
+                            .or_insert_with(|| match si {
+                                ServiceInfo::Unregistered(info) => {
+                                    info.outage_reported.then_some(0)
+                                }
+                                ServiceInfo::Registered(_) => Some(capacity(stack, name, si)),
+                            });
                     }
                     si.add_replica(sender_ip, *port, docker_container.clone());
                     if is_new
@@ -1976,13 +1981,14 @@ impl NullnetGrpcImpl {
         }
 
         for ((stack, name), before) in before_counts {
+            let Some(before) = before else { continue };
             let service = services_mut
                 .get_mut(&stack)
                 .unwrap()
                 .get_mut(&name)
                 .unwrap();
             let after = capacity(&stack, &name, service);
-            if after < before || before == 0 {
+            if after != before {
                 if let ServiceInfo::Unregistered(info) = service {
                     info.outage_reported = true;
                 }
@@ -3003,7 +3009,7 @@ impl NullnetGrpc for NullnetGrpcImpl {
         };
         let event = match kind {
             AgentEventKind::VxlanSetupFailed(e) => {
-                Event::vxlan_setup_failed(e.vxlan_id, e.ns_name, e.error_code)
+                Event::vxlan_setup_failed(e.vxlan_id, e.ns_name, e.error_code, e.detail)
             }
             AgentEventKind::VlanSetupFailed(e) => {
                 Event::vlan_setup_failed(e.vlan_id as u16, e.local_veth, e.error_reason)

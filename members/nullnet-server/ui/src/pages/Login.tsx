@@ -1,12 +1,13 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../AuthContext';
 
 type Step = { kind: 'credentials' } | { kind: 'mfa'; mfaToken: string };
 
 export default function Login() {
   const navigate = useNavigate();
+  const { state } = useLocation();
   const { refetchMe } = useAuth();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -14,6 +15,11 @@ export default function Login() {
   const [step, setStep] = useState<Step>({ kind: 'credentials' });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  async function finishLogin() {
+    await refetchMe();
+    navigate(state?.returnTo ?? '/', { replace: true });
+  }
 
   async function submitCredentials(e: FormEvent) {
     e.preventDefault();
@@ -35,8 +41,7 @@ export default function Login() {
         setStep({ kind: 'mfa', mfaToken: data.mfa_token });
         return;
       }
-      await refetchMe();
-      navigate('/', { replace: true });
+      await finishLogin();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -61,8 +66,7 @@ export default function Login() {
         setError(data.error ?? `HTTP ${res.status}`);
         return;
       }
-      await refetchMe();
-      navigate('/', { replace: true });
+      await finishLogin();
     } catch (e) {
       setError(String(e));
     } finally {

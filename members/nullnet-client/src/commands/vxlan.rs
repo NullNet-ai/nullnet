@@ -142,11 +142,20 @@ async fn create_endpoint(
     let group = link_group(params.vxlan_id, client);
     let names = EndpointNames::new(params.vxlan_id, client);
     let namespace = match &params.docker_container {
-        Some(container) => Some(cache.namespace(container).await.handle_err(location!())?),
+        Some(container) => Some(
+            cache
+                .namespace(container)
+                .await
+                .map_err(|e| format!("resolve container namespace · {e}"))
+                .handle_err(location!())?,
+        ),
         None => None,
     };
     let (outer, inner) = if let Some(namespace) = &namespace {
-        namespace.validate().handle_err(location!())?;
+        namespace
+            .validate()
+            .map_err(|e| format!("validate namespace · {e}"))
+            .handle_err(location!())?;
         let inner_name = format!("{}-in", params.ns_name);
         let peer = LinkUnspec::new_with_name(&inner_name)
             .mtu(OVERLAY_MTU)
@@ -162,11 +171,14 @@ async fn create_endpoint(
                 .build(),
         )
         .await
+        .map_err(|e| format!("create endpoint veth · {e}"))
         .handle_err(location!())?
         .header
         .index;
         let inner = get_link_by_name(&namespace.handle, &inner_name)
-            .await?
+            .await
+            .map_err(|e| format!("look up endpoint peer · {}", e.to_str()))
+            .handle_err(location!())?
             .header
             .index;
         (Some(outer), Some(inner))
@@ -194,7 +206,9 @@ async fn create_endpoint(
             .await;
         if let Err(error) = result {
             if !is_eexist(&error) {
-                return Err(error).handle_err(location!());
+                return Err(error)
+                    .map_err(|e| format!("create transport veth · {e}"))
+                    .handle_err(location!());
             }
             let known = ENDPOINTS.lock().unwrap().values().any(|e| {
                 e.params.vxlan_id == params.vxlan_id && e.params.local_ip == e.params.remote_ip
@@ -208,7 +222,12 @@ async fn create_endpoint(
         } else {
             &names.transport_s
         };
-        let transport = get_link_by_name(handle, name).await?.header.index;
+        let transport = get_link_by_name(handle, name)
+            .await
+            .map_err(|e| format!("look up transport link · {}", e.to_str()))
+            .handle_err(location!())?
+            .header
+            .index;
         let forwarding = if params.encrypted {
             super::native_macsec::prepare(
                 names.macsec.clone(),
@@ -217,6 +236,7 @@ async fn create_endpoint(
                 group,
             )
             .await
+            .map_err(|e| format!("prepare MACsec link · {e}"))
             .handle_err(location!())?
         } else {
             transport
@@ -234,6 +254,7 @@ async fn create_endpoint(
                 .build(),
         )
         .await
+        .map_err(|e| format!("create VXLAN link · {e}"))
         .handle_err(location!())?
         .header
         .index;
@@ -270,6 +291,7 @@ async fn create_endpoint(
             )
             .execute()
             .await
+            .map_err(|e| format!("rename forwarding link · {e}"))
             .handle_err(location!())?;
         forwarding_name = params.br_name.clone();
         if forwarding == transport {
@@ -284,6 +306,7 @@ async fn create_endpoint(
         encrypted.then_some(params.xfrm_transport_id),
     )
     .await
+    .map_err(|e| format!("install endpoint classifier · {e}"))
     .handle_err(location!())?;
     let target = namespace.clone();
     let io = super::native_netlink::blocking(move || {
@@ -304,6 +327,7 @@ async fn create_endpoint(
         Ok((root, inner_io))
     })
     .await
+    .map_err(|e| format!("open endpoint I/O and configure MTU · {e}"))
     .handle_err(location!())?;
     let mut params = params.clone();
     params.key_hex.clear();
@@ -353,7 +377,10 @@ pub(crate) async fn setup(
         let endpoint = match create_endpoint(&handle, &params, &cache).await {
             Ok(endpoint) => Arc::new(endpoint),
             Err(error) => {
-                destroy_links(&handle, &params).await?;
+                destroy_links(&handle, &params)
+                    .await
+                    .map_err(|cleanup| format!("{}; cleanup: {}", error.to_str(), cleanup.to_str()))
+                    .handle_err(location!())?;
                 return Err(error);
             }
         };
@@ -363,11 +390,17 @@ pub(crate) async fn setup(
             .insert(params.ns_name.clone(), endpoint.clone());
         let activation = async {
             activate(endpoint.clone(), &params).await?;
-            synchronize(vec![endpoint.clone()]).await
+            synchronize(vec![endpoint.clone()])
+                .await
+                .map_err(|e| format!("synchronize endpoint · {}", e.to_str()))
+                .handle_err(location!())
         }
         .await;
         if let Err(error) = activation {
-            destroy_endpoint(&handle, endpoint, _guard.clone()).await?;
+            destroy_endpoint(&handle, endpoint, _guard.clone())
+                .await
+                .map_err(|cleanup| format!("{}; cleanup: {}", error.to_str(), cleanup.to_str()))
+                .handle_err(location!())?;
             return Err(error);
         }
         if let Some(container) = &params.docker_container {
@@ -401,6 +434,7 @@ async fn activate(endpoint: Arc<Endpoint>, params: &VxlanSetupParams) -> Result<
                 key,
             )
             .await
+            .map_err(|e| format!("install MACsec associations · {e}"))
             .handle_err(location!())?;
         } else {
             super::native_xfrm::install_port(
@@ -412,6 +446,7 @@ async fn activate(endpoint: Arc<Endpoint>, params: &VxlanSetupParams) -> Result<
                 params.dstport,
             )
             .await
+            .map_err(|e| format!("install IPsec transport · {e}"))
             .handle_err(location!())?;
         }
     }
@@ -419,27 +454,35 @@ async fn activate(endpoint: Arc<Endpoint>, params: &VxlanSetupParams) -> Result<
         let (root, target) = &mut *endpoint.io.lock().unwrap();
         let p = &endpoint.params;
         if let (Some(index), Some(target)) = (endpoint.inner, target) {
-            endpoint_io::add_address(&mut target.route, index, p.ns_net.ip(), p.ns_net.prefix())?;
-            endpoint_io::set_up(&mut target.route, index)?;
+            endpoint_io::add_address(&mut target.route, index, p.ns_net.ip(), p.ns_net.prefix())
+                .map_err(|e| std::io::Error::other(format!("assign namespace address · {e}")))?;
+            endpoint_io::set_up(&mut target.route, index)
+                .map_err(|e| std::io::Error::other(format!("bring up namespace link · {e}")))?;
         }
         endpoint_io::add_address(
             &mut root.route,
             endpoint.gateway,
             p.br_net.ip(),
             p.br_net.prefix(),
-        )?;
+        )
+        .map_err(|e| std::io::Error::other(format!("assign gateway address · {e}")))?;
         if endpoint.forwarding != endpoint.gateway {
             // Docker's DNAT path needs an address on its MASQUERADE output device.
-            endpoint_io::add_address(&mut root.route, endpoint.forwarding, p.br_net.ip(), 32)?;
+            endpoint_io::add_address(&mut root.route, endpoint.forwarding, p.br_net.ip(), 32)
+                .map_err(|e| std::io::Error::other(format!("assign forwarding address · {e}")))?;
         }
         if let Some(index) = endpoint.outer {
-            endpoint_io::set_up(&mut root.route, index)?;
+            endpoint_io::set_up(&mut root.route, index)
+                .map_err(|e| std::io::Error::other(format!("bring up host link · {e}")))?;
         }
-        endpoint_io::set_up(&mut root.route, endpoint.forwarding)?;
+        endpoint_io::set_up(&mut root.route, endpoint.forwarding)
+            .map_err(|e| std::io::Error::other(format!("bring up forwarding link · {e}")))?;
 
-        endpoint_io::set_up(&mut root.route, endpoint.transport)?;
+        endpoint_io::set_up(&mut root.route, endpoint.transport)
+            .map_err(|e| std::io::Error::other(format!("bring up transport link · {e}")))?;
         for peer in peer_addresses(p) {
-            endpoint_io::peer_route(&mut root.route, peer, endpoint.forwarding, p.br_net.ip())?;
+            endpoint_io::peer_route(&mut root.route, peer, endpoint.forwarding, p.br_net.ip())
+                .map_err(|e| std::io::Error::other(format!("install peer route · {e}")))?;
         }
         Ok(())
     })
