@@ -115,6 +115,7 @@ backward-compatible stages.
   Later edits can leave the API key blank to retain it. Disable alerts clears the saved settings.
   The first enable starts with new warning and error events. Subsequent starts resume
   from `<DATABASE_URL>.email-alert-cursor`. Keep that file with its database.
+  When `UI_TLS_DOMAIN` is set, each email ends with a link to Events filtered by kind and severity.
   The worker attempts each email once, logs failures in the server journal, and moves on.
   A restart between the send attempt and the checkpoint write can repeat that attempt.
   The server needs working DNS and outbound HTTPS to `api.sendgrid.com` on TCP port 443.

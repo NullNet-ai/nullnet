@@ -17,6 +17,7 @@ struct Mailer {
     from: String,
     to: String,
     instance: String,
+    dashboard_host: Option<String>,
 }
 
 impl Mailer {
@@ -32,7 +33,14 @@ impl Mailer {
             .and_then(|event| crate::event_summary::event_summary(&event))
             .map(|line| format!("{line}\n\n"))
             .unwrap_or_default();
-        let body = format!("{subject}\n{timestamp}\n\n{summary}{}", row.payload);
+        let mut body = format!("{subject}\n\n{timestamp}\n\n{summary}{}", row.payload);
+        if let Some(host) = &self.dashboard_host {
+            let port = crate::http_server::HTTP_PORT;
+            body.push_str(&format!(
+                "\n\nView in Nullnet: https://{host}:{port}/events?kind={}&severity={}",
+                row.kind, row.severity
+            ));
+        }
         let mail = serde_json::json!({
             "from": {"email": self.from},
             "personalizations": [{"to": [{"email": self.to}]}],
@@ -78,6 +86,7 @@ impl AlertController {
             from: settings.sender.clone(),
             to: settings.recipient.clone(),
             instance: self.instance.clone(),
+            dashboard_host: crate::env::UI_TLS_DOMAIN.clone(),
         })
     }
 
@@ -624,6 +633,23 @@ mod tests {
                     "ops@example.test"
                 );
                 let message = body["content"][0]["value"].as_str().unwrap();
+                let (content, footer) = message.rsplit_once("\n\n").unwrap();
+                let payload: serde_json::Value =
+                    serde_json::from_str(content.rsplit_once("\n\n").unwrap().1).unwrap();
+                let kind = payload["type"].as_str().unwrap();
+                let severity = body["subject"]
+                    .as_str()
+                    .unwrap()
+                    .split(']')
+                    .nth(2)
+                    .unwrap()
+                    .trim_start_matches('[');
+                assert_eq!(
+                    footer,
+                    format!(
+                        "View in Nullnet: https://control.example.test:8080/events?kind={kind}&severity={severity}"
+                    )
+                );
                 tx.send(message.to_owned()).unwrap();
                 if message.contains("first") {
                     StatusCode::TOO_MANY_REQUESTS
@@ -646,6 +672,7 @@ mod tests {
             from: "sender@example.test".into(),
             to: "ops@example.test".into(),
             instance: "test".into(),
+            dashboard_host: Some("control.example.test".into()),
         };
         let (_mailer_tx, mailers) = watch::channel(Some(Arc::new(mailer())));
         let worker = tokio::spawn(run(
@@ -675,7 +702,8 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(body.contains(expected), "{body}");
-            assert!(chrono::DateTime::parse_from_rfc3339(body.lines().nth(1).unwrap()).is_ok());
+            assert_eq!(body.lines().nth(1), Some(""));
+            assert!(chrono::DateTime::parse_from_rfc3339(body.lines().nth(2).unwrap()).is_ok());
         }
         tokio::time::timeout(Duration::from_secs(5), async {
             while tokio::fs::read_to_string(&checkpoint).await.unwrap().trim() != "4" {

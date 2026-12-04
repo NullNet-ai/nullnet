@@ -28,7 +28,7 @@ mod stacks;
 mod static_files;
 mod tls;
 
-const HTTP_PORT: u16 = 8080;
+pub(crate) const HTTP_PORT: u16 = 8080;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
