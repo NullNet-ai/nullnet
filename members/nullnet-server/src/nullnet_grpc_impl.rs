@@ -3009,7 +3009,7 @@ impl NullnetGrpc for NullnetGrpcImpl {
         };
         let event = match kind {
             AgentEventKind::VxlanSetupFailed(e) => {
-                Event::vxlan_setup_failed(e.vxlan_id, e.ns_name, e.error_code)
+                Event::vxlan_setup_failed(e.vxlan_id, e.ns_name, e.error_code, e.detail)
             }
             AgentEventKind::VlanSetupFailed(e) => {
                 Event::vlan_setup_failed(e.vlan_id as u16, e.local_veth, e.error_reason)

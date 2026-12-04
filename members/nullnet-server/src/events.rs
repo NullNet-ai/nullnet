@@ -295,6 +295,8 @@ pub(crate) enum Event {
         vxlan_id: u32,
         ns_name: String,
         error_code: i32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
         timestamp: u64,
     },
     VlanSetupFailed {
@@ -1177,11 +1179,17 @@ impl Event {
         }
     }
 
-    pub(crate) fn vxlan_setup_failed(vxlan_id: u32, ns_name: String, error_code: i32) -> Self {
+    pub(crate) fn vxlan_setup_failed(
+        vxlan_id: u32,
+        ns_name: String,
+        error_code: i32,
+        detail: Option<String>,
+    ) -> Self {
         Self::VxlanSetupFailed {
             vxlan_id,
             ns_name,
             error_code,
+            detail,
             timestamp: now_secs(),
         }
     }

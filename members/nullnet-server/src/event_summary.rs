@@ -212,6 +212,14 @@ pub(crate) fn event_summary(event: &Value) -> Option<String> {
             field("stack_b"),
             field("service_b"),
         ),
+        "vxlan_setup_failed" if event["detail"].as_str().is_some_and(|s| !s.is_empty()) => {
+            format!(
+                "vxlan {} · {} · {}",
+                field("vxlan_id"),
+                field("ns_name"),
+                field("detail")
+            )
+        }
         "vxlan_setup_failed" | "vxlan_teardown_failed" => format!(
             "vxlan {} · {} · code {}",
             field("vxlan_id"),
@@ -358,4 +366,31 @@ pub(crate) fn event_summary(event: &Value) -> Option<String> {
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::Event;
+
+    #[test]
+    fn vxlan_setup_summary_accepts_current_and_older_clients() {
+        let detail = "install peer route · Interrupted system call (os error 4)";
+        let current =
+            Event::vxlan_setup_failed(21162, "ns_21162_s".into(), -1, Some(detail.into()));
+        let payload = serde_json::to_value(current).unwrap();
+        assert_eq!(payload["error_code"], -1);
+        assert_eq!(
+            event_summary(&payload).unwrap(),
+            format!("vxlan 21162 · ns_21162_s · {detail}")
+        );
+
+        let old = Event::vxlan_setup_failed(21162, "ns_21162_s".into(), -1, None);
+        let payload = serde_json::to_value(old).unwrap();
+        assert!(payload.get("detail").is_none());
+        assert_eq!(
+            event_summary(&payload).as_deref(),
+            Some("vxlan 21162 · ns_21162_s · code -1")
+        );
+    }
 }
