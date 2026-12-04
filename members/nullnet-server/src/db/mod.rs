@@ -19,7 +19,9 @@
 #![allow(dead_code)]
 
 mod certs;
+mod email_alert_settings;
 mod events;
+pub(crate) use email_alert_settings::AlertSettings;
 mod login_attempts;
 mod models;
 mod observations;
@@ -66,6 +68,7 @@ type AsyncSqlite = SyncConnectionWrapper<SqliteConnection>;
 /// [`CertRepository`]/[`StackRepository`] instances for typed access.
 #[derive(Clone)]
 pub(crate) struct Db {
+    pub(crate) alert_controller: Option<Arc<Mutex<crate::email_alerts::AlertController>>>,
     pub(crate) email_alert_commits: Option<tokio::sync::watch::Sender<()>>,
     conn: Arc<Mutex<AsyncSqlite>>,
 }
@@ -114,6 +117,7 @@ impl Db {
         Ok(Self {
             conn,
             email_alert_commits: None,
+            alert_controller: None,
         })
     }
 

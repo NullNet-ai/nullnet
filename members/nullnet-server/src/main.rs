@@ -123,7 +123,9 @@ async fn main() -> Result<(), Error> {
         .tls_config(tls_config)
         .handle_err(location!())?;
 
-    db.email_alert_commits = email_alerts::start(db.events(), &database_url).await;
+    email_alerts::start(&mut db, &database_url)
+        .await
+        .handle_err(location!())?;
     let nullnet = init_nullnet(db.clone()).await?;
     let certificates = nullnet.certificates();
     let app_state = http_server::AppState {

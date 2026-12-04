@@ -1,3 +1,5 @@
+import EmailAlertDialog from '../components/EmailAlertDialog';
+import { useAuth } from '../AuthContext';
 import RefreshStatus from '../components/RefreshStatus';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
@@ -35,6 +37,8 @@ async function fetchEventsPage(
 }
 
 export default function Events() {
+  const { user } = useAuth();
+  const [emailOpen, setEmailOpen] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedKind = searchParams.get('kind') ?? '';
   const kindFilter = isSupportedEventKind(requestedKind) ? requestedKind : '';
@@ -169,7 +173,9 @@ export default function Events() {
           <span className="hero-label">
             {kindFilter ? `${kindFilter} events` : severityFilter ? `${severityFilter} events` : 'events loaded'}
           </span>
+          {user?.role === 'admin' && <button className="card-action" style={{ marginLeft: 'auto', background: 'none', border: 0, cursor: 'pointer' }} onClick={() => setEmailOpen(true)}>Email alerts</button>}
         </div>
+        {emailOpen && <EmailAlertDialog onClose={() => setEmailOpen(false)} />}
 
         <div className="card">
           <div className="card-head" style={{ gap: 8, flexWrap: 'wrap' }}>

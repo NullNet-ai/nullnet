@@ -13,6 +13,7 @@ use tokio::sync::{Notify, RwLock};
 mod auth;
 mod certificates;
 mod config;
+mod email_alert_settings;
 mod events;
 mod events_stream;
 mod graph;
@@ -118,6 +119,12 @@ pub async fn serve(
         .route(
             "/api/certificates/{domain}",
             delete(certificates::delete_handler),
+        )
+        .route(
+            "/api/events/email-alerts",
+            get(email_alert_settings::get)
+                .put(email_alert_settings::save)
+                .delete(email_alert_settings::disable),
         )
         .route("/api/events", get(events::events_handler))
         .route(
