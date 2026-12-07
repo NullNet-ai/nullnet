@@ -121,7 +121,7 @@ impl Attachment {
             .add(self.route(peer))
             .execute()
             .await
-            .map_err(error)?;
+            .map_err(|e| format!("install peer route · {e}"))?;
         routes.insert(peer, 1);
         Ok(())
     }
@@ -366,17 +366,18 @@ impl Engine {
                     .build();
                 let index = add_link_echo(handle, link)
                     .await
-                    .map_err(error)?
+                    .map_err(|e| format!("create VXLAN carrier · {e}"))?
                     .header
                     .index;
                 let setup = async {
-                    self.attach(&name, "nullnet_policy_in")?;
+                    self.attach(&name, "nullnet_policy_in")
+                        .map_err(|e| format!("attach inbound policy · {e}"))?;
                     handle
                         .link()
                         .set(LinkUnspec::new_with_index(index).up().build())
                         .execute()
                         .await
-                        .map_err(error)
+                        .map_err(|e| format!("bring up VXLAN carrier · {e}"))
                 }
                 .await;
                 if let Err(setup_error) = setup {
@@ -402,7 +403,7 @@ impl Engine {
         };
         let result = native_vxlan::add_vni(active.index, vni)
             .await
-            .map_err(error);
+            .map_err(|e| format!("install VNI filter · {e}"));
         if result.is_ok() {
             active.vnis.lock().unwrap().insert(vni);
         }
@@ -598,13 +599,13 @@ async fn attachment_pair(
             .build(),
     )
     .await
-    .map_err(error)?
+    .map_err(|e| format!("create attachment veth · {e}"))?
     .header
     .index;
     let result = async {
         let inner = get_link_by_name(&namespace.handle, inner_name)
             .await
-            .map_err(|e| e.to_str().to_owned())?;
+            .map_err(|e| format!("look up attachment peer · {}", e.to_str()))?;
         let mac = inner
             .attributes
             .iter()
@@ -619,8 +620,16 @@ async fn attachment_pair(
     match result {
         Ok((inner, mac)) => Ok((outer, inner, mac)),
         Err(value) => {
-            handle.link().del(outer).execute().await.map_err(error)?;
-            Err(value)
+            let cleanup = handle
+                .link()
+                .del(outer)
+                .execute()
+                .await
+                .err()
+                .map(error)
+                .into_iter()
+                .collect();
+            Err(cleanup_error(value, cleanup))
         }
     }
 }
@@ -696,15 +705,23 @@ async fn attachment(
     engine: &Engine,
 ) -> Result<Arc<Attachment>, String> {
     let namespace = match container {
-        Some(name) => cache.namespace(name).await.map_err(error)?,
+        Some(name) => cache
+            .namespace(name)
+            .await
+            .map_err(|e| format!("resolve container namespace · {e}"))?,
         None => ROOT_NAMESPACE
             .get_or_try_init(EndpointNamespace::root)
             .await
-            .map_err(error)?
+            .map_err(|e| format!("open host namespace · {e}"))?
             .clone(),
     };
-    namespace.validate().map_err(error)?;
-    let metadata = namespace.file.metadata().map_err(error)?;
+    namespace
+        .validate()
+        .map_err(|e| format!("validate namespace · {e}"))?;
+    let metadata = namespace
+        .file
+        .metadata()
+        .map_err(|e| format!("read namespace metadata · {e}"))?;
     let key = (metadata.dev(), metadata.ino());
     let cell = ATTACHMENTS.lock().unwrap().entry(key).or_default().clone();
     cell.get_or_try_init(|| async {
@@ -713,7 +730,9 @@ async fn attachment(
         let (outer, inner, mac) =
             attachment_pair(handle, &namespace, &name, APP_NAME, serial).await?;
         let setup = async {
-            engine.attach(&name, "nullnet_policy_out")?;
+            engine
+                .attach(&name, "nullnet_policy_out")
+                .map_err(|e| format!("attach outbound policy · {e}"))?;
             namespace_command(
                 &namespace,
                 &[
@@ -724,20 +743,21 @@ async fn attachment(
                     APP_NAME,
                 ],
             )
-            .await?;
+            .await
+            .map_err(|e| format!("assign attachment address · {e}"))?;
             namespace
                 .handle
                 .link()
                 .set(LinkUnspec::new_with_index(inner).up().build())
                 .execute()
                 .await
-                .map_err(error)?;
+                .map_err(|e| format!("bring up namespace link · {e}"))?;
             handle
                 .link()
                 .set(LinkUnspec::new_with_index(outer).up().build())
                 .execute()
                 .await
-                .map_err(error)?;
+                .map_err(|e| format!("bring up host link · {e}"))?;
             namespace_command(
                 &namespace,
                 &[
@@ -752,13 +772,14 @@ async fn attachment(
                     APP_NAME,
                 ],
             )
-            .await?;
+            .await
+            .map_err(|e| format!("install gateway neighbor · {e}"))?;
             get_link_by_name(handle, &name)
                 .await
-                .map_err(|e| e.to_str().to_owned())?;
+                .map_err(|e| format!("look up attachment link · {}", e.to_str()))?;
             get_link_by_name(&namespace.handle, APP_NAME)
                 .await
-                .map_err(|e| e.to_str().to_owned())?;
+                .map_err(|e| format!("look up attachment link · {}", e.to_str()))?;
             Ok::<_, String>(Arc::new(Attachment {
                 namespace: namespace.clone(),
                 outer,
@@ -768,10 +789,21 @@ async fn attachment(
             }))
         }
         .await;
-        if setup.is_err() {
-            handle.link().del(outer).execute().await.map_err(error)?;
+        match setup {
+            Ok(value) => Ok(value),
+            Err(primary) => {
+                let cleanup = handle
+                    .link()
+                    .del(outer)
+                    .execute()
+                    .await
+                    .err()
+                    .map(error)
+                    .into_iter()
+                    .collect();
+                Err(cleanup_error(primary, cleanup))
+            }
         }
-        setup
     })
     .await
     .cloned()
@@ -822,10 +854,21 @@ async fn root_delivery(
                 }))
             }
             .await;
-            if setup.is_err() {
-                handle.link().del(outer).execute().await.map_err(error)?;
+            match setup {
+                Ok(value) => Ok(value),
+                Err(primary) => {
+                    let cleanup = handle
+                        .link()
+                        .del(outer)
+                        .execute()
+                        .await
+                        .err()
+                        .map(error)
+                        .into_iter()
+                        .collect();
+                    Err(cleanup_error(primary, cleanup))
+                }
             }
-            setup
         })
         .await
         .cloned()
@@ -850,8 +893,14 @@ pub(crate) async fn setup(
     {
         return Err("Group generation exhausted".into());
     }
-    let local: Ipv4Addr = message.local_ip.parse().map_err(error)?;
-    let remote: Ipv4Addr = message.remote_ip.parse().map_err(error)?;
+    let local: Ipv4Addr = message
+        .local_ip
+        .parse()
+        .map_err(|e| format!("parse local address · {e}"))?;
+    let remote: Ipv4Addr = message
+        .remote_ip
+        .parse()
+        .map_err(|e| format!("parse remote address · {e}"))?;
     if !message.encrypted
         || message.egress_steer.unwrap_or(false)
         || message.egress_intercept.unwrap_or(false)
@@ -859,7 +908,9 @@ pub(crate) async fn setup(
     {
         return Err("Unsupported group placement".into());
     }
-    let engine = engine().await?;
+    let engine = engine()
+        .await
+        .map_err(|e| format!("initialize policy engine · {e}"))?;
     if engine.edges.lock().unwrap().contains_key(&message.ns_name) {
         return Err("Group endpoint is already active".into());
     }
@@ -870,7 +921,10 @@ pub(crate) async fn setup(
         &engine,
     )
     .await?;
-    output.namespace.validate().map_err(error)?;
+    output
+        .namespace
+        .validate()
+        .map_err(|e| format!("validate endpoint namespace · {e}"))?;
     let block = u32::from(Ipv4Addr::new(10, 0, 0, 0)) + message.vxlan_id * 8;
     let client = message.ns_name.ends_with("_c");
     let local_ip =
@@ -918,7 +972,10 @@ pub(crate) async fn setup(
                 .into_iter()
                 .collect();
             cleanup.extend(output.release_route(peer_ip).await.err());
-            return Err(cleanup_error(peer_error, cleanup));
+            return Err(cleanup_error(
+                format!("install encrypted peer · {peer_error}"),
+                cleanup,
+            ));
         }
         (vxlan, None)
     };
@@ -951,7 +1008,10 @@ pub(crate) async fn setup(
                         .err()
                         .into_iter()
                         .collect();
-                    return Err(cleanup_error(value, cleanup));
+                    return Err(cleanup_error(
+                        format!("prepare local delivery · {value}"),
+                        cleanup,
+                    ));
                 }
             }
         } else {
@@ -967,10 +1027,12 @@ pub(crate) async fn setup(
                 rule.output = target.outer;
                 rule.mac = target.mac;
             }
-            maps.outgoing.insert(&key, &rule, 0).map_err(error)?;
+            maps.outgoing
+                .insert(&key, &rule, 0)
+                .map_err(|e| format!("install outgoing policy · {e}"))?;
             if let Err(map_error) = maps.incoming.insert(&local_ip, &rule, 0) {
                 let _ = maps.outgoing.remove(&key);
-                return Err(error(map_error));
+                return Err(format!("install incoming policy · {map_error}"));
             }
             edges.insert(
                 message.ns_name.clone(),
@@ -1284,6 +1346,26 @@ pub(crate) async fn destroy_all(rtnetlink: &RtNetLinkHandle) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an isolated network namespace"]
+    async fn failed_peer_route_reports_operation_and_kernel_error() {
+        let endpoint = Attachment {
+            namespace: EndpointNamespace::root().await.unwrap(),
+            inner: u32::MAX,
+            outer: 0,
+            mac: [0; 6],
+            routes: AsyncMutex::new(HashMap::new()),
+        };
+        let detail = endpoint
+            .acquire_route(u32::from(Ipv4Addr::LOCALHOST))
+            .await
+            .unwrap_err();
+        let cause = detail.strip_prefix("install peer route · ").unwrap();
+        assert!(!cause.is_empty());
+        assert!(endpoint.routes.lock().await.is_empty());
+        eprintln!("{detail}");
+    }
 
     #[test]
     fn recovery_identifies_only_legacy_xfrm_rules() {

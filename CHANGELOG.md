@@ -4,6 +4,7 @@ All Nullnet releases with the relative changes are documented in this file.
 
 ## [UNRELEASED]
 ### Added
+- Configure SendGrid delivery for persisted warning and error events from the Events page, with encrypted API-key storage ([#247](https://github.com/NullNet-ai/nullnet/pull/247)).
 - Report active-edge neighbor failures and recoveries with bounded route, link, underlay, MACsec, and XFRM counter snapshots, plus backend and egress setup timeouts, in the journal and Events page ([#223](https://github.com/NullNet-ai/nullnet/pull/223)).
 - Add per-stack observation mode with all-to-all backend triggers and configuration suggestions ([#194](https://github.com/NullNet-ai/nullnet/pull/194))
 - Show backend trigger sessions in session history with a destination service peer, gray N/A policy, and a Kind column ([#189](https://github.com/NullNet-ai/nullnet/pull/189))
@@ -14,6 +15,7 @@ All Nullnet releases with the relative changes are documented in this file.
 - Per-service egress/ingress traffic filters: arbitrary AND/OR/group combinations of Country, Organization, Src IP (ingress), and Dst IP (egress) conditions, evaluated via `rpn-predicate-interpreter` — replaces the country-only egress/ingress policy ([#171](https://github.com/NullNet-ai/nullnet/pull/171) — fixes [#143](https://github.com/NullNet-ai/nullnet/issues/143))
 - Persist ingress and egress sessions to SQLite and show the full history on the Sessions page, filterable by status, service, direction, and policy verdict, with its own retention window ([#170](https://github.com/NullNet-ai/nullnet/pull/170) — fixes [#156](https://github.com/NullNet-ai/nullnet/issues/156))
 ### Changed
+- Report replica loss and persistent registration failures, consolidate repeated routing, policy, and upstream errors, and keep healthy Swarm replacements and requests to non-entry-point services quiet in Events. Release journals retain per-attempt failure details ([#245](https://github.com/NullNet-ai/nullnet/pull/245)).
 - Carry gateway-local Docker egress and its replies over MACsec when encrypted VXLAN is enabled, preserving established connections during hook installation and active routes during queue recovery ([#240](https://github.com/NullNet-ai/nullnet/pull/240)).
 - Encrypt same-host ingress with a separate MACsec key per client group, including multiplexed groups ([#240](https://github.com/NullNet-ai/nullnet/pull/240)).
 - Apply the shared host firewall to all standalone device-backed Ethernet interfaces on multi-homed nodes at startup ([#235](https://github.com/NullNet-ai/nullnet/pull/235)).

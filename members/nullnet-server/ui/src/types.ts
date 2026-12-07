@@ -174,7 +174,7 @@ export interface UserJson {
 
 export type Severity = 'info' | 'warning' | 'error';
 
-type WithSeverity = { severity: Severity; timestamp: number };
+type WithSeverity = { summary: string; severity: Severity; timestamp: number };
 
 export type EventJson =
   | WithSeverity & { type: 'session_persistence_overflow'; dropped_updates: number }
@@ -185,12 +185,13 @@ export type EventJson =
   | WithSeverity & { type: 'event_persistence_recovered'; queued_events: number }
   // Existing server events
   | WithSeverity & { type: 'node_connected'; ip: string }
-  | WithSeverity & { type: 'node_disconnected'; ip: string }
+  | WithSeverity & { type: 'node_disconnected'; ip: string; unavailable_services?: string[] }
   | WithSeverity & { type: 'service_registered'; name: string; stack: string }
   | WithSeverity & { type: 'service_unregistered'; name: string; stack: string }
   | WithSeverity & { type: 'service_declaration_skipped'; node: string; service: string; reason: string }
   | WithSeverity & { type: 'setup_started'; net_id: number; service: string; client_ip: string }
   | WithSeverity & { type: 'setup_ack'; net_id: number; service: string; latency_ms: number }
+  | WithSeverity & { type: 'edge_setup_unconfirmed'; net_id: number; service: string }
   | WithSeverity & { type: 'setup_timeout'; net_id: number; service: string }
   | WithSeverity & { type: 'ingress_owner_lost'; stack: string }
   | WithSeverity & {
@@ -213,6 +214,9 @@ export type EventJson =
   | WithSeverity & { type: 'config_stack_removed'; stack: string }
   | WithSeverity & { type: 'route_conflict'; stack_a: string; stack_b: string; host: string; path: string }
   | WithSeverity & { type: 'service_name_conflict'; stack_a: string; stack_b: string; service: string }
+  | WithSeverity & { type: 'service_replica_count_changed'; service: string; stack: string; node: string; before: number; after: number }
+  | WithSeverity & { type: 'replica_unregistered'; node: string; container: string; operation: string; persistent: boolean }
+  | WithSeverity & { type: 'egress_replica_unregistered'; node: string; container: string; dst_ip: string; persistent: boolean }
   | WithSeverity & { type: 'all_replicas_removed'; service: string; stack: string; ip: string }
   | WithSeverity & { type: 'service_reachability_toggled'; service: string; stack: string; reachable: boolean }
   | WithSeverity & { type: 'proxy_client_timed_out'; service: string; client_ip: string }
@@ -221,12 +225,13 @@ export type EventJson =
   | WithSeverity & { type: 'ingress_congestion_recovery_started'; node_ip: string }
   | WithSeverity & { type: 'net_id_pool_exhausted'; service: string; client_ip: string }
   | WithSeverity & { type: 'net_id_route_conflicts'; service: string; first_ip: string; second_ip: string }
-  | WithSeverity & { type: 'ingress_setup_failed'; service: string; client_ip: string }
+  | WithSeverity & { type: 'ingress_service_unregistered'; service: string; stack: string }
+  | WithSeverity & { type: 'ingress_setup_failed'; service: string; client_ip: string; reason?: string }
   | WithSeverity & { type: 'backend_trigger_setup_bailed'; service: string; port: number }
   | WithSeverity & { type: 'file_watch_failed'; target: string; error_message: string }
   | WithSeverity & { type: 'port_mapping_conflict'; stack_a: string; service_a: string; stack_b: string; service_b: string; protocol: string; listen_port: number }
   // Client error events
-  | WithSeverity & { type: 'vxlan_setup_failed'; vxlan_id: number; ns_name: string; error_code: number }
+  | WithSeverity & { type: 'vxlan_setup_failed'; vxlan_id: number; ns_name: string; error_code: number; detail?: string }
   | WithSeverity & { type: 'vlan_setup_failed'; vlan_id: number; local_veth: string; error_reason: string }
   | WithSeverity & { type: 'vxlan_teardown_failed'; vxlan_id: number; ns_name: string; error_code: number }
   | WithSeverity & { type: 'vlan_teardown_failed'; vlan_id: number; error_reason: string }

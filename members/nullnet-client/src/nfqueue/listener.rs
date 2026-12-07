@@ -260,7 +260,9 @@ async fn decide_verdict(
                     eprintln!(
                         "[nfqueue] backend_trigger '{service}' port {dst_port} container {container}: {e}"
                     );
-                    report_trigger_send_failed(&ctx.grpc, service, dst_port, e);
+                    if let nullnet_grpc_lib::TriggerFailure::Other(e) = e {
+                        report_trigger_send_failed(&ctx.grpc, service, dst_port, e);
+                    }
                     after_failed_trigger(ctx, container, dst_port, &notify)
                 }
                 Err(_) => {

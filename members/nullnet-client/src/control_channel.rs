@@ -235,6 +235,7 @@ pub(crate) async fn control_channel(
                                 vxlan_id: ready.net_id,
                                 ns_name: format!("ns_{}_c", ready.net_id),
                                 error_code: -1,
+                                detail: Some(format!("activate endpoint · {}", error.to_str())),
                             }),
                         );
                         return;
@@ -271,6 +272,7 @@ pub(crate) async fn control_channel(
                                 vxlan_id: ready.net_id,
                                 ns_name: format!("ns_{}_c", ready.net_id),
                                 error_code: -1,
+                                detail: Some("activate steering · no installed steering".into()),
                             }),
                         );
                         eprintln!("NetReady for {} has no installed steering", ready.net_id);
@@ -557,6 +559,7 @@ async fn handle_vxlan_setup(
                         vxlan_id,
                         ns_name: ns_name.clone(),
                         error_code: -1,
+                        detail: Some(format!("validate encryption key · {}", e.to_str())),
                     }),
                 );
                 eprintln!("[vxlan_setup] {}", e.to_str());
@@ -609,6 +612,7 @@ async fn handle_vxlan_setup(
                 vxlan_id,
                 ns_name: ns_name.clone(),
                 error_code,
+                detail: Some(e.to_str().to_owned()),
             }),
         );
         eprintln!("[vxlan_setup] {}", e.to_str());

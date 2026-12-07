@@ -725,6 +725,8 @@ pub struct AgentVxlanSetupFailed {
     pub ns_name: ::prost::alloc::string::String,
     #[prost(int32, tag = "3")]
     pub error_code: i32,
+    #[prost(string, optional, tag = "4")]
+    pub detail: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

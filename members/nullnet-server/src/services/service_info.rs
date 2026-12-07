@@ -45,6 +45,28 @@ pub(crate) enum ServiceInfo {
 }
 
 impl ServiceInfo {
+    pub(crate) fn alert_replica_count(&self, docker: Option<&str>) -> usize {
+        let Self::Registered(reg) = self else {
+            return 0;
+        };
+        let Some(docker) = docker else {
+            return reg.replicas.len();
+        };
+        let mut slots = std::collections::HashSet::new();
+        reg.replicas
+            .iter()
+            .filter(|replica| {
+                // Start-first Swarm updates can run two generations of one slot.
+                let slot = replica.docker_container.as_deref().and_then(|name| {
+                    name.strip_prefix(docker)?
+                        .strip_prefix('.')?
+                        .split_once('.')
+                });
+                slot.is_none_or(|(slot, _)| slots.insert(slot))
+            })
+            .count()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         triggers: HashMap<u16, String>,
@@ -259,6 +281,7 @@ impl ServiceInfo {
 
 #[derive(Clone, Debug)]
 pub(crate) struct UnregisteredServiceInfo {
+    pub(crate) outage_reported: bool,
     /// Backend peers keyed by the trigger port observed on the
     /// initiator's host. One peer per port; no implicit fan-out.
     triggers: HashMap<u16, String>,
@@ -290,6 +313,7 @@ impl UnregisteredServiceInfo {
         pausable: bool,
     ) -> Self {
         Self {
+            outage_reported: false,
             triggers,
             timeout,
             max_networks,

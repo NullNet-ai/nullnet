@@ -260,7 +260,7 @@ pub(crate) struct NewLoginAttempt<'a> {
 /// (via `crate::events::Event`'s `Serialize` impl) — `kind`/`severity`/
 /// `timestamp` are pulled out as real columns purely so they're indexable;
 /// everything else stays in `payload` rather than one column per variant field.
-#[derive(Queryable, Selectable, Identifiable, Debug, Clone)]
+#[derive(Queryable, QueryableByName, Selectable, Identifiable, Debug, Clone)]
 #[diesel(table_name = events)]
 #[diesel(primary_key(id))]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]

@@ -26,6 +26,30 @@ impl EventRepository {
         Self { conn }
     }
 
+    pub(crate) async fn latest_id(&self) -> Result<i64, Error> {
+        let mut conn = self.conn.lock().await;
+        Ok(events::table
+            .select(diesel::dsl::max(events::id))
+            .first::<Option<i64>>(&mut *conn)
+            .await
+            .handle_err(location!())?
+            .unwrap_or(0))
+    }
+
+    pub(crate) async fn alerts_after(&self, id: i64) -> Result<Vec<EventRow>, Error> {
+        let mut conn = self.conn.lock().await;
+        // Merge two ordered severity-index scans so a small page never sorts the entire backlog.
+        diesel::sql_query(
+            "SELECT * FROM events WHERE severity = 'warning' AND id > ?1
+            UNION ALL SELECT * FROM events WHERE severity = 'error' AND id > ?1
+            ORDER BY id LIMIT 64",
+        )
+        .bind::<diesel::sql_types::BigInt, _>(id)
+        .load(&mut *conn)
+        .await
+        .handle_err(location!())
+    }
+
     pub(crate) async fn insert_batch(&self, rows: Vec<EventInsert>) -> Result<(), Error> {
         let mut conn = self.conn.lock().await;
         conn.spawn_blocking(move |conn| {

@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+lru = "0.18"
 async-trait.workspace = true
 tonic = { workspace = true, features = ["_tls-any", "tls-native-roots"] }
 nullnet-liberror.workspace = true

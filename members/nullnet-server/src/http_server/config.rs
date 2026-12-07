@@ -205,6 +205,12 @@ pub(super) async fn apply_loaded(
             apply_changes(changes, stack_map, None, &state.orchestrator, stack).await;
         }
     }
+    crate::services::input::report_incompatible_declarations(
+        &loaded_index,
+        Some(&index),
+        &state.orchestrator.events,
+    )
+    .await;
     *index = loaded_index;
     drop(index);
     *state.routes.write().await = loaded_routes;
