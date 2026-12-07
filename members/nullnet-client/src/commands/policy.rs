@@ -20,7 +20,7 @@ use rtnetlink::{
     },
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::CString,
     net::Ipv4Addr,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
@@ -71,10 +71,46 @@ struct Engine {
     bpf: Mutex<Ebpf>,
     maps: Mutex<Maps>,
     carriers: Mutex<HashMap<u64, Arc<Carrier>>>,
-    local_carrier: OnceCell<[u32; 2]>,
+    local_carriers: Mutex<LocalCarriers>,
     peers: AsyncMutex<HashMap<u32, Arc<OnceCell<()>>>>,
     edges: Mutex<HashMap<String, GroupEdge>>,
 }
+const EDGES_PER_LOCAL_CARRIER: usize = 64;
+
+#[derive(Default)]
+struct LocalCarrier {
+    links: Arc<OnceCell<[u32; 2]>>,
+    users: usize,
+}
+
+#[derive(Default)]
+struct LocalCarriers {
+    next: u32,
+    available: BTreeSet<u32>,
+    pairs: HashMap<u32, LocalCarrier>,
+    assignments: HashMap<u32, u32>,
+}
+
+impl LocalCarriers {
+    fn reserve(&mut self, edge: u32) -> (u32, Arc<OnceCell<[u32; 2]>>, bool) {
+        if let Some(&id) = self.assignments.get(&edge) {
+            return (id, self.pairs[&id].links.clone(), false);
+        }
+        let id = self.available.first().copied().unwrap_or_else(|| {
+            self.next = self.next.wrapping_add(1);
+            self.available.insert(self.next);
+            self.next
+        });
+        let pair = self.pairs.entry(id).or_default();
+        pair.users += 1;
+        if pair.users == EDGES_PER_LOCAL_CARRIER {
+            self.available.remove(&id);
+        }
+        self.assignments.insert(edge, id);
+        (id, pair.links.clone(), true)
+    }
+}
+
 struct Carrier {
     state: AsyncMutex<Option<Arc<CarrierState>>>,
 }
@@ -225,7 +261,7 @@ async fn engine(handle: &Handle) -> Result<Arc<Engine>, String> {
             bpf: Mutex::new(bpf),
             maps: Mutex::new(maps),
             carriers: Mutex::new(HashMap::new()),
-            local_carrier: OnceCell::new(),
+            local_carriers: Mutex::default(),
             peers: AsyncMutex::new(HashMap::new()),
             edges: Mutex::new(HashMap::new()),
         }))
@@ -314,17 +350,46 @@ impl Engine {
         setup
     }
 
+    async fn release_local_carrier(&self, edge: u32) -> Result<(), String> {
+        let (id, index) = {
+            let mut carriers = self.local_carriers.lock().unwrap();
+            let Some(&id) = carriers.assignments.get(&edge) else {
+                return Ok(());
+            };
+            let pair = carriers.pairs.get_mut(&id).unwrap();
+            if pair.users > 1 {
+                pair.users -= 1;
+                carriers.available.insert(id);
+                carriers.assignments.remove(&edge);
+                return Ok(());
+            }
+            let index = pair.links.get().map(|pair| pair[0]);
+            // Closing the last user's pair excludes it from concurrent reservations.
+            carriers.available.remove(&id);
+            (id, index)
+        };
+        if let Some(index) = index {
+            native_vxlan::remove_link(index).await.map_err(error)?;
+        }
+        let mut carriers = self.local_carriers.lock().unwrap();
+        carriers.assignments.remove(&edge);
+        carriers.pairs.remove(&id);
+        Ok(())
+    }
+
     async fn local_endpoint(
         &self,
         handle: &Handle,
         id: u32,
         client: bool,
         key: &[u8],
-        dedicated: bool,
+        shared_parent: Option<u32>,
     ) -> Result<(u32, SchedClassifierLink, Option<u32>), String> {
         let key: [u8; 32] = key.try_into().map_err(|_| "Invalid MACsec group key")?;
         let group = LOCAL_EDGE_GROUP_BASE | id;
-        let parent = if dedicated {
+        let parent = if let Some(parent) = shared_parent {
+            parent
+        } else {
             let s = format!("nnp_w{id}s");
             let c = format!("nnp_w{id}c");
             let other = if client { "s" } else { "c" };
@@ -342,12 +407,6 @@ impl Engine {
             } else {
                 Self::create_local_pair(handle, &s, &c, group).await?[usize::from(client)]
             }
-        } else {
-            self.local_carrier
-                .get_or_try_init(|| {
-                    Self::create_local_pair(handle, "nnp_wire_s", "nnp_wire_c", GROUP)
-                })
-                .await?[usize::from(client)]
         };
         let side = if client { "c" } else { "s" };
         let own = super::vxlan::veth_mac(id, if client { 2 } else { 1 });
@@ -373,7 +432,7 @@ impl Engine {
                 .execute()
                 .await
                 .map_err(error)?;
-            Ok((index, filter, dedicated.then_some(parent)))
+            Ok((index, filter, shared_parent.is_none().then_some(parent)))
         }
         .await;
         if setup.is_err() {
@@ -961,7 +1020,51 @@ pub(crate) async fn setup(
     }
     let dedicated = transport.dedicated_local && local == remote;
     let _setup = super::vxlan_cleanup::track_setup();
-    let result = install_group(message, transport, cache, &engine, local, remote, dedicated).await;
+    let mut new_reservation = false;
+    let result = async {
+        let shared_parent = if local == remote && !dedicated {
+            let (id, pair, fresh) = engine
+                .local_carriers
+                .lock()
+                .unwrap()
+                .reserve(message.vxlan_id);
+            new_reservation = fresh;
+            let indices = pair
+                .get_or_try_init(|| async {
+                    Engine::create_local_pair(
+                        &engine.handle,
+                        &format!("nnp_m{id:x}s"),
+                        &format!("nnp_m{id:x}c"),
+                        GROUP,
+                    )
+                    .await
+                })
+                .await?;
+            Some(indices[usize::from(message.ns_name.ends_with("_c"))])
+        } else {
+            None
+        };
+        install_group(
+            message,
+            transport,
+            cache,
+            &engine,
+            local,
+            remote,
+            shared_parent,
+        )
+        .await
+    }
+    .await;
+    if new_reservation && let Err(primary) = result {
+        let cleanup = engine
+            .release_local_carrier(message.vxlan_id)
+            .await
+            .err()
+            .into_iter()
+            .collect();
+        return Err(cleanup_error(primary, cleanup));
+    }
     if dedicated && let Err(primary) = result {
         let group = LOCAL_EDGE_GROUP_BASE | message.vxlan_id;
         let cleanup = super::vxlan_cleanup::delete_group(&rtnetlink.handle, group)
@@ -981,8 +1084,9 @@ async fn install_group(
     engine: &Engine,
     local: Ipv4Addr,
     remote: Ipv4Addr,
-    dedicated: bool,
+    shared_parent: Option<u32>,
 ) -> Result<(), String> {
+    let dedicated = local == remote && shared_parent.is_none();
     let block = u32::from(Ipv4Addr::new(10, 0, 0, 0)) + message.vxlan_id * 8;
     let client = message.ns_name.ends_with("_c");
     let local_ip =
@@ -1009,7 +1113,7 @@ async fn install_group(
                 message.vxlan_id,
                 client,
                 &transport.encryption_key,
-                dedicated,
+                shared_parent,
             )
             .await
         {
@@ -1356,6 +1460,13 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
         if let Err(value) = engine.release_carrier(carrier_id, vni).await {
             cleanup_errors.push(value);
         }
+    }
+    if local
+        && dedicated.is_none()
+        && cleanup_errors.is_empty()
+        && let Err(value) = engine.release_local_carrier(vni).await
+    {
+        cleanup_errors.push(value);
     }
     let result = if cleanup_errors.is_empty() {
         Ok(true)

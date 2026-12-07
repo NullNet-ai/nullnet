@@ -322,8 +322,9 @@ backward-compatible stages.
   Across hosts each group has marked IPsec associations. A standard group creates a VNI-filtered
   VXLAN carrier on UDP 4791. Multiplexed groups use the least-loaded live carrier. On one host,
   standard ingress creates a dedicated veth pair, MACsec endpoints and workload interfaces on
-  demand. Multiplexed ingress shares the underlying veth pair and workload attachments. Each
-  group accepts decrypted traffic only on its own MACsec interface.
+  demand. Multiplexed ingress shares workload attachments and places up to 64 edges on each
+  underlying veth pair. Pairs are created on demand and released when their last edge retires.
+  Each group accepts decrypted traffic only on its own MACsec interface.
 - `backends = ["peer-a", "peer-b"]` lists services this service may trigger. A peer with a nonzero
   `port` uses that port as its trigger; a declared portless peer remains saved but installs no
   trigger. A service may include itself; same-replica traffic remains a normal backend session.
