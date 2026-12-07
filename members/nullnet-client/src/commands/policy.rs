@@ -38,10 +38,10 @@ use types::{APP_IP, GATEWAY_IP, GROUP, GROUP_PORT, MAX_GENERATION, OutKey, Rule}
 unsafe impl aya::Pod for OutKey {}
 unsafe impl aya::Pod for Rule {}
 
-const DEDICATED_GROUP_BASE: u32 = 0x5000_0000;
+const LOCAL_EDGE_GROUP_BASE: u32 = 0x5000_0000;
 
 pub(super) fn owns_link_group(group: u32) -> bool {
-    group == GROUP || group & !0x1f_ffff == DEDICATED_GROUP_BASE
+    group == GROUP || group & !0x1f_ffff == LOCAL_EDGE_GROUP_BASE
 }
 
 const APP_NAME: &str = "nnp_app";
@@ -93,7 +93,7 @@ struct Attachment {
     routes: AsyncMutex<HashMap<u32, usize>>,
 }
 struct GroupEdge {
-    dedicated_local: bool,
+    dedicated_wire: Option<u32>,
     _macsec_filter: Option<SchedClassifierLink>,
     key: OutKey,
     rule: Rule,
@@ -321,13 +321,9 @@ impl Engine {
         client: bool,
         key: &[u8],
         dedicated: bool,
-    ) -> Result<(u32, SchedClassifierLink), String> {
+    ) -> Result<(u32, SchedClassifierLink, Option<u32>), String> {
         let key: [u8; 32] = key.try_into().map_err(|_| "Invalid MACsec group key")?;
-        let group = if dedicated {
-            DEDICATED_GROUP_BASE | id
-        } else {
-            GROUP
-        };
+        let group = LOCAL_EDGE_GROUP_BASE | id;
         let parent = if dedicated {
             let s = format!("nnp_w{id}s");
             let c = format!("nnp_w{id}c");
@@ -377,7 +373,7 @@ impl Engine {
                 .execute()
                 .await
                 .map_err(error)?;
-            Ok((index, filter))
+            Ok((index, filter, dedicated.then_some(parent)))
         }
         .await;
         if setup.is_err() {
@@ -782,7 +778,7 @@ async fn attachment(
                 (peer & !7) + if client { 6 } else { 5 },
                 32,
                 peer,
-                DEDICATED_GROUP_BASE | id,
+                LOCAL_EDGE_GROUP_BASE | id,
             ),
             None => (APP_NAME.into(), APP_IP, 30, GATEWAY_IP, GROUP),
         };
@@ -964,9 +960,10 @@ pub(crate) async fn setup(
         return Err("Group endpoint is already active".into());
     }
     let dedicated = transport.dedicated_local && local == remote;
+    let _setup = super::vxlan_cleanup::track_setup();
     let result = install_group(message, transport, cache, &engine, local, remote, dedicated).await;
     if dedicated && let Err(primary) = result {
-        let group = DEDICATED_GROUP_BASE | message.vxlan_id;
+        let group = LOCAL_EDGE_GROUP_BASE | message.vxlan_id;
         let cleanup = super::vxlan_cleanup::delete_group(&rtnetlink.handle, group)
             .await
             .err()
@@ -1005,7 +1002,7 @@ async fn install_group(
         .map_err(|e| format!("validate endpoint namespace · {e}"))?;
     output.acquire_route(peer_ip).await?;
     let local_transport = local == remote;
-    let (vxlan, macsec_filter) = if local_transport {
+    let (vxlan, macsec_filter, dedicated_wire) = if local_transport {
         match engine
             .local_endpoint(
                 &engine.handle,
@@ -1016,7 +1013,7 @@ async fn install_group(
             )
             .await
         {
-            Ok((index, filter)) => (index, Some(filter)),
+            Ok((index, filter, wire)) => (index, Some(filter), wire),
             Err(e) => {
                 output.release_route(peer_ip).await?;
                 return Err(e);
@@ -1051,7 +1048,7 @@ async fn install_group(
                 cleanup,
             ));
         }
-        (vxlan, None)
+        (vxlan, None, None)
     };
     let key = OutKey {
         interface: output.outer,
@@ -1115,7 +1112,7 @@ async fn install_group(
             edges.insert(
                 message.ns_name.clone(),
                 GroupEdge {
-                    dedicated_local: dedicated,
+                    dedicated_wire,
                     _macsec_filter: macsec_filter,
                     key,
                     rule,
@@ -1274,7 +1271,7 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
             return Ok(false);
         };
         let local = edge.local;
-        let dedicated = edge.dedicated_local;
+        let dedicated = edge.dedicated_wire;
         let transport_id = edge.transport_id;
         let carrier_id = edge.carrier_id;
         let vni = edge.vni;
@@ -1327,19 +1324,27 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
         cleanup_errors.push(value);
     }
     for (_, edge) in &removed {
-        if edge.local
-            && !dedicated
-            && let Err(e) = native_vxlan::remove_link(edge.rule.transport).await
+        if dedicated.is_none()
+            && let Err(value) = edge.attachment.release_route(edge.key.peer).await
         {
-            cleanup_errors.push(error(e));
-        }
-        if !dedicated && let Err(value) = edge.attachment.release_route(edge.key.peer).await {
             cleanup_errors.push(value);
         }
     }
-    if dedicated {
-        let group = DEDICATED_GROUP_BASE | vni;
-        if let Err(value) = super::vxlan_cleanup::delete_group(&engine.handle, group).await {
+    if local {
+        // Removing the dedicated wire also removes its veth peer and both MACsec children.
+        let links = if let Some(wire) = dedicated {
+            std::iter::once(wire)
+                .chain(removed.iter().map(|(_, edge)| edge.attachment.outer))
+                .collect()
+        } else {
+            removed
+                .iter()
+                .map(|(_, edge)| edge.rule.transport)
+                .collect()
+        };
+        let group = LOCAL_EDGE_GROUP_BASE | vni;
+        if let Err(value) = super::vxlan_cleanup::remove_policy(&engine.handle, group, links).await
+        {
             cleanup_errors.push(value);
         }
     }
@@ -1968,7 +1973,7 @@ mod tests {
         engine.edges.lock().unwrap().insert(
             "ns_192_c".into(),
             GroupEdge {
-                dedicated_local: false,
+                dedicated_wire: None,
                 _macsec_filter: None,
                 key,
                 rule,
