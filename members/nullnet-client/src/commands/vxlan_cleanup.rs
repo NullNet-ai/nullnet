@@ -148,9 +148,14 @@ async fn enqueue(
                 let mut flow_cleanups = Vec::with_capacity(batch.len());
                 let mut offset = 0;
                 while offset < batch.len() {
-                    // Keep RTNL deletion batches small while setup is active.
+                    // Policy-only retirements can share a larger unregister pass during setup.
                     let limit = if ACTIVE_SETUPS.load(Ordering::Relaxed) == 0 {
                         DELETE_BATCH
+                    } else if batch
+                        .iter()
+                        .all(|(_, retirement, _)| matches!(retirement, Retirement::Policy(_)))
+                    {
+                        64
                     } else {
                         16
                     };
