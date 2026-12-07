@@ -410,6 +410,7 @@ async fn declare_services(
     let mut last_conflict_error = None;
     let mut last_root_error = None;
     let mut last_rpc_error = None;
+    let mut last_task_queue_error = None;
     let mut cached_root_conflicts: Option<(u64, Vec<String>)> = None;
     loop {
         // Report raw local observations; the server joins them against its
@@ -604,9 +605,13 @@ async fn declare_services(
                 {
                     report_services_list_failure(
                         &grpc_server,
+                        &mut last_task_queue_error,
                         format!("Task egress interception: {error}"),
                         num_services,
-                    );
+                    )
+                    .await;
+                } else {
+                    last_task_queue_error = None;
                 }
                 if config_tx.send(trigger_owners).is_err() {
                     // observer task gone; nothing more to do here
