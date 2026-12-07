@@ -55,19 +55,119 @@ fn message(index: u32, parent: u32, priority: u32, protocol: u16, handle: u32) -
     .concat()
 }
 
-fn qdisc(route: &mut NativeSocket, index: u32, pair: u32) -> io::Result<()> {
+fn qdisc(
+    route: &mut NativeSocket,
+    index: u32,
+    ingress: u32,
+    egress: Option<u32>,
+) -> io::Result<()> {
     route.request(
         36,
         CREATE,
         &[
             message(index, 0xfffffff1, 0, 3, 0xffff0000),
-            attr(1, b"clsact\0"),
-            attr(13, &(BLOCK_BASE + pair * 2).to_ne_bytes()),
-            attr(14, &(BLOCK_BASE + pair * 2 + 1).to_ne_bytes()),
+            attr(
+                1,
+                if egress.is_some() {
+                    b"clsact\0"
+                } else {
+                    b"ingress\0"
+                },
+            ),
+            attr(13, &ingress.to_ne_bytes()),
+            egress.map_or_else(Vec::new, |block| attr(14, &block.to_ne_bytes())),
         ]
         .concat(),
     )?;
     Ok(())
+}
+
+fn holder(route: &mut NativeSocket, name: &str, group: u32) -> io::Result<u32> {
+    let link = route.request(
+        16,
+        CREATE | 8,
+        &[
+            super::endpoint_io::info(0, false),
+            attr(3, format!("{name}\0").as_bytes()),
+            attr(27, &group.to_ne_bytes()),
+            attr(18 | NESTED, &attr(1, b"dummy\0")),
+        ]
+        .concat(),
+    )?;
+    Ok(u32::from_ne_bytes(
+        link.get(4..8)
+            .ok_or_else(|| io::Error::other("Classifier holder lacks interface index"))?
+            .try_into()
+            .unwrap(),
+    ))
+}
+
+fn filter(route: &mut NativeSocket, block: u32, fd: i32, name: &[u8]) -> io::Result<()> {
+    // Shared filters use TCM_IFINDEX_MAGIC_BLOCK and tcm_block_index.
+    route.request(
+        44,
+        CREATE,
+        &[
+            message(u32::MAX, block, 1, 3, 1),
+            attr(1, b"bpf\0"),
+            attr(
+                2 | NESTED,
+                &[
+                    attr(6, &fd.to_ne_bytes()),
+                    attr(7, name),
+                    attr(8, &1u32.to_ne_bytes()),
+                ]
+                .concat(),
+            ),
+        ]
+        .concat(),
+    )?;
+    Ok(())
+}
+
+pub(super) struct PolicyBlocks {
+    pub outgoing: u32,
+    pub incoming: u32,
+}
+
+impl PolicyBlocks {
+    pub(super) fn new(outgoing_fd: i32, incoming_fd: i32) -> io::Result<Self> {
+        let mut route = NativeSocket::new(libc::NETLINK_ROUTE as _)?;
+        let mut used = std::collections::HashSet::new();
+        for row in route.dump(38, &message(0, 0, 0, 0, 0))? {
+            for (kind, value) in super::native_netlink::attrs(&row[20..])? {
+                if matches!(kind, 13 | 14) {
+                    used.insert(u32::from_ne_bytes(
+                        value.try_into().map_err(io::Error::other)?,
+                    ));
+                }
+            }
+        }
+        let mut outgoing = super::policy::types::GROUP;
+        while used.contains(&outgoing) || used.contains(&(outgoing + 1)) {
+            outgoing += 2;
+        }
+        let incoming = outgoing + 1;
+        let index = holder(&mut route, "nn-policy-tc", super::policy::types::GROUP)?;
+        let result = (|| {
+            qdisc(&mut route, index, outgoing, Some(incoming))?;
+            filter(&mut route, outgoing, outgoing_fd, b"nullnet-policy-out\0")?;
+            filter(&mut route, incoming, incoming_fd, b"nullnet-policy-in\0")?;
+            Ok(Self { outgoing, incoming })
+        })();
+        if result.is_err() {
+            route.request(17, REQUEST, &super::endpoint_io::info(index, false))?;
+        }
+        result
+    }
+
+    pub(super) async fn bind(index: u32, block: u32) -> io::Result<()> {
+        blocking(move || {
+            let mut route = NativeSocket::new(libc::NETLINK_ROUTE as _)?;
+            qdisc(&mut route, index, block, None)
+        })
+        .await
+    }
 }
 
 fn load() -> io::Result<State> {
@@ -96,46 +196,13 @@ fn load() -> io::Result<State> {
     let mut route = NativeSocket::new(libc::NETLINK_ROUTE as _)?;
     for pair in 0..BLOCK_PAIRS {
         let name = format!("nn-tc-{pair}");
-        let link = route.request(
-            16,
-            CREATE | 8,
-            &[
-                super::endpoint_io::info(0, false),
-                attr(3, format!("{name}\0").as_bytes()),
-                attr(27, &HOLDER_GROUP.to_ne_bytes()),
-                attr(18 | NESTED, &attr(1, b"dummy\0")),
-            ]
-            .concat(),
-        )?;
-        let index = u32::from_ne_bytes(
-            link.get(4..8)
-                .ok_or_else(|| io::Error::other("Classifier holder lacks interface index"))?
-                .try_into()
-                .unwrap(),
-        );
+        let index = holder(&mut route, &name, HOLDER_GROUP)?;
         state.holders.push(index);
-        qdisc(&mut route, index, pair)?;
+        let ingress = BLOCK_BASE + pair * 2;
+        qdisc(&mut route, index, ingress, Some(ingress + 1))?;
         for (direction, fd) in fds.iter().enumerate() {
             let block = BLOCK_BASE + pair * 2 + direction as u32;
-            // Shared filters use TCM_IFINDEX_MAGIC_BLOCK and tcm_block_index.
-            route.request(
-                44,
-                CREATE,
-                &[
-                    message(u32::MAX, block, 1, 3, 1),
-                    attr(1, b"bpf\0"),
-                    attr(
-                        2 | NESTED,
-                        &[
-                            attr(6, &fd.to_ne_bytes()),
-                            attr(7, b"nullnet-endpoint\0"),
-                            attr(8, &1u32.to_ne_bytes()),
-                        ]
-                        .concat(),
-                    ),
-                ]
-                .concat(),
-            )?;
+            filter(&mut route, block, *fd, b"nullnet-endpoint\0")?;
         }
     }
     Ok(state)
@@ -201,7 +268,8 @@ pub(super) async fn install(
             (outer, transport, 0),
         ] {
             let Some(index) = index else { continue };
-            qdisc(&mut route, index, index % BLOCK_PAIRS)?;
+            let ingress = BLOCK_BASE + (index % BLOCK_PAIRS) * 2;
+            qdisc(&mut route, index, ingress, Some(ingress + 1))?;
             STATE
                 .get()
                 .unwrap()

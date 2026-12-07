@@ -15,6 +15,7 @@ All Nullnet releases with the relative changes are documented in this file.
 - Per-service egress/ingress traffic filters: arbitrary AND/OR/group combinations of Country, Organization, Src IP (ingress), and Dst IP (egress) conditions, evaluated via `rpn-predicate-interpreter` — replaces the country-only egress/ingress policy ([#171](https://github.com/NullNet-ai/nullnet/pull/171) — fixes [#143](https://github.com/NullNet-ai/nullnet/issues/143))
 - Persist ingress and egress sessions to SQLite and show the full history on the Sessions page, filterable by status, service, direction, and policy verdict, with its own retention window ([#170](https://github.com/NullNet-ai/nullnet/pull/170) — fixes [#156](https://github.com/NullNet-ai/nullnet/issues/156))
 ### Changed
+- Reuse ingress policy classifiers, filter host hotplug events for policy VXLAN carriers, and batch carrier deletion after the last edge retires.
 - Limit the number of multiplexed same-host ingress edges sharing a MACsec carrier and release idle carrier pairs.
 - Create dedicated same-host ingress interfaces on demand, batch retiring same-host links, and index network usage for ingress admission and teardown.
 - Report replica loss and persistent registration failures, consolidate repeated routing, policy, and upstream errors, and keep healthy Swarm replacements and requests to non-entry-point services quiet in Events. Release journals retain per-attempt failure details ([#245](https://github.com/NullNet-ai/nullnet/pull/245)).

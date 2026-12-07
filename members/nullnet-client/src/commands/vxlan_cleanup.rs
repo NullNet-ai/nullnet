@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
 
 // A single worker owns this temporary group; only retiring links enter it.
-const RETIRING_GROUP: u32 = 0x4e40_0000;
+pub(super) const RETIRING_GROUP: u32 = 0x4e40_0000;
 const DELETE_BATCH: usize = 128;
 static ACTIVE_SETUPS: AtomicUsize = AtomicUsize::new(0);
 enum Retirement {
@@ -41,7 +41,28 @@ impl Retirement {
     }
 }
 
-type Request = (u32, Retirement, oneshot::Sender<Result<(), String>>);
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum RetiringOwner {
+    Group(u32),
+    Carrier(u32),
+}
+
+impl RetiringOwner {
+    async fn delete(self, handle: &Handle) -> Result<(), String> {
+        match self {
+            Self::Group(group) => delete_group(handle, group).await,
+            Self::Carrier(index) => super::native_vxlan::remove_link(index)
+                .await
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
+
+type Request = (
+    RetiringOwner,
+    Retirement,
+    oneshot::Sender<Result<(), String>>,
+);
 static CLEANUP: OnceLock<mpsc::Sender<Request>> = OnceLock::new();
 
 pub(super) struct SetupGuard;
@@ -73,7 +94,7 @@ pub(super) async fn remove_with_cleanup(
 ) -> Result<(), String> {
     enqueue(
         handle,
-        group,
+        RetiringOwner::Group(group),
         Retirement::Endpoint {
             _guard: guard,
             cleanup,
@@ -87,10 +108,28 @@ pub(super) async fn remove_policy(
     group: u32,
     indices: Vec<u32>,
 ) -> Result<(), String> {
-    enqueue(handle, group, Retirement::Policy(indices)).await
+    enqueue(
+        handle,
+        RetiringOwner::Group(group),
+        Retirement::Policy(indices),
+    )
+    .await
 }
 
-async fn enqueue(handle: &Handle, group: u32, retirement: Retirement) -> Result<(), String> {
+pub(super) async fn remove_carrier(handle: &Handle, index: u32) -> Result<(), String> {
+    enqueue(
+        handle,
+        RetiringOwner::Carrier(index),
+        Retirement::Policy(vec![index]),
+    )
+    .await
+}
+
+async fn enqueue(
+    handle: &Handle,
+    group: RetiringOwner,
+    retirement: Retirement,
+) -> Result<(), String> {
     let sender = CLEANUP.get_or_init(|| {
         let (sender, mut receiver) = mpsc::channel::<Request>(1024);
         let handle = handle.clone();
@@ -191,12 +230,12 @@ async fn enqueue(handle: &Handle, group: u32, retirement: Retirement) -> Result<
 
 async fn remove_groups(
     handle: &Handle,
-    groups: HashSet<u32>,
+    groups: HashSet<RetiringOwner>,
     names: Option<HashSet<RootLink>>,
     complete: bool,
 ) -> Result<(), String> {
     if groups.len() == 1 {
-        return delete_group(handle, *groups.iter().next().unwrap()).await;
+        return groups.iter().next().unwrap().delete(handle).await;
     }
     let requests: Vec<_> = match names {
         Some(names) => names
@@ -219,8 +258,8 @@ async fn remove_groups(
             .map_err(|e| e.to_string())?
             .into_iter()
             .filter(|link| {
-                link.attributes.iter().any(
-                    |attr| matches!(attr, LinkAttribute::Group(group) if groups.contains(group)),
+                groups.contains(&RetiringOwner::Carrier(link.header.index)) || link.attributes.iter().any(
+                    |attr| matches!(attr, LinkAttribute::Group(group) if groups.contains(&RetiringOwner::Group(*group))),
                 )
             })
             .map(|link| {
@@ -245,7 +284,7 @@ async fn remove_groups(
             // Finish both assigned and unassigned groups on partial failure.
             let mut cleanup = delete_group(handle, RETIRING_GROUP).await;
             for group in &groups {
-                if let Err(error) = delete_group(handle, *group).await {
+                if let Err(error) = group.delete(handle).await {
                     cleanup = Err(error);
                 }
             }
@@ -297,7 +336,7 @@ mod tests {
         }
         remove_groups(
             &handle,
-            HashSet::from([110, 111]),
+            HashSet::from([RetiringOwner::Group(110), RetiringOwner::Group(111)]),
             Some(HashSet::from(["nnct_a".into(), "nnct_b".into()])),
             true,
         )
@@ -317,7 +356,7 @@ mod tests {
         }
         remove_groups(
             &handle,
-            HashSet::from([110, 111]),
+            HashSet::from([RetiringOwner::Group(110), RetiringOwner::Group(111)]),
             Some(HashSet::from(["nnct_a".into(), "nnct_missing".into()])),
             false,
         )
@@ -395,7 +434,7 @@ mod tests {
         delete_group(&handle, 110).await.unwrap();
         remove_groups(
             &handle,
-            HashSet::from([110, 111]),
+            HashSet::from([RetiringOwner::Group(110), RetiringOwner::Group(111)]),
             Some(HashSet::from([
                 "nnct_left".into(),
                 "nnct_right".into(),
