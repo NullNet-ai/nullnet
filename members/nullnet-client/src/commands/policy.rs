@@ -38,6 +38,12 @@ use types::{APP_IP, GATEWAY_IP, GROUP, GROUP_PORT, MAX_GENERATION, OutKey, Rule}
 unsafe impl aya::Pod for OutKey {}
 unsafe impl aya::Pod for Rule {}
 
+const DEDICATED_GROUP_BASE: u32 = 0x5000_0000;
+
+pub(super) fn owns_link_group(group: u32) -> bool {
+    group == GROUP || group & !0x1f_ffff == DEDICATED_GROUP_BASE
+}
+
 const APP_NAME: &str = "nnp_app";
 const DELIVERY_NAME: &str = "nnp_delivery";
 const VXLAN_PREFIX: &str = "nng_";
@@ -61,6 +67,7 @@ struct Maps {
     deadline: Array<MapData, u64>,
 }
 struct Engine {
+    handle: Handle,
     bpf: Mutex<Ebpf>,
     maps: Mutex<Maps>,
     carriers: Mutex<HashMap<u64, Arc<Carrier>>>,
@@ -77,6 +84,8 @@ struct CarrierState {
     operations: AtomicUsize,
 }
 struct Attachment {
+    app_ip: u32,
+    _filter: Option<SchedClassifierLink>,
     namespace: Arc<EndpointNamespace>,
     outer: u32,
     inner: u32,
@@ -84,6 +93,7 @@ struct Attachment {
     routes: AsyncMutex<HashMap<u32, usize>>,
 }
 struct GroupEdge {
+    dedicated_local: bool,
     _macsec_filter: Option<SchedClassifierLink>,
     key: OutKey,
     rule: Rule,
@@ -101,12 +111,17 @@ impl GroupEdge {
 
 impl Attachment {
     fn route(&self, peer: u32) -> rtnetlink::packet_route::route::RouteMessage {
-        RouteMessageBuilder::<Ipv4Addr>::new()
+        let route = RouteMessageBuilder::<Ipv4Addr>::new()
             .destination_prefix(Ipv4Addr::from(peer), 32)
-            .gateway(Ipv4Addr::from(GATEWAY_IP))
             .output_interface(self.inner)
-            .pref_source(Ipv4Addr::from(APP_IP))
-            .build()
+            .pref_source(Ipv4Addr::from(self.app_ip));
+        if self.app_ip == APP_IP {
+            route.gateway(Ipv4Addr::from(GATEWAY_IP)).build()
+        } else {
+            route
+                .scope(rtnetlink::packet_route::route::RouteScope::Link)
+                .build()
+        }
     }
 
     async fn acquire_route(&self, peer: u32) -> Result<(), String> {
@@ -167,12 +182,13 @@ fn clock() -> u64 {
     now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
-async fn engine() -> Result<Arc<Engine>, String> {
+async fn engine(handle: &Handle) -> Result<Arc<Engine>, String> {
     let mut current = ENGINE.lock().await;
     if let Some(engine) = &*current {
         return Ok(engine.clone());
     }
-    let value = tokio::task::spawn_blocking(|| {
+    let handle = handle.clone();
+    let value = tokio::task::spawn_blocking(move || {
         let mut bpf =
             Ebpf::load(aya::include_bytes_aligned!(env!("NULLNET_BIN_PATH"))).map_err(error)?;
         for name in ["nullnet_policy_out", "nullnet_policy_in"] {
@@ -205,6 +221,7 @@ async fn engine() -> Result<Arc<Engine>, String> {
             deadline,
         };
         Ok::<_, String>(Arc::new(Engine {
+            handle,
             bpf: Mutex::new(bpf),
             maps: Mutex::new(maps),
             carriers: Mutex::new(HashMap::new()),
@@ -241,69 +258,111 @@ impl Engine {
             .map_err(error)
     }
 
-    // All local groups share this transport pair. Each group installs separate
-    // MACsec devices with its own SCI, key and packet number on each side.
+    fn attach_owned(&self, name: &str, program: &str) -> Result<SchedClassifierLink, String> {
+        let id = self.attach(name, program)?;
+        let mut bpf = self.bpf.lock().unwrap();
+        let classifier: &mut SchedClassifier = bpf
+            .program_mut(program)
+            .unwrap()
+            .try_into()
+            .map_err(error)?;
+        classifier.take_link(id).map_err(error)
+    }
+
+    async fn create_local_pair(
+        handle: &Handle,
+        s: &str,
+        c: &str,
+        group: u32,
+    ) -> Result<[u32; 2], String> {
+        let peer = LinkUnspec::new_with_name(c)
+            .mtu(1200)
+            .link_group(group)
+            .build();
+        let index = add_link_echo(
+            handle,
+            LinkVeth::new(s, c)
+                .mtu(1200)
+                .link_group(group)
+                .set_info_data(InfoData::Veth(InfoVeth::Peer(peer)))
+                .build(),
+        )
+        .await
+        .map_err(error)?
+        .header
+        .index;
+        let setup = async {
+            let other = get_link_by_name(handle, c)
+                .await
+                .map_err(|e| e.to_str().to_owned())?
+                .header
+                .index;
+            for i in [index, other] {
+                handle
+                    .link()
+                    .set(LinkUnspec::new_with_index(i).up().build())
+                    .execute()
+                    .await
+                    .map_err(error)?;
+            }
+            Ok::<_, String>([index, other])
+        }
+        .await;
+        if setup.is_err() {
+            native_vxlan::remove_link(index).await.map_err(error)?;
+        }
+        setup
+    }
+
     async fn local_endpoint(
         &self,
         handle: &Handle,
         id: u32,
         client: bool,
         key: &[u8],
+        dedicated: bool,
     ) -> Result<(u32, SchedClassifierLink), String> {
         let key: [u8; 32] = key.try_into().map_err(|_| "Invalid MACsec group key")?;
-        let parents = self
-            .local_carrier
-            .get_or_try_init(|| async {
-                let (s, c) = ("nnp_wire_s", "nnp_wire_c");
-                let peer = LinkUnspec::new_with_name(c)
-                    .mtu(1200)
-                    .link_group(GROUP)
-                    .build();
-                let index = add_link_echo(
-                    handle,
-                    LinkVeth::new(s, c)
-                        .mtu(1200)
-                        .link_group(GROUP)
-                        .set_info_data(InfoData::Veth(InfoVeth::Peer(peer)))
-                        .build(),
-                )
-                .await
-                .map_err(error)?
-                .header
-                .index;
-                let setup = async {
-                    let other = get_link_by_name(handle, c)
-                        .await
-                        .map_err(|e| e.to_str().to_owned())?
-                        .header
-                        .index;
-                    for i in [index, other] {
-                        handle
-                            .link()
-                            .set(LinkUnspec::new_with_index(i).up().build())
-                            .execute()
-                            .await
-                            .map_err(error)?;
-                    }
-                    Ok::<_, String>([index, other])
-                }
-                .await;
-                if setup.is_err() {
-                    native_vxlan::remove_link(index).await.map_err(error)?;
-                }
-                setup
-            })
-            .await?;
+        let group = if dedicated {
+            DEDICATED_GROUP_BASE | id
+        } else {
+            GROUP
+        };
+        let parent = if dedicated {
+            let s = format!("nnp_w{id}s");
+            let c = format!("nnp_w{id}c");
+            let other = if client { "s" } else { "c" };
+            let peer_exists = self
+                .edges
+                .lock()
+                .unwrap()
+                .contains_key(&format!("ns_{id}_{other}"));
+            if peer_exists {
+                get_link_by_name(handle, if client { &c } else { &s })
+                    .await
+                    .map_err(|e| e.to_str().to_owned())?
+                    .header
+                    .index
+            } else {
+                Self::create_local_pair(handle, &s, &c, group).await?[usize::from(client)]
+            }
+        } else {
+            self.local_carrier
+                .get_or_try_init(|| {
+                    Self::create_local_pair(handle, "nnp_wire_s", "nnp_wire_c", GROUP)
+                })
+                .await?[usize::from(client)]
+        };
         let side = if client { "c" } else { "s" };
         let own = super::vxlan::veth_mac(id, if client { 2 } else { 1 });
         let peer = super::vxlan::veth_mac(id, if client { 1 } else { 2 });
         let name = format!("macsec-{id}{side}");
         let index = super::native_macsec::prepare_endpoint(
             name.clone(),
-            parents[usize::from(client)],
+            parent,
             Some(own),
             peer.clone(),
-            GROUP,
+            group,
         )
         .await
         .map_err(error)?;
@@ -311,16 +370,7 @@ impl Engine {
             super::native_macsec::associations(index, peer, key)
                 .await
                 .map_err(error)?;
-            let id = self.attach(&name, "nullnet_policy_in")?;
-            let filter = {
-                let mut bpf = self.bpf.lock().unwrap();
-                let program: &mut SchedClassifier = bpf
-                    .program_mut("nullnet_policy_in")
-                    .unwrap()
-                    .try_into()
-                    .map_err(error)?;
-                program.take_link(id).map_err(error)?
-            };
+            let filter = self.attach_owned(&name, "nullnet_policy_in")?;
             handle
                 .link()
                 .set(LinkUnspec::new_with_index(index).up().build())
@@ -572,21 +622,18 @@ async fn namespace_program(
     Ok(())
 }
 
-async fn namespace_command(namespace: &EndpointNamespace, args: &[&str]) -> Result<(), String> {
-    namespace_program(namespace, "ip", args).await
-}
-
 async fn attachment_pair(
     handle: &Handle,
     namespace: &EndpointNamespace,
     outer_name: &str,
     inner_name: &str,
     serial: u32,
+    group: u32,
 ) -> Result<(u32, u32, [u8; 6]), String> {
     let peer = LinkUnspec::new_with_name(inner_name)
         .address(super::vxlan::veth_mac(serial, 0x70))
         .mtu(1080)
-        .link_group(GROUP)
+        .link_group(group)
         .setns_by_fd(namespace.file.as_raw_fd())
         .build();
     let outer = add_link_echo(
@@ -594,7 +641,7 @@ async fn attachment_pair(
         LinkVeth::new(outer_name, inner_name)
             .address(super::vxlan::veth_mac(serial, 0x71))
             .mtu(1080)
-            .link_group(GROUP)
+            .link_group(group)
             .set_info_data(InfoData::Veth(InfoVeth::Peer(peer)))
             .build(),
     )
@@ -703,6 +750,7 @@ async fn attachment(
     cache: &BridgeIpCache,
     container: Option<&str>,
     engine: &Engine,
+    dedicated: Option<(u32, bool, u32)>,
 ) -> Result<Arc<Attachment>, String> {
     let namespace = match container {
         Some(name) => cache
@@ -718,33 +766,37 @@ async fn attachment(
     namespace
         .validate()
         .map_err(|e| format!("validate namespace · {e}"))?;
-    let metadata = namespace
-        .file
-        .metadata()
-        .map_err(|e| format!("read namespace metadata · {e}"))?;
-    let key = (metadata.dev(), metadata.ino());
-    let cell = ATTACHMENTS.lock().unwrap().entry(key).or_default().clone();
+    let cell = if dedicated.is_some() {
+        Arc::new(OnceCell::new())
+    } else {
+        let metadata = namespace.file.metadata().map_err(error)?;
+        let key = (metadata.dev(), metadata.ino());
+        ATTACHMENTS.lock().unwrap().entry(key).or_default().clone()
+    };
     cell.get_or_try_init(|| async {
         let serial = ATTACH_ID.fetch_add(1, Ordering::Relaxed);
         let name = format!("nnp_a{serial}");
+        let (inner_name, app_ip, prefix, neighbor, group) = match dedicated {
+            Some((id, client, peer)) => (
+                format!("nnp_{id}{}", if client { "c" } else { "s" }),
+                (peer & !7) + if client { 6 } else { 5 },
+                32,
+                peer,
+                DEDICATED_GROUP_BASE | id,
+            ),
+            None => (APP_NAME.into(), APP_IP, 30, GATEWAY_IP, GROUP),
+        };
         let (outer, inner, mac) =
-            attachment_pair(handle, &namespace, &name, APP_NAME, serial).await?;
+            attachment_pair(handle, &namespace, &name, &inner_name, serial, group).await?;
         let setup = async {
-            engine
-                .attach(&name, "nullnet_policy_out")
-                .map_err(|e| format!("attach outbound policy · {e}"))?;
-            namespace_command(
-                &namespace,
-                &[
-                    "addr",
-                    "add",
-                    &format!("{}/30", Ipv4Addr::from(APP_IP)),
-                    "dev",
-                    APP_NAME,
-                ],
-            )
-            .await
-            .map_err(|e| format!("assign attachment address · {e}"))?;
+            let filter = engine.attach_owned(&name, "nullnet_policy_out")?;
+            namespace
+                .handle
+                .address()
+                .add(inner, Ipv4Addr::from(app_ip).into(), prefix)
+                .execute()
+                .await
+                .map_err(|e| format!("assign attachment address · {e}"))?;
             namespace
                 .handle
                 .link()
@@ -758,29 +810,24 @@ async fn attachment(
                 .execute()
                 .await
                 .map_err(|e| format!("bring up host link · {e}"))?;
-            namespace_command(
-                &namespace,
-                &[
-                    "neigh",
-                    "add",
-                    &Ipv4Addr::from(GATEWAY_IP).to_string(),
-                    "lladdr",
-                    "02:4e:70:00:00:01",
-                    "nud",
-                    "permanent",
-                    "dev",
-                    APP_NAME,
-                ],
-            )
-            .await
-            .map_err(|e| format!("install gateway neighbor · {e}"))?;
+            namespace
+                .handle
+                .neighbours()
+                .add(inner, Ipv4Addr::from(neighbor).into())
+                .link_local_address(&[2, 0x4e, 0x70, 0, 0, 1])
+                .state(rtnetlink::packet_route::neighbour::NeighbourState::Permanent)
+                .execute()
+                .await
+                .map_err(|e| format!("install gateway neighbor · {e}"))?;
             get_link_by_name(handle, &name)
                 .await
                 .map_err(|e| format!("look up attachment link · {}", e.to_str()))?;
-            get_link_by_name(&namespace.handle, APP_NAME)
+            get_link_by_name(&namespace.handle, &inner_name)
                 .await
                 .map_err(|e| format!("look up attachment link · {}", e.to_str()))?;
             Ok::<_, String>(Arc::new(Attachment {
+                app_ip,
+                _filter: Some(filter),
                 namespace: namespace.clone(),
                 outer,
                 inner,
@@ -818,7 +865,7 @@ async fn root_delivery(
             let serial = ATTACH_ID.fetch_add(1, Ordering::Relaxed);
             let name = format!("nnp_d{serial}");
             let (outer, inner, mac) =
-                attachment_pair(handle, namespace, &name, DELIVERY_NAME, serial).await?;
+                attachment_pair(handle, namespace, &name, DELIVERY_NAME, serial, GROUP).await?;
             let setup = async {
                 namespace_program(
                     namespace,
@@ -846,6 +893,8 @@ async fn root_delivery(
                     .await
                     .map_err(|e| e.to_str().to_owned())?;
                 Ok::<_, String>(Arc::new(Attachment {
+                    app_ip: APP_IP,
+                    _filter: None,
                     namespace: namespace.clone(),
                     outer,
                     inner,
@@ -908,37 +957,62 @@ pub(crate) async fn setup(
     {
         return Err("Unsupported group placement".into());
     }
-    let engine = engine()
+    let engine = engine(&rtnetlink.handle)
         .await
         .map_err(|e| format!("initialize policy engine · {e}"))?;
     if engine.edges.lock().unwrap().contains_key(&message.ns_name) {
         return Err("Group endpoint is already active".into());
     }
+    let dedicated = transport.dedicated_local && local == remote;
+    let result = install_group(message, transport, cache, &engine, local, remote, dedicated).await;
+    if dedicated && let Err(primary) = result {
+        let group = DEDICATED_GROUP_BASE | message.vxlan_id;
+        let cleanup = super::vxlan_cleanup::delete_group(&rtnetlink.handle, group)
+            .await
+            .err()
+            .into_iter()
+            .collect();
+        return Err(cleanup_error(primary, cleanup));
+    }
+    result
+}
+
+async fn install_group(
+    message: &VxlanSetup,
+    transport: &GroupTransport,
+    cache: &BridgeIpCache,
+    engine: &Engine,
+    local: Ipv4Addr,
+    remote: Ipv4Addr,
+    dedicated: bool,
+) -> Result<(), String> {
+    let block = u32::from(Ipv4Addr::new(10, 0, 0, 0)) + message.vxlan_id * 8;
+    let client = message.ns_name.ends_with("_c");
+    let local_ip =
+        block + if client { 3 } else { 1 } + u32::from(message.docker_container.is_none());
+    let peer_ip = block + if client { 1 } else { 3 } + u32::from(!transport.peer_container);
     let output = attachment(
-        &rtnetlink.handle,
+        &engine.handle,
         cache,
         message.docker_container.as_deref(),
-        &engine,
+        engine,
+        dedicated.then_some((message.vxlan_id, client, peer_ip)),
     )
     .await?;
     output
         .namespace
         .validate()
         .map_err(|e| format!("validate endpoint namespace · {e}"))?;
-    let block = u32::from(Ipv4Addr::new(10, 0, 0, 0)) + message.vxlan_id * 8;
-    let client = message.ns_name.ends_with("_c");
-    let local_ip =
-        block + if client { 3 } else { 1 } + u32::from(message.docker_container.is_none());
-    let peer_ip = block + if client { 1 } else { 3 } + u32::from(!transport.peer_container);
     output.acquire_route(peer_ip).await?;
     let local_transport = local == remote;
     let (vxlan, macsec_filter) = if local_transport {
         match engine
             .local_endpoint(
-                &rtnetlink.handle,
+                &engine.handle,
                 message.vxlan_id,
                 client,
                 &transport.encryption_key,
+                dedicated,
             )
             .await
         {
@@ -950,7 +1024,7 @@ pub(crate) async fn setup(
         }
     } else {
         let vxlan = match engine
-            .carrier(&rtnetlink.handle, transport.carrier_id, message.vxlan_id)
+            .carrier(&engine.handle, transport.carrier_id, message.vxlan_id)
             .await
         {
             Ok(value) => value,
@@ -984,6 +1058,7 @@ pub(crate) async fn setup(
         peer: peer_ip,
     };
     let rule = Rule {
+        app_ip: output.app_ip,
         generation: transport.generation,
         vni: message.vxlan_id,
         local: local_ip,
@@ -996,27 +1071,30 @@ pub(crate) async fn setup(
         mac: if local_transport { [0; 6] } else { output.mac },
         ..Default::default()
     };
-    let delivery =
-        if local_transport && message.docker_container.is_none() && !transport.peer_container {
-            match root_delivery(&rtnetlink.handle, &output.namespace).await {
-                Ok(value) => Some(value),
-                Err(value) => {
-                    native_vxlan::remove_link(vxlan).await.map_err(error)?;
-                    let cleanup = output
-                        .release_route(peer_ip)
-                        .await
-                        .err()
-                        .into_iter()
-                        .collect();
-                    return Err(cleanup_error(
-                        format!("prepare local delivery · {value}"),
-                        cleanup,
-                    ));
-                }
+    let delivery = if local_transport
+        && !dedicated
+        && message.docker_container.is_none()
+        && !transport.peer_container
+    {
+        match root_delivery(&engine.handle, &output.namespace).await {
+            Ok(value) => Some(value),
+            Err(value) => {
+                native_vxlan::remove_link(vxlan).await.map_err(error)?;
+                let cleanup = output
+                    .release_route(peer_ip)
+                    .await
+                    .err()
+                    .into_iter()
+                    .collect();
+                return Err(cleanup_error(
+                    format!("prepare local delivery · {value}"),
+                    cleanup,
+                ));
             }
-        } else {
-            None
-        };
+        }
+    } else {
+        None
+    };
     let map_result = {
         let mut edges = engine.edges.lock().unwrap();
         let mut maps = engine.maps.lock().unwrap();
@@ -1037,6 +1115,7 @@ pub(crate) async fn setup(
             edges.insert(
                 message.ns_name.clone(),
                 GroupEdge {
+                    dedicated_local: dedicated,
                     _macsec_filter: macsec_filter,
                     key,
                     rule,
@@ -1189,12 +1268,13 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
     let Some(engine) = engine else {
         return Ok(false);
     };
-    let (local, transport_id, carrier_id, vni, removed, map_error) = {
+    let (local, dedicated, transport_id, carrier_id, vni, removed, map_error) = {
         let mut edges = engine.edges.lock().unwrap();
         let Some(edge) = edges.get(name) else {
             return Ok(false);
         };
         let local = edge.local;
+        let dedicated = edge.dedicated_local;
         let transport_id = edge.transport_id;
         let carrier_id = edge.carrier_id;
         let vni = edge.vni;
@@ -1232,7 +1312,15 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
             }
             removed.push((name, edge));
         }
-        (local, transport_id, carrier_id, vni, removed, map_error)
+        (
+            local,
+            dedicated,
+            transport_id,
+            carrier_id,
+            vni,
+            removed,
+            map_error,
+        )
     };
     let mut cleanup_errors = Vec::new();
     if let Some(value) = map_error {
@@ -1240,11 +1328,18 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
     }
     for (_, edge) in &removed {
         if edge.local
+            && !dedicated
             && let Err(e) = native_vxlan::remove_link(edge.rule.transport).await
         {
             cleanup_errors.push(error(e));
         }
-        if let Err(value) = edge.attachment.release_route(edge.key.peer).await {
+        if !dedicated && let Err(value) = edge.attachment.release_route(edge.key.peer).await {
+            cleanup_errors.push(value);
+        }
+    }
+    if dedicated {
+        let group = DEDICATED_GROUP_BASE | vni;
+        if let Err(value) = super::vxlan_cleanup::delete_group(&engine.handle, group).await {
             cleanup_errors.push(value);
         }
     }
@@ -1314,7 +1409,7 @@ pub(crate) async fn recover(handle: &Handle) -> Result<(), String> {
         if !link
             .attributes
             .iter()
-            .any(|a| matches!(a, LinkAttribute::Group(group) if *group == GROUP))
+            .any(|a| matches!(a, LinkAttribute::Group(group) if owns_link_group(*group)))
         {
             continue;
         }
@@ -1351,6 +1446,8 @@ mod tests {
     #[ignore = "requires an isolated network namespace"]
     async fn failed_peer_route_reports_operation_and_kernel_error() {
         let endpoint = Attachment {
+            app_ip: APP_IP,
+            _filter: None,
             namespace: EndpointNamespace::root().await.unwrap(),
             inner: u32::MAX,
             outer: 0,
@@ -1405,6 +1502,7 @@ mod tests {
             dstport: u32::from(GROUP_PORT),
             encrypted: true,
             group_transport: Some(GroupTransport {
+                dedicated_local: false,
                 id: transport_id,
                 encryption_key: net_id.to_be_bytes().repeat(8),
                 peer_container: true,
@@ -1842,16 +1940,16 @@ mod tests {
             .execute()
             .await
             .unwrap();
-        let engine = engine().await.unwrap();
+        let engine = engine(&handle.handle).await.unwrap();
         let transport = engine.carrier(&handle.handle, 1, 192).await.unwrap();
         let other_transport = engine.carrier(&handle.handle, 2, 193).await.unwrap();
         assert_ne!(transport, 0);
         assert_ne!(transport, other_transport);
         let cache = BridgeIpCache::new();
-        let first = attachment(&handle.handle, &cache, None, &engine)
+        let first = attachment(&handle.handle, &cache, None, &engine, None)
             .await
             .unwrap();
-        let second = attachment(&handle.handle, &cache, None, &engine)
+        let second = attachment(&handle.handle, &cache, None, &engine, None)
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&first, &second));
@@ -1870,6 +1968,7 @@ mod tests {
         engine.edges.lock().unwrap().insert(
             "ns_192_c".into(),
             GroupEdge {
+                dedicated_local: false,
                 _macsec_filter: None,
                 key,
                 rule,

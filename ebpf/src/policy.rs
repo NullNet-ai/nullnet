@@ -15,7 +15,7 @@ use core::mem::{size_of, zeroed};
 #[path = "../../shared/policy.rs"]
 #[allow(dead_code)]
 mod types;
-use types::{APP_IP, FlowKey, OutKey, Rule};
+use types::{FlowKey, OutKey, Rule};
 
 #[map]
 static POLICY_OUT: HashMap<OutKey, Rule> = HashMap::with_max_entries(65536, 0);
@@ -103,16 +103,13 @@ fn outgoing(ctx: &TcContext) -> Result<i32, i64> {
         return Err(-1);
     }
     let (len, proto) = header(ctx)?;
-    if u32::from_be(ctx.load::<u32>(26)?) != APP_IP {
-        return Err(-1);
-    }
     let interface = unsafe { (*ctx.as_ptr().cast::<__sk_buff>()).ifindex };
     let key = OutKey {
         interface,
         peer: u32::from_be(ctx.load::<u32>(30)?),
     };
     let rule = unsafe { POLICY_OUT.get(&key) }.copied().ok_or(-1)?;
-    if rule.enabled == 0 {
+    if rule.enabled == 0 || u32::from_be(ctx.load::<u32>(26)?) != rule.app_ip {
         return Err(-1);
     }
     flow(ctx, &rule, interface, len, proto, false)?;
@@ -183,7 +180,7 @@ fn incoming(ctx: &TcContext) -> Result<i32, i64> {
         }
     }
     flow(ctx, &rule, rule.output, len, proto, true)?;
-    translate(ctx, 30, APP_IP, len, proto)?;
+    translate(ctx, 30, rule.app_ip, len, proto)?;
     ctx.store(0, &rule.mac, 0)?;
     ctx.set_mark(0);
     Ok(unsafe { bpf_redirect(rule.output, 0) } as i32)

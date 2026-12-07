@@ -23,6 +23,7 @@ pub struct Rule {
     pub underlay_remote: u32,
     pub transport: u32,
     pub mark: u32,
+    pub app_ip: u32,
     pub output: u32,
     pub enabled: u32,
     pub mac: [u8; 6],

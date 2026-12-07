@@ -194,7 +194,7 @@ async fn remove_groups(
     delete_group(handle, RETIRING_GROUP).await
 }
 
-async fn delete_group(handle: &Handle, group: u32) -> Result<(), String> {
+pub(super) async fn delete_group(handle: &Handle, group: u32) -> Result<(), String> {
     let mut request = handle.link().del(0);
     request
         .message_mut()

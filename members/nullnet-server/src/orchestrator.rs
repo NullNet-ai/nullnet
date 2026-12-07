@@ -1311,6 +1311,7 @@ impl Orchestrator {
             peer_container: false,
             generation,
             carrier_id: carrier.unwrap_or(generation),
+            dedicated_local: false,
         }
     }
 

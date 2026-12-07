@@ -2495,7 +2495,11 @@ async fn setup_edge(
         && client.is_proxy().is_some()
         && backend_entry_port.is_none()
         && !egress;
-    let group_transport = group.then(|| orchestrator.group_transport(net_id, reserved_carrier));
+    let group_transport = group.then(|| {
+        let mut transport = orchestrator.group_transport(net_id, reserved_carrier);
+        transport.dedicated_local = !policy && client_ethernet == server_ethernet;
+        transport
+    });
     let xfrm_transport =
         (!group && encrypted && *NET_TYPE == Net::Vxlan && client_ethernet != server_ethernet)
             .then(|| orchestrator.xfrm_transport(client_ethernet, server_ethernet));

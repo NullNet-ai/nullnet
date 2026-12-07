@@ -561,6 +561,34 @@ async fn proxy_timeout_config_remove_timeout_A() {
 
 const MAX_NETWORKS: &str = "max_networks";
 
+#[tokio::test]
+async fn same_host_ingress_dedicates_links_only_for_standard_admission() {
+    let server = NullnetGrpcImpl::new_for_test(load_fixture(MAX_NETWORKS).await);
+    let host = ip(5, 5, 5, 5);
+    register_services(&server, &HashMap::from([("A", host)]), 8080).await;
+    let log = server.orchestrator().register_recording_client(host).await;
+
+    for (client, multiplexed) in [("10.0.0.1", false), ("10.0.0.2", true)] {
+        setup_proxy_edge(&server, "A", host, client).await;
+        let messages = std::mem::take(&mut *log.lock().await);
+        let endpoints: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match &message.message {
+                Some(net_message::Message::VxlanSetup(setup)) => Some(setup),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(endpoints.len(), 2);
+        for endpoint in endpoints {
+            assert!(endpoint.encrypted);
+            assert_eq!(
+                endpoint.group_transport.as_ref().unwrap().dedicated_local,
+                !multiplexed
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn max_networks_balances_groups_across_standard_carriers() {
     let config: ServicesToml = toml::from_str(

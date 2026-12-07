@@ -8,6 +8,8 @@ use tokio::sync::Notify;
 pub(super) struct Clients {
     /// Mapping from service client to client info.
     clients: HashMap<Client, ClientInfo>,
+    dedicated_proxy_count: usize,
+    network_users: HashMap<u32, usize>,
     group_carriers: HashMap<IpAddr, BTreeMap<u64, usize>>,
 }
 
@@ -28,16 +30,10 @@ impl Clients {
             }
             None => None,
         };
-        let previous_carrier = self
-            .clients
-            .get(&client)
-            .and_then(|info| client.is_proxy().zip(info.group_carrier()));
-        let next_carrier = client.is_proxy().zip(client_info.group_carrier());
-        if previous_carrier != next_carrier {
-            if let Some((proxy, carrier)) = previous_carrier {
-                self.remove_group_carrier(proxy, carrier);
-            }
-            if let Some((proxy, carrier)) = next_carrier {
+        self.remove_client(&client);
+        if let Some(proxy) = client.is_proxy() {
+            self.dedicated_proxy_count += usize::from(!client_info.policy());
+            if let Some(carrier) = client_info.group_carrier() {
                 *self
                     .group_carriers
                     .entry(proxy)
@@ -46,6 +42,7 @@ impl Clients {
                     .or_default() += 1;
             }
         }
+        *self.network_users.entry(client_info.net_id()).or_default() += 1;
         self.clients.insert(client, client_info);
         // The edge is live now: release anything blocked on the reservation.
         if let Some(notify) = waiters {
@@ -68,6 +65,14 @@ impl Clients {
 
     pub(super) fn remove_client(&mut self, client: &Client) -> Option<ClientInfo> {
         let info = self.clients.remove(client)?;
+        let users = self.network_users.get_mut(&info.net_id()).unwrap();
+        *users -= 1;
+        if *users == 0 {
+            self.network_users.remove(&info.net_id());
+        }
+        if client.is_proxy().is_some() && !info.policy() {
+            self.dedicated_proxy_count -= 1;
+        }
         if let Some((proxy, carrier)) = client.is_proxy().zip(info.group_carrier()) {
             self.remove_group_carrier(proxy, carrier);
         }
@@ -89,6 +94,14 @@ impl Clients {
         if carriers.is_empty() {
             self.group_carriers.remove(&proxy);
         }
+    }
+
+    pub(super) fn dedicated_proxy_count(&self) -> usize {
+        self.dedicated_proxy_count
+    }
+
+    pub(super) fn uses_network(&self, id: u32) -> bool {
+        self.network_users.contains_key(&id)
     }
 
     pub(super) fn group_carriers(&self, proxy: IpAddr) -> Option<&BTreeMap<u64, usize>> {

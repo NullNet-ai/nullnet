@@ -78,6 +78,9 @@ pub struct GroupTransport {
     /// the least-loaded live carrier. Both endpoints receive the same identity.
     #[prost(uint64, tag = "5")]
     pub carrier_id: u64,
+    /// Standard same-host ingress owns its transport and workload links.
+    #[prost(bool, tag = "6")]
+    pub dedicated_local: bool,
 }
 /// Both endpoints are prepared; the initiator may release held packets.
 #[allow(clippy::all)]

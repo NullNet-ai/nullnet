@@ -148,6 +148,8 @@ message GroupTransport {
   // Standard ingress groups seed carriers; overflow groups are assigned to
   // the least-loaded live carrier. Both endpoints receive the same identity.
   uint64 carrier_id = 5;
+  // Standard same-host ingress owns its transport and workload links.
+  bool dedicated_local = 6;
 }
 
 // Both endpoints are prepared; the initiator may release held packets.
