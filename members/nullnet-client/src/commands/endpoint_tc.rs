@@ -161,10 +161,10 @@ impl PolicyBlocks {
         result
     }
 
-    pub(super) async fn bind(index: u32, block: u32) -> io::Result<()> {
+    pub(super) async fn bind(index: u32, ingress: u32, egress: Option<u32>) -> io::Result<()> {
         blocking(move || {
             let mut route = NativeSocket::new(libc::NETLINK_ROUTE as _)?;
-            qdisc(&mut route, index, block, None)
+            qdisc(&mut route, index, ingress, egress)
         })
         .await
     }

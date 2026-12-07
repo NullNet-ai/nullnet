@@ -1,7 +1,7 @@
 //! Permission-gated IPv4 forwarding over reusable group carriers.
 use aya_ebpf::{
     EbpfContext,
-    bindings::{__sk_buff, TC_ACT_SHOT, bpf_tunnel_key},
+    bindings::{__sk_buff, TC_ACT_OK, TC_ACT_SHOT, bpf_tunnel_key},
     helpers::{
         bpf_ktime_get_ns, bpf_redirect, bpf_skb_get_tunnel_key, bpf_skb_get_tunnel_opt,
         bpf_skb_set_tunnel_key, bpf_skb_set_tunnel_opt,
@@ -119,6 +119,10 @@ fn outgoing(ctx: &TcContext) -> Result<i32, i64> {
         let id = rule.vni.to_be_bytes();
         let side = if rule.local > rule.peer { 1u8 } else { 2u8 };
         ctx.store(0, &[2u8, side, id[0], id[1], id[2], id[3]], 0)?;
+        // A host-owned dedicated MACsec link is already the transmit device.
+        if interface == rule.transport {
+            return Ok(TC_ACT_OK);
+        }
         return Ok(unsafe { bpf_redirect(rule.transport, 0) } as i32);
     }
 
@@ -183,5 +187,9 @@ fn incoming(ctx: &TcContext) -> Result<i32, i64> {
     translate(ctx, 30, rule.app_ip, len, proto)?;
     ctx.store(0, &rule.mac, 0)?;
     ctx.set_mark(0);
+    if rule.underlay_local == rule.underlay_remote && rule.output == rule.transport {
+        ctx.change_type(0)?; // PACKET_HOST for delivery on this MACsec link.
+        return Ok(TC_ACT_OK);
+    }
     Ok(unsafe { bpf_redirect(rule.output, 0) } as i32)
 }

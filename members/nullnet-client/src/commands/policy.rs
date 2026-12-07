@@ -145,6 +145,62 @@ impl GroupEdge {
 }
 
 impl Attachment {
+    fn dedicated_app_ip(peer: u32, client: bool) -> u32 {
+        (peer & !7) + if client { 6 } else { 5 }
+    }
+
+    async fn assign_address(&self, prefix: u8) -> Result<(), String> {
+        self.namespace
+            .handle
+            .address()
+            .add(self.inner, Ipv4Addr::from(self.app_ip).into(), prefix)
+            .execute()
+            .await
+            .map_err(|e| format!("assign attachment address · {e}"))
+    }
+
+    async fn add_neighbor(&self, peer: u32, mac: &[u8]) -> Result<(), String> {
+        self.namespace
+            .handle
+            .neighbours()
+            .add(self.inner, Ipv4Addr::from(peer).into())
+            .link_layer_address(mac)
+            .state(rtnetlink::packet_route::neighbour::NeighbourState::Permanent)
+            .execute()
+            .await
+            .map_err(|e| format!("install gateway neighbor · {e}"))
+    }
+
+    async fn host_macsec(
+        index: u32,
+        id: u32,
+        client: bool,
+        peer: u32,
+    ) -> Result<Arc<Self>, String> {
+        let namespace = ROOT_NAMESPACE
+            .get_or_try_init(EndpointNamespace::root)
+            .await
+            .map_err(error)?
+            .clone();
+        let link = Self {
+            app_ip: Self::dedicated_app_ip(peer, client),
+            namespace,
+            inner: index,
+            outer: index,
+            mac: super::vxlan::veth_mac(id, if client { 2 } else { 1 })
+                .try_into()
+                .unwrap(),
+            routes: AsyncMutex::new(HashMap::new()),
+        };
+        link.assign_address(32).await?;
+        link.add_neighbor(
+            peer,
+            &super::vxlan::veth_mac(id, if client { 1 } else { 2 }),
+        )
+        .await?;
+        Ok(Arc::new(link))
+    }
+
     fn route(&self, peer: u32) -> rtnetlink::packet_route::route::RouteMessage {
         let route = RouteMessageBuilder::<Ipv4Addr>::new()
             .destination_prefix(Ipv4Addr::from(peer), 32)
@@ -356,6 +412,7 @@ impl Engine {
         client: bool,
         key: &[u8],
         shared_parent: Option<u32>,
+        host_attachment: bool,
     ) -> Result<(u32, Option<u32>), String> {
         let key: [u8; 32] = key.try_into().map_err(|_| "Invalid MACsec group key")?;
         let group = LOCAL_EDGE_GROUP_BASE | id;
@@ -397,12 +454,20 @@ impl Engine {
             super::native_macsec::associations(index, peer, key)
                 .await
                 .map_err(error)?;
-            PolicyBlocks::bind(index, self.blocks.incoming)
-                .await
-                .map_err(error)?;
+            PolicyBlocks::bind(
+                index,
+                self.blocks.incoming,
+                host_attachment.then_some(self.blocks.outgoing),
+            )
+            .await
+            .map_err(error)?;
+            let mut link = LinkUnspec::new_with_index(index).up();
+            if host_attachment {
+                link = link.mtu(1080);
+            }
             handle
                 .link()
-                .set(LinkUnspec::new_with_index(index).up().build())
+                .set(link.build())
                 .execute()
                 .await
                 .map_err(error)?;
@@ -449,7 +514,7 @@ impl Engine {
                     .header
                     .index;
                 let setup = async {
-                    PolicyBlocks::bind(index, self.blocks.incoming)
+                    PolicyBlocks::bind(index, self.blocks.incoming, None)
                         .await
                         .map_err(|e| format!("attach inbound policy · {e}"))?;
                     handle
@@ -805,7 +870,7 @@ async fn attachment(
         let (inner_name, app_ip, prefix, neighbor, group) = match dedicated {
             Some((id, client, peer)) => (
                 format!("nnp_{id}{}", if client { "c" } else { "s" }),
-                (peer & !7) + if client { 6 } else { 5 },
+                Attachment::dedicated_app_ip(peer, client),
                 32,
                 peer,
                 LOCAL_EDGE_GROUP_BASE | id,
@@ -814,17 +879,19 @@ async fn attachment(
         };
         let (outer, inner, mac) =
             attachment_pair(handle, &namespace, &name, &inner_name, serial, group).await?;
+        let link = Attachment {
+            app_ip,
+            namespace: namespace.clone(),
+            outer,
+            inner,
+            mac,
+            routes: AsyncMutex::new(HashMap::new()),
+        };
         let setup = async {
-            PolicyBlocks::bind(outer, engine.blocks.outgoing)
+            PolicyBlocks::bind(outer, engine.blocks.outgoing, None)
                 .await
                 .map_err(error)?;
-            namespace
-                .handle
-                .address()
-                .add(inner, Ipv4Addr::from(app_ip).into(), prefix)
-                .execute()
-                .await
-                .map_err(|e| format!("assign attachment address · {e}"))?;
+            link.assign_address(prefix).await?;
             namespace
                 .handle
                 .link()
@@ -838,29 +905,15 @@ async fn attachment(
                 .execute()
                 .await
                 .map_err(|e| format!("bring up host link · {e}"))?;
-            namespace
-                .handle
-                .neighbours()
-                .add(inner, Ipv4Addr::from(neighbor).into())
-                .link_local_address(&[2, 0x4e, 0x70, 0, 0, 1])
-                .state(rtnetlink::packet_route::neighbour::NeighbourState::Permanent)
-                .execute()
-                .await
-                .map_err(|e| format!("install gateway neighbor · {e}"))?;
+            link.add_neighbor(neighbor, &[2, 0x4e, 0x70, 0, 0, 1])
+                .await?;
             get_link_by_name(handle, &name)
                 .await
                 .map_err(|e| format!("look up attachment link · {}", e.to_str()))?;
             get_link_by_name(&namespace.handle, &inner_name)
                 .await
                 .map_err(|e| format!("look up attachment link · {}", e.to_str()))?;
-            Ok::<_, String>(Arc::new(Attachment {
-                app_ip,
-                namespace: namespace.clone(),
-                outer,
-                inner,
-                mac,
-                routes: AsyncMutex::new(HashMap::new()),
-            }))
+            Ok::<_, String>(Arc::new(link))
         }
         .await;
         match setup {
@@ -1063,21 +1116,43 @@ async fn install_group(
     let local_ip =
         block + if client { 3 } else { 1 } + u32::from(message.docker_container.is_none());
     let peer_ip = block + if client { 1 } else { 3 } + u32::from(!transport.peer_container);
-    let output = attachment(
-        &engine.handle,
-        cache,
-        message.docker_container.as_deref(),
-        engine,
-        dedicated.then_some((message.vxlan_id, client, peer_ip)),
-    )
-    .await?;
+    let host_endpoint = if dedicated && message.docker_container.is_none() {
+        Some(
+            engine
+                .local_endpoint(
+                    &engine.handle,
+                    message.vxlan_id,
+                    client,
+                    &transport.encryption_key,
+                    None,
+                    true,
+                )
+                .await?,
+        )
+    } else {
+        None
+    };
+    let output = if let Some((index, _)) = host_endpoint {
+        Attachment::host_macsec(index, message.vxlan_id, client, peer_ip).await?
+    } else {
+        attachment(
+            &engine.handle,
+            cache,
+            message.docker_container.as_deref(),
+            engine,
+            dedicated.then_some((message.vxlan_id, client, peer_ip)),
+        )
+        .await?
+    };
     output
         .namespace
         .validate()
         .map_err(|e| format!("validate endpoint namespace · {e}"))?;
     output.acquire_route(peer_ip).await?;
     let local_transport = local == remote;
-    let (vxlan, dedicated_wire) = if local_transport {
+    let (vxlan, dedicated_wire) = if let Some(endpoint) = host_endpoint {
+        endpoint
+    } else if local_transport {
         match engine
             .local_endpoint(
                 &engine.handle,
@@ -1085,6 +1160,7 @@ async fn install_group(
                 client,
                 &transport.encryption_key,
                 shared_parent,
+                false,
             )
             .await
         {
@@ -1405,10 +1481,14 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
         }
     }
     if local {
-        // Removing the dedicated wire also removes its veth peer and both MACsec children.
+        // Queue the MACsec children with their lower veth to avoid nested unregister passes.
         let links = if let Some(wire) = dedicated {
             std::iter::once(wire)
-                .chain(removed.iter().map(|(_, edge)| edge.attachment.outer))
+                .chain(
+                    removed
+                        .iter()
+                        .flat_map(|(_, edge)| [edge.rule.transport, edge.attachment.outer]),
+                )
                 .collect()
         } else {
             removed
