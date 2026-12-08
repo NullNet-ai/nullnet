@@ -328,7 +328,10 @@ backward-compatible stages.
   Older peers and standard groups use IPsec around the UDP 4791 carrier. On one host,
   standard ingress creates a dedicated veth pair, MACsec endpoints and workload interfaces on
   demand. Multiplexed ingress shares workload attachments and places up to 64 edges on each
-  underlying veth pair. Pairs are created on demand and released when their last edge retires.
+  underlying veth pair. Each pair has its own traffic-control receive block. Nullnet creates the pair
+  and its classifier holder on demand and removes both when their last edge retires.
+  Nullnet allocates shared traffic-control block IDs upwards from `0x4e700000` and skips IDs
+  present at agent startup. Use lower IDs for independently managed blocks created at runtime.
   Each group accepts decrypted traffic only on its own MACsec interface.
 - `backends = ["peer-a", "peer-b"]` lists services this service may trigger. A peer with a nonzero
   `port` uses that port as its trigger; a declared portless peer remains saved but installs no

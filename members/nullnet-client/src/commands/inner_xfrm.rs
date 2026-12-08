@@ -61,6 +61,7 @@ impl CryptoNamespace {
         let prefix = |role: bool| std::net::Ipv4Addr::from(super::policy::types::esp_prefix(role));
         let local = prefix(client);
         let remote = prefix(!client);
+        // A single on-link next hop keeps the XFRM device from caching a neighbor per edge.
         let batch = format!("\
 link add plain address 02:00:00:01:00:02 type veth peer name nnp_plain%d address 02:00:00:01:00:01 group {GROUP} netns {host}
 link add cipher address 02:00:00:02:00:02 type veth peer name nnp_esp%d address 02:00:00:02:00:01 group {GROUP} netns {host}
@@ -75,7 +76,7 @@ neigh add 169.254.89.1 lladdr 02:00:00:01:00:01 nud permanent dev plain
 neigh add 169.254.89.5 lladdr 02:00:00:02:00:01 nud permanent dev cipher
 route add local {local}/11 dev lo table local
 route add {remote}/11 via 169.254.89.5 dev cipher
-route add 10.0.0.0/8 dev crypto
+route add 10.0.0.0/8 via 169.254.89.5 dev crypto onlink
 route add 10.0.0.0/8 via 169.254.89.1 dev plain onlink table 102
 rule add priority 102 iif crypto lookup 102
 ");

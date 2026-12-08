@@ -2,9 +2,10 @@
 use super::native_netlink::{CREATE, NESTED, NativeSocket, REQUEST, attr, blocking};
 use aya::{Ebpf, maps::HashMap as AyaHashMap, maps::MapData, programs::SchedClassifier};
 use std::{
+    collections::HashSet,
     io,
     net::Ipv4Addr,
-    os::fd::{AsFd, AsRawFd},
+    os::fd::{AsFd, AsRawFd, OwnedFd},
     sync::Arc,
     sync::Mutex,
 };
@@ -128,12 +129,15 @@ fn filter(route: &mut NativeSocket, block: u32, fd: i32, name: &[u8]) -> io::Res
 pub(super) struct PolicyBlocks {
     pub outgoing: u32,
     pub incoming: u32,
+    receiver: Arc<OwnedFd>,
+    existing: HashSet<u32>,
+    available: Mutex<std::ops::RangeInclusive<u32>>,
 }
 
 impl PolicyBlocks {
-    pub(super) fn new(outgoing_fd: i32, incoming_fd: i32) -> io::Result<Self> {
+    pub(super) fn new(outgoing_fd: i32, incoming_fd: OwnedFd) -> io::Result<Self> {
         let mut route = NativeSocket::new(libc::NETLINK_ROUTE as _)?;
-        let mut used = std::collections::HashSet::new();
+        let mut used = HashSet::new();
         for row in route.dump(38, &message(0, 0, 0, 0, 0))? {
             for (kind, value) in super::native_netlink::attrs(&row[20..])? {
                 if matches!(kind, 13 | 14) {
@@ -152,13 +156,55 @@ impl PolicyBlocks {
         let result = (|| {
             qdisc(&mut route, index, outgoing, Some(incoming))?;
             filter(&mut route, outgoing, outgoing_fd, b"nullnet-policy-out\0")?;
-            filter(&mut route, incoming, incoming_fd, b"nullnet-policy-in\0")?;
-            Ok(Self { outgoing, incoming })
+            filter(
+                &mut route,
+                incoming,
+                incoming_fd.as_raw_fd(),
+                b"nullnet-policy-in\0",
+            )?;
+            Ok(Self {
+                outgoing,
+                incoming,
+                receiver: Arc::new(incoming_fd),
+                existing: used,
+                available: Mutex::new(incoming + 1..=u32::MAX),
+            })
         })();
         if result.is_err() {
             route.request(17, REQUEST, &super::endpoint_io::info(index, false))?;
         }
         result
+    }
+
+    pub(super) async fn carrier_receiver(&self, carrier: u32) -> io::Result<(u32, u32)> {
+        let block = self
+            .available
+            .lock()
+            .unwrap()
+            .find(|id| !self.existing.contains(id))
+            .ok_or_else(|| io::Error::other("No available classifier block index"))?;
+        let receiver = self.receiver.clone();
+        blocking(move || {
+            let mut route = NativeSocket::new(libc::NETLINK_ROUTE as _)?;
+            let index = holder(
+                &mut route,
+                &format!("nnp_t{carrier:x}"),
+                super::policy::types::GROUP,
+            )?;
+            if let Err(e) = qdisc(&mut route, index, block, None).and_then(|_| {
+                filter(
+                    &mut route,
+                    block,
+                    receiver.as_raw_fd(),
+                    b"nullnet-policy-in\0",
+                )
+            }) {
+                route.request(17, REQUEST, &super::endpoint_io::info(index, false))?;
+                return Err(e);
+            }
+            Ok((block, index))
+        })
+        .await
     }
 
     pub(super) async fn bind(index: u32, ingress: u32, egress: Option<u32>) -> io::Result<()> {

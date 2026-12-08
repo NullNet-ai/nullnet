@@ -21,7 +21,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     net::Ipv4Addr,
     os::{
-        fd::{AsFd, AsRawFd},
+        fd::{AsFd, AsRawFd, OwnedFd},
         unix::fs::MetadataExt,
     },
     sync::{
@@ -79,9 +79,21 @@ struct Engine {
 }
 const EDGES_PER_LOCAL_CARRIER: usize = 64;
 
+struct CarrierPair {
+    links: [u32; 2],
+    classifier: u32,
+    holder: u32,
+}
+
+#[derive(Clone, Copy)]
+struct LocalParent {
+    index: u32,
+    classifier: u32,
+}
+
 #[derive(Default)]
 struct LocalCarrier {
-    links: Arc<OnceCell<[u32; 2]>>,
+    links: Arc<OnceCell<CarrierPair>>,
     users: usize,
 }
 
@@ -94,7 +106,7 @@ struct LocalCarriers {
 }
 
 impl LocalCarriers {
-    fn reserve(&mut self, edge: u32) -> (u32, Arc<OnceCell<[u32; 2]>>, bool) {
+    fn reserve(&mut self, edge: u32) -> (u32, Arc<OnceCell<CarrierPair>>, bool) {
         if let Some(&id) = self.assignments.get(&edge) {
             return (id, self.pairs[&id].links.clone(), false);
         }
@@ -283,19 +295,22 @@ async fn engine(handle: &Handle) -> Result<Arc<Engine>, String> {
     let value = tokio::task::spawn_blocking(move || {
         let mut bpf =
             Ebpf::load(aya::include_bytes_aligned!(env!("NULLNET_BIN_PATH"))).map_err(error)?;
-        let mut fds = [0; 2];
-        for (fd, name) in fds
-            .iter_mut()
-            .zip(["nullnet_policy_out", "nullnet_policy_in"])
-        {
+        let mut load = |name| -> Result<OwnedFd, String> {
             let program: &mut SchedClassifier = bpf
                 .program_mut(name)
                 .ok_or("Policy program missing")?
                 .try_into()
                 .map_err(error)?;
             program.load().map_err(error)?;
-            *fd = program.fd().map_err(error)?.as_fd().as_raw_fd();
-        }
+            program
+                .fd()
+                .map_err(error)?
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(error)
+        };
+        let outgoing = load("nullnet_policy_out")?;
+        let incoming = load("nullnet_policy_in")?;
         let mut deadline = Array::try_from(
             bpf.take_map("POLICY_DEADLINE")
                 .ok_or("Policy deadline map missing")?,
@@ -319,7 +334,7 @@ async fn engine(handle: &Handle) -> Result<Arc<Engine>, String> {
         };
         Ok::<_, String>(Arc::new(Engine {
             handle,
-            blocks: PolicyBlocks::new(fds[0], fds[1]).map_err(error)?,
+            blocks: PolicyBlocks::new(outgoing.as_raw_fd(), incoming).map_err(error)?,
             maps: Mutex::new(maps),
             crypto: Default::default(),
             carriers: Mutex::new(HashMap::new()),
@@ -406,6 +421,27 @@ impl Engine {
         setup
     }
 
+    async fn shared_local_pair(&self, id: u32) -> Result<CarrierPair, String> {
+        let links = Self::create_local_pair(
+            &self.handle,
+            &format!("nnp_m{id:x}s"),
+            &format!("nnp_m{id:x}c"),
+            GROUP,
+        )
+        .await?;
+        match self.blocks.carrier_receiver(id).await {
+            Ok((classifier, holder)) => Ok(CarrierPair {
+                links,
+                classifier,
+                holder,
+            }),
+            Err(primary) => {
+                let cleanup = native_vxlan::remove_link(links[0]).await.err().map(error);
+                Err(cleanup_error(error(primary), cleanup.into_iter().collect()))
+            }
+        }
+    }
+
     async fn release_local_carrier(&self, edge: u32) -> Result<(), String> {
         let (id, index) = {
             let mut carriers = self.local_carriers.lock().unwrap();
@@ -419,13 +455,14 @@ impl Engine {
                 carriers.assignments.remove(&edge);
                 return Ok(());
             }
-            let index = pair.links.get().map(|pair| pair[0]);
+            let index = pair.links.get().map(|pair| (pair.links[0], pair.holder));
             // Closing the last user's pair excludes it from concurrent reservations.
             carriers.available.remove(&id);
             (id, index)
         };
-        if let Some(index) = index {
+        if let Some((index, holder)) = index {
             native_vxlan::remove_link(index).await.map_err(error)?;
+            native_vxlan::remove_link(holder).await.map_err(error)?;
         }
         let mut carriers = self.local_carriers.lock().unwrap();
         carriers.assignments.remove(&edge);
@@ -439,13 +476,13 @@ impl Engine {
         id: u32,
         client: bool,
         key: &[u8],
-        shared_parent: Option<u32>,
+        shared_parent: Option<LocalParent>,
         host_attachment: bool,
     ) -> Result<(u32, Option<u32>), String> {
         let key: [u8; 32] = key.try_into().map_err(|_| "Invalid MACsec group key")?;
         let group = LOCAL_EDGE_GROUP_BASE | id;
         let parent = if let Some(parent) = shared_parent {
-            parent
+            parent.index
         } else {
             let s = format!("nnp_w{id}s");
             let c = format!("nnp_w{id}c");
@@ -484,7 +521,7 @@ impl Engine {
                 .map_err(error)?;
             PolicyBlocks::bind(
                 index,
-                self.blocks.incoming,
+                shared_parent.map_or(self.blocks.incoming, |parent| parent.classifier),
                 host_attachment.then_some(self.blocks.outgoing),
             )
             .await
@@ -1094,17 +1131,12 @@ pub(crate) async fn setup(
                 .reserve(message.vxlan_id);
             new_reservation = fresh;
             let indices = pair
-                .get_or_try_init(|| async {
-                    Engine::create_local_pair(
-                        &engine.handle,
-                        &format!("nnp_m{id:x}s"),
-                        &format!("nnp_m{id:x}c"),
-                        GROUP,
-                    )
-                    .await
-                })
+                .get_or_try_init(|| engine.shared_local_pair(id))
                 .await?;
-            Some(indices[usize::from(message.ns_name.ends_with("_c"))])
+            Some(LocalParent {
+                index: indices.links[usize::from(message.ns_name.ends_with("_c"))],
+                classifier: indices.classifier,
+            })
         } else {
             None
         };
@@ -1148,7 +1180,7 @@ async fn install_group(
     engine: &Engine,
     local: Ipv4Addr,
     remote: Ipv4Addr,
-    shared_parent: Option<u32>,
+    shared_parent: Option<LocalParent>,
 ) -> Result<(), String> {
     let dedicated = local == remote && shared_parent.is_none();
     let block = u32::from(Ipv4Addr::new(10, 0, 0, 0)) + message.vxlan_id * 8;
@@ -2095,6 +2127,7 @@ mod tests {
         assert!(ready(701).await.unwrap());
         assert!(!ping("nnpc1", server_ip(701)).await);
         assert!(ping("nnpc2", server_ip(702)).await);
+        assert!(get_link_by_name(&handle.handle, "nnp_t1").await.is_ok());
         assert!(retire("ns_701_s", &cache).await.unwrap());
         let client_702 = Ipv4Addr::from(u32::from(server_ip(702)) + 2);
         heartbeat(&[2; 16], &cache).await.unwrap();
@@ -2102,6 +2135,7 @@ mod tests {
         assert!(cache.get(client_702).is_none());
         assert!(!ping("nnpc2", server_ip(702)).await);
         assert!(!retire("ns_702_s", &cache).await.unwrap());
+        assert!(get_link_by_name(&handle.handle, "nnp_t1").await.is_err());
         destroy_all(&handle).await.unwrap();
         for name in ["nnpc1", "nnps1", "nnpc2", "nnps2"] {
             super::super::endpoint_namespace::remove(name)
@@ -2181,7 +2215,19 @@ mod tests {
             .execute()
             .await
             .unwrap();
+        let external = get_link_by_name(&handle.handle, "keep_me")
+            .await
+            .unwrap()
+            .header
+            .index;
+        let occupied = GROUP + 2;
+        PolicyBlocks::bind(external, occupied, None).await.unwrap();
         let engine = engine(&handle.handle).await.unwrap();
+        let (first_block, _) = engine.blocks.carrier_receiver(10).await.unwrap();
+        let (second_block, _) = engine.blocks.carrier_receiver(11).await.unwrap();
+        assert_ne!(first_block, occupied);
+        assert_ne!(second_block, occupied);
+        assert_ne!(first_block, second_block);
         let transport = engine.carrier(&handle.handle, 1, 192).await.unwrap();
         let other_transport = engine.carrier(&handle.handle, 2, 193).await.unwrap();
         assert_ne!(transport, 0);
