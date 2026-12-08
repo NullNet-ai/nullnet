@@ -319,8 +319,13 @@ backward-compatible stages.
   healthy window; renewed congestion immediately returns the rate to zero. Stable queues do not
   activate it, and only sustained successful probes under traffic remove the limit (idle time does
   not count as recovery). Every client IP gets its own group, generation, and encryption key.
-  Across hosts each group has marked IPsec associations. A standard group creates a VNI-filtered
-  VXLAN carrier on UDP 4791. Multiplexed groups use the least-loaded live carrier. On one host,
+  Across hosts each group has its own IPsec associations. A standard group creates a VXLAN carrier,
+  and multiplexed groups reuse the least-loaded live carrier. When both agents support inner-address
+  IPsec and the iptables u32 matcher, multiplexed ingress carries ESP inside VXLAN on UDP 4791.
+  The underlay can see the VNI, generation tag and per-edge tunnel addresses. IPsec authenticates and
+  encrypts the original packet. Agents create the private XFRM routing namespace on demand and
+  release it after its final edge retires.
+  Older peers and standard groups use IPsec around the UDP 4791 carrier. On one host,
   standard ingress creates a dedicated veth pair, MACsec endpoints and workload interfaces on
   demand. Multiplexed ingress shares workload attachments and places up to 64 edges on each
   underlying veth pair. Pairs are created on demand and released when their last edge retires.
@@ -499,8 +504,10 @@ backends. Applying updates only backend lists. Completed observations remain
 available; results cannot overwrite a configuration edited since activation.
 
 Backend and egress VXLAN edges create dedicated interfaces on UDP 47890.
-Encrypted ingress uses VNI-filtered group carriers on UDP 4791; each carrier can host multiple
-independently keyed client groups. Both ports are separate from Docker Swarm's UDP 4789. Egress
+Encrypted ingress uses VNI-filtered group carriers on UDP 4791. Each carrier can host multiple
+independently keyed client groups. Both ports are separate from Docker Swarm’s UDP 4789.
+Allow UDP 4791 between peers for ESP inside VXLAN. This mode requires a kernel with the
+XFRM receive fix for CVE-2026-72463 (Debian 13 package 6.12.113-1 or later). Egress
 policy rules use priorities 1000–1015 and protocol 242; reserve these for Nullnet.
 For a registered Docker task on the gateway node, encrypted IPv4 TCP/UDP egress uses a
 task-local OUTPUT hook. It holds the first external packet until the MACsec path is ready.

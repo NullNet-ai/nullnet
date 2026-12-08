@@ -223,12 +223,26 @@ impl NullnetGrpcInterface {
         &self,
         receiver: mpsc::Receiver<MsgId>,
     ) -> Result<Streaming<NetMessage>, String> {
-        let receiver = ReceiverStream::new(receiver);
+        self.control_channel_with_inner_esp(receiver, false).await
+    }
+
+    #[allow(clippy::missing_errors_doc)]
+    pub async fn control_channel_with_inner_esp(
+        &self,
+        receiver: mpsc::Receiver<MsgId>,
+        inner_esp: bool,
+    ) -> Result<Streaming<NetMessage>, String> {
+        let mut request = Request::new(ReceiverStream::new(receiver));
+        if inner_esp {
+            request
+                .metadata_mut()
+                .insert("nullnet-inner-esp", "1".parse().unwrap());
+        }
 
         Ok(self
             .client
             .clone()
-            .control_channel(Request::new(receiver))
+            .control_channel(request)
             .await
             .map_err(|e| e.to_string())?
             .into_inner())

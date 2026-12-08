@@ -81,6 +81,9 @@ pub struct GroupTransport {
     /// Standard same-host ingress owns its transport and workload links.
     #[prost(bool, tag = "6")]
     pub dedicated_local: bool,
+    /// Both control streams support ESP inside the group VXLAN.
+    #[prost(bool, tag = "7")]
+    pub inner_esp: bool,
 }
 /// Both endpoints are prepared; the initiator may release held packets.
 #[allow(clippy::all)]

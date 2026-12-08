@@ -84,7 +84,7 @@ pub(crate) async fn control_channel(
 ) -> Result<(), Error> {
     let (outbound, grpc_rx) = mpsc::channel(64);
     let mut inbound = server
-        .control_channel(grpc_rx)
+        .control_channel_with_inner_esp(grpc_rx, super::commands::vxlan_environment::inner_esp())
         .await
         .handle_err(location!())?;
 

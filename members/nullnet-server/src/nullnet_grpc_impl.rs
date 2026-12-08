@@ -2497,6 +2497,9 @@ async fn setup_edge(
         && !egress;
     let group_transport = group.then(|| {
         let mut transport = orchestrator.group_transport(net_id, reserved_carrier);
+        transport.inner_esp = policy
+            && client_ethernet != server_ethernet
+            && orchestrator.inner_esp_pair(client_ethernet, server_ethernet);
         transport.dedicated_local = !policy && client_ethernet == server_ethernet;
         transport
     });

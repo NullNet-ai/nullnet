@@ -10,6 +10,7 @@ pub(crate) mod egress;
 mod endpoint_io;
 pub(crate) mod endpoint_namespace;
 mod endpoint_tc;
+pub(crate) mod inner_xfrm;
 pub(crate) mod native_macsec;
 mod native_netlink;
 mod native_vxlan;

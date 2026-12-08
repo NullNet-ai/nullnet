@@ -150,6 +150,8 @@ message GroupTransport {
   uint64 carrier_id = 5;
   // Standard same-host ingress owns its transport and workload links.
   bool dedicated_local = 6;
+  // Both control streams support ESP inside the group VXLAN.
+  bool inner_esp = 7;
 }
 
 // Both endpoints are prepared; the initiator may release held packets.

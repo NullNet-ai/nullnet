@@ -70,6 +70,7 @@ struct Maps {
 struct Engine {
     handle: Handle,
     blocks: PolicyBlocks,
+    crypto: [AsyncMutex<std::sync::Weak<super::inner_xfrm::CryptoNamespace>>; 2],
     maps: Mutex<Maps>,
     carriers: Mutex<HashMap<u64, Arc<Carrier>>>,
     local_carriers: Mutex<LocalCarriers>,
@@ -320,6 +321,7 @@ async fn engine(handle: &Handle) -> Result<Arc<Engine>, String> {
             handle,
             blocks: PolicyBlocks::new(fds[0], fds[1]).map_err(error)?,
             maps: Mutex::new(maps),
+            crypto: Default::default(),
             carriers: Mutex::new(HashMap::new()),
             local_carriers: Mutex::default(),
             peers: AsyncMutex::new(HashMap::new()),
@@ -333,6 +335,32 @@ async fn engine(handle: &Handle) -> Result<Arc<Engine>, String> {
 }
 
 impl Engine {
+    async fn crypto(
+        &self,
+        client: bool,
+    ) -> Result<Arc<super::inner_xfrm::CryptoNamespace>, String> {
+        let mut current = self.crypto[usize::from(client)].lock().await;
+        if let Some(active) = current.upgrade() {
+            return Ok(active);
+        }
+        let ns = super::inner_xfrm::CryptoNamespace::create(client)
+            .await
+            .map_err(error)?;
+        for index in [ns.clear, ns.cipher] {
+            PolicyBlocks::bind(index, self.blocks.incoming, None)
+                .await
+                .map_err(error)?;
+            self.handle
+                .link()
+                .set(LinkUnspec::new_with_index(index).up().build())
+                .execute()
+                .await
+                .map_err(error)?;
+        }
+        *current = Arc::downgrade(&ns);
+        Ok(ns)
+    }
+
     async fn create_local_pair(
         handle: &Handle,
         s: &str,
@@ -644,6 +672,7 @@ impl Engine {
         transport: &GroupTransport,
         local: Ipv4Addr,
         remote: Ipv4Addr,
+        inner: Option<(Arc<super::inner_xfrm::CryptoNamespace>, Ipv4Addr, Ipv4Addr)>,
     ) -> Result<(), String> {
         if !(0x20_0000..0x40_0000).contains(&transport.id) {
             return Err("Invalid group transport identity".into());
@@ -661,15 +690,26 @@ impl Engine {
             .or_default()
             .clone();
         cell.get_or_try_init(|| async {
-            let result = native_xfrm::install_port(
-                transport.id,
-                transport.id,
-                transport.generation as u32,
-                (local, remote),
-                key,
-                GROUP_PORT,
-            )
-            .await;
+            let result = if let Some((ns, source, destination)) = inner {
+                native_xfrm::install_inner(
+                    transport.id,
+                    transport.generation as u32,
+                    ns,
+                    (source, destination),
+                    key,
+                )
+                .await
+            } else {
+                native_xfrm::install_port(
+                    transport.id,
+                    transport.id,
+                    transport.generation as u32,
+                    (local, remote),
+                    key,
+                    GROUP_PORT,
+                )
+                .await
+            };
             match result {
                 Ok(()) => Ok(()),
                 Err(install_error) => {
@@ -1116,6 +1156,12 @@ async fn install_group(
     let local_ip =
         block + if client { 3 } else { 1 } + u32::from(message.docker_container.is_none());
     let peer_ip = block + if client { 1 } else { 3 } + u32::from(!transport.peer_container);
+    let crypto = if transport.inner_esp && local != remote {
+        Some(engine.crypto(client).await?)
+    } else {
+        None
+    };
+    let carrier_id = transport.carrier_id;
     let host_endpoint = if dedicated && message.docker_container.is_none() {
         Some(
             engine
@@ -1172,7 +1218,7 @@ async fn install_group(
         }
     } else {
         let vxlan = match engine
-            .carrier(&engine.handle, transport.carrier_id, message.vxlan_id)
+            .carrier(&engine.handle, carrier_id, message.vxlan_id)
             .await
         {
             Ok(value) => value,
@@ -1186,9 +1232,19 @@ async fn install_group(
                 return Err(cleanup_error(value, cleanup));
             }
         };
-        if let Err(peer_error) = engine.peer(transport, local, remote).await {
+        if let Err(peer_error) = engine
+            .peer(
+                transport,
+                local,
+                remote,
+                crypto
+                    .as_ref()
+                    .map(|ns| (ns.clone(), local_ip.into(), peer_ip.into())),
+            )
+            .await
+        {
             let mut cleanup: Vec<_> = engine
-                .release_carrier(transport.carrier_id, message.vxlan_id)
+                .release_carrier(carrier_id, message.vxlan_id)
                 .await
                 .err()
                 .into_iter()
@@ -1214,6 +1270,8 @@ async fn install_group(
         underlay_local: local.into(),
         underlay_remote: remote.into(),
         transport: vxlan,
+        crypto_clear: crypto.as_ref().map_or(0, |ns| ns.clear),
+        crypto_cipher: crypto.as_ref().map_or(0, |ns| ns.cipher),
         mark: 0x4e80_0000 | transport.id,
         output: if local_transport { 0 } else { output.outer },
         mac: if local_transport { [0; 6] } else { output.mac },
@@ -1269,7 +1327,7 @@ async fn install_group(
                     attachment: output.clone(),
                     local: local_transport,
                     transport_id: transport.id,
-                    carrier_id: transport.carrier_id,
+                    carrier_id,
                     vni: message.vxlan_id,
                 },
             );
@@ -1288,10 +1346,7 @@ async fn install_group(
             if let Err(value) = native_xfrm::remove(transport.id).await {
                 cleanup.push(error(value));
             }
-            if let Err(value) = engine
-                .release_carrier(transport.carrier_id, message.vxlan_id)
-                .await
-            {
+            if let Err(value) = engine.release_carrier(carrier_id, message.vxlan_id).await {
                 cleanup.push(value);
             }
             return Err(cleanup_error(map_error, cleanup));
@@ -1400,7 +1455,7 @@ pub(crate) async fn ready(id: u32) -> Result<bool, String> {
         maps.outgoing
             .insert(&edge.key, &edge.rule, 0)
             .map_err(error)?;
-        if edge.local {
+        if edge.local || edge.rule.crypto_clear != 0 {
             maps.incoming
                 .insert(&edge.rule.local, &edge.rule, 0)
                 .map_err(error)?;
@@ -1670,6 +1725,7 @@ mod tests {
             encrypted: true,
             group_transport: Some(GroupTransport {
                 dedicated_local: false,
+                inner_esp: false,
                 id: transport_id,
                 encryption_key: net_id.to_be_bytes().repeat(8),
                 peer_container: true,
@@ -1859,6 +1915,12 @@ mod tests {
         heartbeat(&[1; 16], &cache).await.unwrap();
         let handle = RtNetLinkHandle::new().unwrap();
         recover(&handle.handle).await.unwrap();
+        native_xfrm::purge().await.unwrap();
+        let probe = std::net::UdpSocket::bind((local, 0)).unwrap();
+        let blocked = probe
+            .send_to(b"plaintext", (remote, GROUP_PORT))
+            .unwrap_err();
+        assert_eq!(blocked.kind(), std::io::ErrorKind::PermissionDenied);
         let keys = if side == "s" {
             [0x42, 0x43, 0x44]
         } else {
@@ -1871,10 +1933,22 @@ mod tests {
                 .await
                 .unwrap();
             cache.test_namespace(name, namespace);
-            let message = cross_host_message(net_id, &side, local, remote, key);
+            let mut message = cross_host_message(net_id, &side, local, remote, key);
+            message.group_transport.as_mut().unwrap().inner_esp =
+                net_id != 711 && super::super::vxlan_environment::inner_esp();
             setup(&message, &handle, &cache).await.unwrap();
             messages.push(message);
         }
+        assert_eq!(
+            engine(&handle.handle)
+                .await
+                .unwrap()
+                .carriers
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
         assert_ne!(
             messages[0].group_transport.as_ref().unwrap().encryption_key,
             messages[1].group_transport.as_ref().unwrap().encryption_key
