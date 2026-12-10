@@ -248,6 +248,8 @@ message VxlanSetup {
   // Shared dedicated cross-host XFRM carrier. Group ingress uses
   // `group_transport`; absent means legacy per-edge transport.
   optional uint32 xfrm_transport_id = 18;
+  // Gateway-local egress with task OUTPUT interception on this server revision.
+  bool task_egress = 19;
 }
 
 message VxlanTeardown {

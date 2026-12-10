@@ -22,6 +22,7 @@ const SANDBOX_PREFIX_LEN: usize = 12;
 /// additional addresses installed directly inside container namespaces.
 #[derive(Clone, Default)]
 pub struct BridgeIpCache {
+    pub(crate) task_routes: super::task_egress::TaskRoutes,
     inner: Arc<RwLock<AddressOwners>>,
     namespaces: Arc<RwLock<HashMap<String, Arc<EndpointNamespace>>>>,
     conflicts: Arc<RwLock<HashMap<String, Vec<String>>>>,
@@ -181,18 +182,14 @@ impl BridgeIpCache {
         Some(namespace)
     }
 
-    pub(crate) fn live_docker_namespaces(&self) -> Vec<(String, Arc<EndpointNamespace>)> {
-        let containers: std::collections::HashSet<_> = self
-            .inner
-            .read()
-            .unwrap()
-            .docker
+    pub(crate) fn live_docker_namespaces(&self) -> Vec<Arc<EndpointNamespace>> {
+        // A container's canonical name and full ID point to the same pinned process.
+        let namespaces = self.namespaces.read().unwrap();
+        let mut seen = HashSet::new();
+        namespaces
             .values()
+            .filter(|ns| seen.insert(Arc::as_ptr(ns)) && ns.validate().is_ok())
             .cloned()
-            .collect();
-        containers
-            .into_iter()
-            .filter_map(|name| self.cached_namespace(&name).map(|ns| (name, ns)))
             .collect()
     }
 
@@ -425,13 +422,15 @@ async fn query_docker(diagnostics: Option<Sender<NeighbourSignal>>) -> Result<Di
 
     let mut namespaces = HashMap::new();
     for (name, id, pid, sandbox) in &index.identities {
-        if sandbox.is_empty() {
-            continue;
-        }
+        let sandbox = if sandbox.is_empty() {
+            format!("/proc/{pid}/ns/net")
+        } else {
+            sandbox.clone()
+        };
         let observer = diagnostics
             .as_ref()
             .map(|sender| (name.clone(), sender.clone()));
-        match EndpointNamespace::container(*pid, sandbox.clone(), observer).await {
+        match EndpointNamespace::container(*pid, sandbox, observer).await {
             Ok(namespace) => {
                 namespaces.insert(name.clone(), namespace.clone());
                 namespaces.insert(id.clone(), namespace);

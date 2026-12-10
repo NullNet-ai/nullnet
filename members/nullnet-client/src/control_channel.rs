@@ -591,7 +591,7 @@ async fn handle_vxlan_setup(
         encrypted: message.encrypted,
         // A colocated encrypted gateway receives the original task packet over MACsec.
         // Other egress routes are selected when the Docker packet reaches the host.
-        docker_container: if egress_steer && !(message.encrypted && local_ip == remote_ip) {
+        docker_container: if egress_steer && !message.task_egress {
             None
         } else {
             message.docker_container.clone()
@@ -645,7 +645,7 @@ async fn handle_vxlan_setup(
         let container_ip = egress_source(&triggers_state, message.docker_container.as_deref());
         match (proxy_gw, container_ip) {
             (Some(gw), Some(cip)) => {
-                let encrypted_local = local_gateway && message.encrypted;
+                let encrypted_local = message.task_egress;
                 let installed = if encrypted_local {
                     let container = message
                         .docker_container
@@ -656,11 +656,20 @@ async fn handle_vxlan_setup(
                         .namespace(container)
                         .await
                         .handle_err(location!())?;
-                    bridge_cache.expect_encrypted_egress(container, &ns_name, ns_net.ip());
-                    crate::nfqueue::task_egress::route(&ns, &format!("{ns_name}-in"), gw)
+                    match bridge_cache
+                        .task_routes
+                        .install(container, &ns, &format!("{ns_name}-in"), gw)
                         .await
-                        .inspect_err(|e| eprintln!("Task egress route: {e}"))
-                        .is_ok()
+                    {
+                        Ok(()) => {
+                            bridge_cache.expect_encrypted_egress(container, &ns_name, ns_net.ip());
+                            true
+                        }
+                        Err(e) => {
+                            eprintln!("Task egress route: {e}");
+                            false
+                        }
+                    }
                 } else if local_gateway {
                     let mut sources: Vec<_> = bridge_cache
                         .ips()
@@ -732,7 +741,7 @@ async fn handle_vxlan_setup(
                 return Err("egress steering has no gateway or source").handle_err(location!());
             }
         }
-    } else if egress_intercept && (local_ip != remote_ip || message.encrypted) {
+    } else if egress_intercept && (local_ip != remote_ip || message.task_egress) {
         egress_state.record(
             vxlan_id,
             EgressRecord::Gateway {

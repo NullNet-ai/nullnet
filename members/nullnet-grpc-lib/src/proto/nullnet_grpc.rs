@@ -221,6 +221,9 @@ pub struct VxlanSetup {
     /// `group_transport`; absent means legacy per-edge transport.
     #[prost(uint32, optional, tag = "18")]
     pub xfrm_transport_id: ::core::option::Option<u32>,
+    /// Gateway-local egress with task OUTPUT interception on this server revision.
+    #[prost(bool, tag = "19")]
+    pub task_egress: bool,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

@@ -15,6 +15,7 @@ All Nullnet releases with the relative changes are documented in this file.
 - Per-service egress/ingress traffic filters: arbitrary AND/OR/group combinations of Country, Organization, Src IP (ingress), and Dst IP (egress) conditions, evaluated via `rpn-predicate-interpreter` — replaces the country-only egress/ingress policy ([#171](https://github.com/NullNet-ai/nullnet/pull/171) — fixes [#143](https://github.com/NullNet-ai/nullnet/issues/143))
 - Persist ingress and egress sessions to SQLite and show the full history on the Sessions page, filterable by status, service, direction, and policy verdict, with its own retention window ([#170](https://github.com/NullNet-ai/nullnet/pull/170) — fixes [#156](https://github.com/NullNet-ai/nullnet/issues/156))
 ### Changed
+- Preserve gateway-local egress during rolling upgrades and block ambiguous task egress in shared network namespaces ([#250](https://github.com/NullNet-ai/nullnet/pull/250)).
 - Reduce multiplexed ingress teardown contention with a receive classifier block per local carrier and one IPsec next-hop neighbor per private routing namespace ([#250](https://github.com/NullNet-ai/nullnet/pull/250)).
 - Select per-edge IPsec policies by inner address for multiplexed cross-host ingress when both agents support it ([#250](https://github.com/NullNet-ai/nullnet/pull/250)).
 - Retire more queued ingress policy interfaces per kernel deletion while setups are active ([#250](https://github.com/NullNet-ai/nullnet/pull/250)).

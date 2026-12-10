@@ -6,6 +6,21 @@ route sends it over MACsec. Task-side masquerading gives the gateway an overlay 
 for the reply. The gateway applies the existing policy and tracks the decrypted flow.
 The direct-routing design below documents the unencrypted path and its original motivation.
 
+## Gateway-local egress verification for PR #250
+
+The server setup test covered both egress roles, local and remote gateways, and encryption
+enabled and disabled. A separate decode test verified that an older server's encrypted
+steer message selects host-side forwarding.
+
+The focused Linux regression passed on lab hosts .103 and .104 in isolated namespaces.
+The kernel accepted a route in table 51441 before a selecting rule existed and rejected a
+second binding to queue 240. The updated client refused route installation until its listener
+was ready. TCP and UDP probes covered an ordinary port and an exempt backend trigger port.
+The owner could send traffic, while a sender outside its cgroup was denied even before a
+discovery refresh. Simulating Docker discovery of a second container in the same namespace
+then blocked the owner’s external connections as well. Internal traffic remained available. Removing the second identity
+restored the owner's external connections, and deregistration removed the task hook.
+
 ## Encrypted egress recovery
 
 A TCP connection established before task registration stopped echoing after the old OUTPUT

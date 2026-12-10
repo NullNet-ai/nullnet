@@ -519,6 +519,16 @@ mod admission_tests {
     use super::*;
 
     #[test]
+    fn older_encrypted_steer_message_uses_host_routing() {
+        use prost::Message;
+        // An older server sets egress_steer (12) and encrypted (16).
+        let setup = nullnet_grpc::VxlanSetup::decode(&[0x60, 1, 0x80, 1, 1][..]).unwrap();
+        assert_eq!(setup.egress_steer, Some(true));
+        assert!(setup.encrypted);
+        assert!(!setup.task_egress);
+    }
+
+    #[test]
     fn proxy_metric_guards_account_for_cancellation() {
         let metrics = ProxyMetrics::default();
         metrics.waiters.store(1, Ordering::Relaxed);

@@ -512,6 +512,12 @@ independently keyed client groups. Both ports are separate from Docker Swarm’s
 Allow UDP 4791 between peers for ESP inside VXLAN. This mode requires a kernel with the
 XFRM receive fix for CVE-2026-72463 (Debian 13 package 6.12.113-1 or later). Egress
 policy rules use priorities 1000–1015 and protocol 242; reserve these for Nullnet.
+Gateway-local task interception requires the updated server and client, Docker cgroup v2,
+and the iptables cgroup path matcher. An older server keeps gateway-local egress on its
+original host-side forwarding path during a rolling upgrade. Task-side MACsec begins after
+both components are updated. Give each
+gateway-local task a separate network namespace. If multiple containers share one, Nullnet
+blocks external IPv4 TCP/UDP egress there and reports the conflict until ownership is unique.
 For a registered Docker task on the gateway node, encrypted IPv4 TCP/UDP egress uses a
 task-local OUTPUT hook. It holds the first external packet until the MACsec path is ready.
 Reserve queue 240, packet mark `0x4e6e0001`, conntrack mark bit `0x40000000`,

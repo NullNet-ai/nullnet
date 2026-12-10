@@ -277,6 +277,9 @@ fn vxlan_setup(
                 dnat_port,
                 encryption_key: encryption_key.to_vec(),
                 dstport,
+                task_egress: encrypted
+                    && dest == remote
+                    && (egress_steer.is_some() || egress_intercept.is_some()),
                 egress_steer,
                 egress_intercept,
                 encrypted,
@@ -290,6 +293,41 @@ fn vxlan_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_egress_is_explicit_on_both_local_encrypted_roles() {
+        let local: IpAddr = Ipv4Addr::LOCALHOST.into();
+        let other: IpAddr = Ipv4Addr::new(192, 0, 2, 1).into();
+        for role in [EgressRole::None, EgressRole::Steer, EgressRole::Intercept] {
+            for remote in [local, other] {
+                for encrypted in [true, false] {
+                    let (_, msg) = vxlan_setup(
+                        "test".into(),
+                        local,
+                        None,
+                        1,
+                        remote,
+                        (None, None),
+                        None,
+                        [0; 32],
+                        None,
+                        47890,
+                        encrypted,
+                        role,
+                        None,
+                    )
+                    .unwrap();
+                    let Some(net_message::Message::VxlanSetup(setup)) = msg.message else {
+                        panic!("expected VXLAN setup")
+                    };
+                    assert_eq!(
+                        setup.task_egress,
+                        remote == local && encrypted && role != EgressRole::None
+                    );
+                }
+            }
+        }
+    }
 
     // Regression test for a bug where the client-side and server-side setup
     // calls returned the same address, making session client/server IPs

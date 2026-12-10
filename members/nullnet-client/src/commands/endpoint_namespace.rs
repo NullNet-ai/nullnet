@@ -84,13 +84,14 @@ pub(crate) struct EndpointNamespace {
     pub(crate) file: File,
     pub(crate) handle: Handle,
     process: Option<OwnedFd>,
+    pub(crate) task_cgroup: Option<String>,
     connection: tokio::task::AbortHandle,
     monitor: Option<tokio::task::AbortHandle>,
 }
 
 impl EndpointNamespace {
     pub(crate) async fn root() -> io::Result<Arc<Self>> {
-        Self::open(File::open("/proc/self/ns/net")?, None, None).await
+        Self::open(File::open("/proc/self/ns/net")?, None, None, None).await
     }
 
     pub(crate) fn exited(&self) -> io::Result<bool> {
@@ -138,7 +139,7 @@ impl EndpointNamespace {
         sandbox: String,
         observer: Option<NeighbourObserver>,
     ) -> io::Result<Arc<Self>> {
-        let (file, process) = blocking(move || {
+        let (file, process, cgroup) = blocking(move || {
             let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
             if raw < 0 {
                 return Err(io::Error::last_os_error());
@@ -153,20 +154,33 @@ impl EndpointNamespace {
                     "Container namespace changed during discovery",
                 ));
             }
-            Ok((file, process))
+            let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                .ok()
+                .and_then(|text| {
+                    text.lines()
+                        .find_map(|line| line.strip_prefix("0::/").map(str::to_owned))
+                })
+                .filter(|path| {
+                    !path.is_empty()
+                        && path
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"/:._@-".contains(&b))
+                });
+            Ok((file, process, cgroup))
         })
         .await?;
-        Self::open(file, Some(process), observer).await
+        Self::open(file, Some(process), cgroup, observer).await
     }
 
     #[cfg(test)]
     pub(crate) async fn named(name: &str) -> io::Result<Arc<Self>> {
-        Self::open(File::open(format!("/run/netns/{name}"))?, None, None).await
+        Self::open(File::open(format!("/run/netns/{name}"))?, None, None, None).await
     }
 
     async fn open(
         file: File,
         process: Option<OwnedFd>,
+        task_cgroup: Option<String>,
         observer: Option<NeighbourObserver>,
     ) -> io::Result<Arc<Self>> {
         let target = file.try_clone()?;
@@ -201,6 +215,7 @@ impl EndpointNamespace {
             file,
             handle,
             process,
+            task_cgroup,
             connection,
             monitor,
         });

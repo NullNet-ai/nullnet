@@ -66,8 +66,23 @@ async fn jump(
     }
 }
 
-async fn hooks(ns: &EndpointNamespace, ports: Option<&[u16]>) -> io::Result<()> {
-    let add = ports.is_some();
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Admission {
+    Owner(String, Vec<u16>),
+    Ambiguous,
+}
+
+impl Admission {
+    fn owner(&self) -> Option<&str> {
+        match self {
+            Self::Owner(name, _) => Some(name),
+            Self::Ambiguous => None,
+        }
+    }
+}
+
+async fn hooks(ns: &EndpointNamespace, admission: Option<&Admission>) -> io::Result<()> {
+    let add = admission.is_some();
     let mark = format!("{MARK:#x}");
     let nat = [
         "-m",
@@ -113,12 +128,17 @@ async fn hooks(ns: &EndpointNamespace, ports: Option<&[u16]>) -> io::Result<()> 
             rules.push_str(&format!("-A {CHAIN} -d {cidr} -j RETURN\n"));
         }
         for protocol in ["tcp", "udp"] {
-            for port in ports.unwrap_or_default() {
-                rules.push_str(&format!(
-                    "-A {CHAIN} -p {protocol} --dport {port} -j RETURN\n"
-                ));
+            if let Some(Admission::Owner(_, ports)) = admission {
+                let path = ns.task_cgroup.as_ref().ok_or_else(|| {
+                    io::Error::other("no attributable cgroup v2 path for task egress")
+                })?;
+                let owner = format!("-A {CHAIN} -p {protocol} -m cgroup --path {path}");
+                for port in ports {
+                    rules.push_str(&format!("{owner} --dport {port} -j RETURN\n"));
+                }
+                rules.push_str(&format!("{owner} -m conntrack --ctstate NEW -j NFQUEUE --queue-num {QUEUE}\n{owner} -j RETURN\n"));
             }
-            rules.push_str(&format!("-A {CHAIN} -p {protocol} -m conntrack --ctstate NEW -j NFQUEUE --queue-num {QUEUE}\n"));
+            rules.push_str(&format!("-A {CHAIN} -p {protocol} -j DROP\n"));
         }
         rules.push_str("COMMIT\n");
         let path = format!(
@@ -188,11 +208,45 @@ async fn hooks(ns: &EndpointNamespace, ports: Option<&[u16]>) -> io::Result<()> 
     }
 }
 
-pub(crate) async fn route(
-    ns: &EndpointNamespace,
-    dev: &str,
-    gateway: std::net::Ipv4Addr,
-) -> io::Result<()> {
+async fn block_namespace(ns: &EndpointNamespace) -> io::Result<()> {
+    hooks(ns, Some(&Admission::Ambiguous)).await?;
+    checked(
+        ns,
+        &[
+            "ip", "route", "flush", "table", TABLE, "type", "unicast", "proto", "242",
+        ],
+    )
+    .await
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct TaskRoutes {
+    owners: Arc<tokio::sync::RwLock<HashMap<u64, (String, tokio::task::AbortHandle)>>>,
+}
+
+impl TaskRoutes {
+    pub(crate) async fn install(
+        &self,
+        name: &str,
+        ns: &EndpointNamespace,
+        dev: &str,
+        gateway: std::net::Ipv4Addr,
+    ) -> io::Result<()> {
+        let inode = ns.file.metadata()?.ino();
+        let owners = self.owners.read().await;
+        if !owners
+            .get(&inode)
+            .is_some_and(|(owner, listener)| owner == name && !listener.is_finished())
+        {
+            return Err(io::Error::other(
+                "Task egress interception is not ready for this container",
+            ));
+        }
+        route(ns, dev, gateway).await
+    }
+}
+
+async fn route(ns: &EndpointNamespace, dev: &str, gateway: std::net::Ipv4Addr) -> io::Result<()> {
     checked(
         ns,
         &[
@@ -215,107 +269,117 @@ pub(crate) async fn route(
 }
 
 struct Task {
-    ports: Vec<u16>,
+    admission: Admission,
     ns: Arc<EndpointNamespace>,
-    listener: JoinHandle<io::Result<()>>,
+    listener: Option<Listener>,
 }
 
+type Listener = JoinHandle<io::Result<()>>;
+
 pub(crate) struct TaskQueues {
-    ctx: EgressCtx,
-    tasks: HashMap<String, Task>,
+    listen: Box<dyn Fn(AsyncFd<Queue>, String) -> Listener + Send + Sync>,
+    tasks: HashMap<u64, Task>,
     inspected: HashSet<u64>,
 }
+
 impl TaskQueues {
     pub(super) fn new(ctx: EgressCtx) -> Self {
         Self {
-            ctx,
+            listen: Box::new(move |q, owner| tokio::spawn(serve(q, ctx.clone(), owner))),
             tasks: HashMap::new(),
             inspected: HashSet::new(),
         }
     }
+
     pub(crate) async fn reconcile(
         &mut self,
         cache: &BridgeIpCache,
         names: &[String],
         triggers: &super::TriggerMap,
     ) -> io::Result<()> {
-        // After a killed client, a surviving task may no longer be registered.
-        // Remove its previous hook even when it will never receive another edge.
-        let namespaces = cache.live_docker_namespaces();
         let root = std::fs::metadata("/proc/self/ns/net")?.ino();
-        let mut live = HashSet::new();
-        for (name, ns) in namespaces {
+        let mut errors = Vec::new();
+        let mut desired = HashMap::new();
+        for name in names {
+            let ns = match cache.namespace(name).await {
+                Ok(ns) => ns,
+                Err(e) => {
+                    errors.push(format!("{name}: {e}"));
+                    continue;
+                }
+            };
             let inode = ns.file.metadata()?.ino();
-            live.insert(inode);
+            if inode == root {
+                continue;
+            }
+            let mut ports: Vec<_> = triggers
+                .keys()
+                .copied()
+                .filter(|p| super::listener::owner_for(triggers, name, *p).is_some())
+                .collect();
+            ports.sort_unstable();
+            desired
+                .entry(inode)
+                .and_modify(|(_, a)| *a = Admission::Ambiguous)
+                .or_insert((ns, Admission::Owner(name.clone(), ports)));
+        }
+        let mut live = HashSet::new();
+        for ns in cache.live_docker_namespaces() {
+            let inode = ns.file.metadata()?.ino();
+            if !live.insert(inode) {
+                if let Some((_, admission)) = desired.get_mut(&inode) {
+                    *admission = Admission::Ambiguous;
+                }
+                continue;
+            }
             if inode != root
-                && !names.contains(&name)
+                && !desired.contains_key(&inode)
+                && !self.tasks.contains_key(&inode)
                 && !self.inspected.contains(&inode)
-                && !self.tasks.contains_key(&name)
             {
                 hooks(&ns, None).await?;
             }
             self.inspected.insert(inode);
         }
         self.inspected.retain(|inode| live.contains(inode));
-        let mut retired = Vec::new();
-        for (name, task) in &self.tasks {
-            if !names.contains(name) || task.ns.exited()? {
-                retired.push(name.clone());
-            }
+        let retired: Vec<_> = self
+            .tasks
+            .keys()
+            .filter(|id| !desired.contains_key(id))
+            .copied()
+            .collect();
+        for inode in retired {
+            cache.task_routes.owners.write().await.remove(&inode);
+            hooks(&self.tasks[&inode].ns, None).await?;
+            self.stop(inode).await;
         }
-        for name in retired {
-            let task = &self.tasks[&name];
-            hooks(&task.ns, None).await?;
-            let task = self.tasks.remove(&name).unwrap();
-            task.listener.abort();
-            let _ = task.listener.await;
-        }
-        let mut errors = Vec::new();
-        for name in names {
-            let mut ports: Vec<u16> = triggers
-                .keys()
-                .copied()
-                .filter(|p| super::listener::owner_for(triggers, name, *p).is_some())
-                .collect();
-            ports.sort_unstable();
-            if let Some(task) = self.tasks.get_mut(name) {
-                if task.listener.is_finished() {
-                    match Task::bind(&task.ns) {
-                        Ok(queue) => {
-                            task.listener =
-                                tokio::spawn(serve(queue, self.ctx.clone(), name.clone()));
-                        }
-                        Err(error) => {
-                            errors.push(format!("{name}: {error}"));
-                            continue;
-                        }
+        for (inode, (ns, admission)) in desired {
+            let ambiguous = admission == Admission::Ambiguous;
+            if let Err(e) = self.apply(cache, inode, ns.clone(), admission).await {
+                cache.task_routes.owners.write().await.remove(&inode);
+                self.stop(inode).await;
+                errors.push(format!("namespace {inode}: {e}"));
+                // Leave no accepting listener after partial installation.
+                match block_namespace(&ns).await {
+                    Ok(()) => {
+                        self.tasks.insert(
+                            inode,
+                            Task {
+                                admission: Admission::Ambiguous,
+                                ns,
+                                listener: None,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        self.inspected.remove(&inode);
+                        errors.push(format!("block namespace {inode}: {e}"));
                     }
                 }
-                if task.ports != ports {
-                    match hooks(&task.ns, Some(&ports)).await {
-                        Ok(()) => task.ports = ports,
-                        Err(error) => errors.push(format!("{name}: {error}")),
-                    }
-                }
-                continue;
-            }
-            let ns = match cache.namespace(name).await {
-                Ok(ns) => ns,
-                Err(error) => {
-                    errors.push(format!("{name}: {error}"));
-                    continue;
-                }
-            };
-            if ns.file.metadata()?.ino() == root {
-                continue;
-            }
-            match Task::start(ns, self.ctx.clone(), name.clone(), ports).await {
-                Ok(task) => {
-                    self.tasks.insert(name.clone(), task);
-                }
-                Err(error) => {
-                    errors.push(format!("{name}: {error}"));
-                }
+            } else if ambiguous {
+                errors.push(format!(
+                    "network namespace {inode} is shared; external TCP/UDP egress is blocked"
+                ));
             }
         }
         if errors.is_empty() {
@@ -324,27 +388,76 @@ impl TaskQueues {
             Err(io::Error::other(errors.join(", ")))
         }
     }
-}
-impl Task {
-    async fn start(
+
+    async fn apply(
+        &mut self,
+        cache: &BridgeIpCache,
+        inode: u64,
         ns: Arc<EndpointNamespace>,
-        ctx: EgressCtx,
-        name: String,
-        ports: Vec<u16>,
-    ) -> io::Result<Self> {
-        let queue = Self::bind(&ns)?;
-        if let Err(e) = hooks(&ns, Some(&ports)).await {
-            hooks(&ns, None).await?;
-            return Err(e);
+        admission: Admission,
+    ) -> io::Result<()> {
+        if let Some(task) = self.tasks.get_mut(&inode)
+            && !task.ns.exited()?
+            && task.listener.as_ref().is_none_or(|l| !l.is_finished())
+        {
+            if task.admission == admission {
+                return Ok(());
+            }
+            if task.admission.owner() == admission.owner() {
+                hooks(&ns, Some(&admission)).await?;
+                task.admission = admission;
+                return Ok(());
+            }
         }
-        let listener = tokio::spawn(serve(queue, ctx, name));
-        Ok(Self {
-            ns,
-            listener,
-            ports,
-        })
+        let revoke = match self.tasks.get(&inode) {
+            Some(t) => t.admission.owner() != admission.owner() || t.ns.exited()?,
+            None => false,
+        };
+        cache.task_routes.owners.write().await.remove(&inode);
+        self.stop(inode).await;
+        let listener = match &admission {
+            Admission::Ambiguous => {
+                block_namespace(&ns).await?;
+                None
+            }
+            Admission::Owner(name, _) => {
+                if revoke {
+                    block_namespace(&ns).await?;
+                }
+                let queue = Task::bind(&ns)?;
+                hooks(&ns, Some(&admission)).await?;
+                let listener = (self.listen)(queue, name.clone());
+                cache
+                    .task_routes
+                    .owners
+                    .write()
+                    .await
+                    .insert(inode, (name.clone(), listener.abort_handle()));
+                Some(listener)
+            }
+        };
+        self.tasks.insert(
+            inode,
+            Task {
+                admission,
+                ns,
+                listener,
+            },
+        );
+        Ok(())
     }
 
+    async fn stop(&mut self, inode: u64) {
+        if let Some(task) = self.tasks.remove(&inode)
+            && let Some(listener) = task.listener
+        {
+            listener.abort();
+            let _ = listener.await;
+        }
+    }
+}
+
+impl Task {
     fn bind(ns: &EndpointNamespace) -> io::Result<AsyncFd<Queue>> {
         let file = ns.file.try_clone()?;
         let queue = std::thread::spawn(move || -> io::Result<Queue> {
@@ -388,5 +501,213 @@ async fn serve(mut queue: AsyncFd<Queue>, ctx: EgressCtx, name: String) -> io::R
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nfqueue::{TriggerMap, TriggerOwner};
+
+    async fn check_traffic(
+        ns: &EndpointNamespace,
+        addr: &str,
+        owner: Option<&std::path::Path>,
+        allowed: bool,
+    ) {
+        let probe = r#"import errno, os, socket, sys
+if sys.argv[2]:
+    with open(sys.argv[2] + '/cgroup.procs', 'w') as f:
+        f.write(str(os.getpid()))
+def reaches(kind, port):
+    with socket.socket(type=kind) as server, socket.socket(type=kind) as client:
+        for sock in (client, server):
+            sock.settimeout(.3)
+        address = (sys.argv[1], port)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(address)
+        try:
+            if kind == socket.SOCK_STREAM:
+                server.listen(1)
+                client.connect(address)
+                with server.accept()[0] as peer:
+                    client.sendall(b'ok')
+                    return peer.recv(2) == b'ok'
+            client.sendto(b'ok', address)
+            return server.recv(2) == b'ok'
+        except TimeoutError:
+            return False
+        except PermissionError as e:
+            assert e.errno == errno.EPERM
+            return False
+for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+    for port in (18443, 18444):
+        assert reaches(kind, port) == (sys.argv[3] == 'allow'), (kind, port)
+"#;
+        let result = command(
+            ns,
+            &[
+                "python3",
+                "-c",
+                probe,
+                addr,
+                owner.and_then(|p| p.to_str()).unwrap_or(""),
+                if allowed { "allow" } else { "deny" },
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires root, iptables and a private mount namespace"]
+    async fn shared_task_namespace_blocks_external_egress_and_recovers() {
+        let name = format!("nnq{}", std::process::id());
+        assert!(
+            Command::new("ip")
+                .args(["netns", "add", &name])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        let owner_cgroup = std::path::Path::new("/sys/fs/cgroup").join(&name);
+        std::fs::create_dir(&owner_cgroup).unwrap();
+        let process = Command::new("ip")
+            .args(["netns", "exec", &name, "sleep", "180"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = process.id().unwrap();
+        std::fs::write(owner_cgroup.join("cgroup.procs"), pid.to_string()).unwrap();
+        let path = format!("/run/netns/{name}");
+        let ns = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Ok(ns) = EndpointNamespace::container(pid, path.clone(), None).await {
+                    break ns;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let owner = Some(owner_cgroup.as_path());
+        for args in [
+            vec!["ip", "link", "set", "lo", "up"],
+            vec!["ip", "addr", "add", "198.51.100.55/32", "dev", "lo"],
+            vec!["ip", "link", "add", "test0", "type", "dummy"],
+            vec!["ip", "link", "set", "test0", "up"],
+        ] {
+            checked(&ns, &args).await.unwrap();
+        }
+        let cache = BridgeIpCache::default();
+        cache.test_namespace("owner".into(), ns.clone());
+        cache.test_namespace("id-alias".into(), ns.clone());
+        let mut queues = TaskQueues {
+            listen: Box::new(|mut queue, owner| {
+                tokio::spawn(async move {
+                    assert_eq!(owner, "owner");
+                    loop {
+                        let mut ready = queue.readable_mut().await?;
+                        if let Ok(result) = ready.try_io(|q| q.get_mut().recv()) {
+                            let mut msg = result?;
+                            msg.set_verdict(Verdict::Accept);
+                            queue.get_mut().verdict(msg)?;
+                        }
+                    }
+                })
+            }),
+            tasks: HashMap::new(),
+            inspected: HashSet::new(),
+        };
+        let names = ["owner".into()];
+        let triggers = TriggerMap::from([(
+            18444,
+            vec![TriggerOwner {
+                service: "test".into(),
+                containers: names.to_vec(),
+            }],
+        )]);
+        let gw = "192.0.2.1".parse().unwrap();
+        // The kernel accepts an unselected table and permits only one queue binding.
+        route(&ns, "test0", gw).await.unwrap();
+        assert!(
+            command(&ns, &["ip", "rule", "show", "table", TABLE])
+                .await
+                .unwrap()
+                .stdout
+                .is_empty()
+        );
+        let q = Task::bind(&ns).unwrap();
+        assert!(Task::bind(&ns).is_err());
+        drop(q);
+        assert!(
+            cache
+                .task_routes
+                .install("owner", &ns, "test0", gw)
+                .await
+                .is_err()
+        );
+        queues.reconcile(&cache, &names, &triggers).await.unwrap();
+        cache
+            .task_routes
+            .install("owner", &ns, "test0", gw)
+            .await
+            .unwrap();
+        check_traffic(&ns, "198.51.100.55", owner, true).await;
+        check_traffic(&ns, "198.51.100.55", None, false).await;
+        cache.test_namespace(
+            "sidecar".into(),
+            EndpointNamespace::named(&name).await.unwrap(),
+        );
+        assert!(
+            queues
+                .reconcile(&cache, &names, &triggers)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("shared")
+        );
+        assert!(
+            cache
+                .task_routes
+                .install("owner", &ns, "test0", gw)
+                .await
+                .is_err()
+        );
+        check_traffic(&ns, "198.51.100.55", owner, false).await;
+        check_traffic(&ns, "127.0.0.1", None, true).await;
+        cache.test_namespace("sidecar".into(), EndpointNamespace::root().await.unwrap());
+        queues.reconcile(&cache, &names, &triggers).await.unwrap();
+        cache
+            .task_routes
+            .install("owner", &ns, "test0", gw)
+            .await
+            .unwrap();
+        check_traffic(&ns, "198.51.100.55", owner, true).await;
+        queues.reconcile(&cache, &[], &triggers).await.unwrap();
+        assert!(
+            !command(&ns, &["iptables", "-t", "mangle", "-S", CHAIN])
+                .await
+                .unwrap()
+                .status
+                .success()
+        );
+        let mut process = process;
+        process.kill().await.unwrap();
+        std::fs::remove_dir(owner_cgroup).unwrap();
+        assert!(
+            Command::new("ip")
+                .args(["netns", "del", &name])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
     }
 }
