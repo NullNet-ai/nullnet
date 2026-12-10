@@ -211,6 +211,31 @@ fn try_firewall(ctx: &TcContext, is_egress: bool) -> Result<i32, ()> {
                 };
 
             let key = ct_key(src, dst, src_port, dst_port, proto);
+            if proto == PROTO_UDP && dst_port == policy::types::GROUP_PORT {
+                let peer = if is_egress { dst } else { src };
+                let vx = transport_offset + 8;
+                let ip = vx + 8 + 14;
+                // Bare UDP on this port must carry ESP. Legacy traffic arrives on the wire as IPsec.
+                let flags = ctx.load::<u8>(vx).map_err(|_| ())?;
+                let vni = u32::from_be(ctx.load::<u32>(vx + 4).map_err(|_| ())?) >> 8;
+                let spi = u32::from_be(ctx.load::<u32>(ip + 20).map_err(|_| ())?);
+                let a = u32::from_be(ctx.load::<u32>(ip + 12).map_err(|_| ())?);
+                let b = u32::from_be(ctx.load::<u32>(ip + 16).map_err(|_| ())?);
+                if !is_peer(peer)
+                    || flags & 8 == 0
+                    || vni == 0
+                    || u16::from_be(ctx.load::<u16>(ip - 2).map_err(|_| ())?) != 0x0800
+                    || ctx.load::<u8>(ip).map_err(|_| ())? != 0x45
+                    || ctx.load::<u8>(ip + 9).map_err(|_| ())? != PROTO_ESP
+                    || (u16::from_be(ctx.load::<u16>(ip + 6).map_err(|_| ())?) & 0x3fff) != 0
+                    || a & 0xffc0_0000 != policy::types::ESP_BASE
+                    || b & 0xffc0_0000 != policy::types::ESP_BASE
+                    || spi & 0xffc0_0000 != 0x4e40_0000
+                {
+                    return Ok(TC_ACT_SHOT);
+                }
+                return Ok(TC_ACT_OK);
+            }
             if ct_hit(&key) || base_allow(is_egress, proto, src, dst, src_port, dst_port) {
                 ct_insert(&key);
                 Ok(TC_ACT_OK)

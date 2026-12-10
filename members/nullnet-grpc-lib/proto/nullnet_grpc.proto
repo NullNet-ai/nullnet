@@ -148,6 +148,10 @@ message GroupTransport {
   // Standard ingress groups seed carriers; overflow groups are assigned to
   // the least-loaded live carrier. Both endpoints receive the same identity.
   uint64 carrier_id = 5;
+  // Standard same-host ingress owns its transport and workload links.
+  bool dedicated_local = 6;
+  // Both control streams support ESP inside the group VXLAN.
+  bool inner_esp = 7;
 }
 
 // Both endpoints are prepared; the initiator may release held packets.
@@ -244,6 +248,8 @@ message VxlanSetup {
   // Shared dedicated cross-host XFRM carrier. Group ingress uses
   // `group_transport`; absent means legacy per-edge transport.
   optional uint32 xfrm_transport_id = 18;
+  // Gateway-local egress with task OUTPUT interception on this server revision.
+  bool task_egress = 19;
 }
 
 message VxlanTeardown {
@@ -297,6 +303,7 @@ message ServicesListResponse {
   repeated ServiceTrigger service_triggers = 1;
   repeated uint32 ingress_allow_tcp_ports = 2;
   repeated uint32 ingress_allow_udp_ports = 3;
+  repeated string local_encrypted_egress_containers = 4;
 }
 
 message ServiceTrigger {

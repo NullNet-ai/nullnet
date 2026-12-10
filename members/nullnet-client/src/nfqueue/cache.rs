@@ -22,6 +22,7 @@ const SANDBOX_PREFIX_LEN: usize = 12;
 /// additional addresses installed directly inside container namespaces.
 #[derive(Clone, Default)]
 pub struct BridgeIpCache {
+    pub(crate) task_routes: super::task_egress::TaskRoutes,
     inner: Arc<RwLock<AddressOwners>>,
     namespaces: Arc<RwLock<HashMap<String, Arc<EndpointNamespace>>>>,
     conflicts: Arc<RwLock<HashMap<String, Vec<String>>>>,
@@ -33,6 +34,7 @@ pub struct BridgeIpCache {
 
 #[derive(Default)]
 struct AddressOwners {
+    encrypted_egress: HashMap<String, (String, Ipv4Addr)>,
     docker: HashMap<Ipv4Addr, String>,
     overlays: HashMap<Ipv4Addr, OverlayOwner>,
     diagnostic_peers: HashMap<String, HashMap<Ipv4Addr, DiagnosticOwner>>,
@@ -180,6 +182,17 @@ impl BridgeIpCache {
         Some(namespace)
     }
 
+    pub(crate) fn live_docker_namespaces(&self) -> Vec<Arc<EndpointNamespace>> {
+        // A container's canonical name and full ID point to the same pinned process.
+        let namespaces = self.namespaces.read().unwrap();
+        let mut seen = HashSet::new();
+        namespaces
+            .values()
+            .filter(|ns| seen.insert(Arc::as_ptr(ns)) && ns.validate().is_ok())
+            .cloned()
+            .collect()
+    }
+
     pub fn get(&self, ip: Ipv4Addr) -> Option<String> {
         let owners = self.inner.read().unwrap();
         owners
@@ -191,6 +204,31 @@ impl BridgeIpCache {
     }
 
     /// Docker-managed addresses retain the policy-reload conntrack flush scope.
+    pub(crate) fn expect_encrypted_egress(&self, container: &str, namespace: &str, ip: Ipv4Addr) {
+        self.inner
+            .write()
+            .unwrap()
+            .encrypted_egress
+            .insert(container.to_string(), (namespace.into(), ip));
+    }
+    pub(crate) fn allows_egress_source(&self, container: &str, source: Ipv4Addr) -> bool {
+        self.inner
+            .read()
+            .unwrap()
+            .encrypted_egress
+            .get(container)
+            .is_none_or(|(_, ip)| *ip == source)
+    }
+    pub(crate) fn policy_ips(&self) -> Vec<Ipv4Addr> {
+        let owners = self.inner.read().unwrap();
+        owners
+            .docker
+            .keys()
+            .copied()
+            .chain(owners.encrypted_egress.values().map(|(_, ip)| *ip))
+            .collect()
+    }
+
     pub fn ips(&self) -> Vec<Ipv4Addr> {
         self.inner.read().unwrap().docker.keys().copied().collect()
     }
@@ -257,6 +295,7 @@ impl BridgeIpCache {
 
     pub(crate) fn remove_overlay(&self, namespace: &str) {
         let mut owners = self.inner.write().unwrap();
+        owners.encrypted_egress.retain(|_, (ns, _)| ns != namespace);
         owners
             .overlays
             .retain(|_, owner| owner.namespace != namespace);
@@ -383,13 +422,15 @@ async fn query_docker(diagnostics: Option<Sender<NeighbourSignal>>) -> Result<Di
 
     let mut namespaces = HashMap::new();
     for (name, id, pid, sandbox) in &index.identities {
-        if sandbox.is_empty() {
-            continue;
-        }
+        let sandbox = if sandbox.is_empty() {
+            format!("/proc/{pid}/ns/net")
+        } else {
+            sandbox.clone()
+        };
         let observer = diagnostics
             .as_ref()
             .map(|sender| (name.clone(), sender.clone()));
-        match EndpointNamespace::container(*pid, sandbox.clone(), observer).await {
+        match EndpointNamespace::container(*pid, sandbox, observer).await {
             Ok(namespace) => {
                 namespaces.insert(name.clone(), namespace.clone());
                 namespaces.insert(id.clone(), namespace);

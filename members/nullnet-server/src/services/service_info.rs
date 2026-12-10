@@ -646,9 +646,8 @@ impl RegisteredServiceInfo {
     pub(crate) fn dedicated_proxy_networks_count(&self) -> usize {
         self.replicas
             .iter()
-            .flat_map(|r| r.clients.clients().iter())
-            .filter(|(client, info)| client.is_proxy().is_some() && !info.policy())
-            .count()
+            .map(|r| r.clients.dedicated_proxy_count())
+            .sum()
     }
 
     /// Least-loaded reusable ingress carrier on this proxy.
@@ -724,9 +723,7 @@ impl RegisteredServiceInfo {
 
     /// Check if any client uses the given `net_id`.
     pub(crate) fn has_clients_with_net_id(&self, net_id: u32) -> bool {
-        self.replicas
-            .iter()
-            .any(|r| r.clients.clients().values().any(|ci| ci.net_id() == net_id))
+        self.replicas.iter().any(|r| r.clients.uses_network(net_id))
     }
 
     pub(crate) fn max_networks(&self) -> Option<u32> {

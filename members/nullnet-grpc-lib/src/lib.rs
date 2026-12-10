@@ -223,12 +223,26 @@ impl NullnetGrpcInterface {
         &self,
         receiver: mpsc::Receiver<MsgId>,
     ) -> Result<Streaming<NetMessage>, String> {
-        let receiver = ReceiverStream::new(receiver);
+        self.control_channel_with_inner_esp(receiver, false).await
+    }
+
+    #[allow(clippy::missing_errors_doc)]
+    pub async fn control_channel_with_inner_esp(
+        &self,
+        receiver: mpsc::Receiver<MsgId>,
+        inner_esp: bool,
+    ) -> Result<Streaming<NetMessage>, String> {
+        let mut request = Request::new(ReceiverStream::new(receiver));
+        if inner_esp {
+            request
+                .metadata_mut()
+                .insert("nullnet-inner-esp", "1".parse().unwrap());
+        }
 
         Ok(self
             .client
             .clone()
-            .control_channel(Request::new(receiver))
+            .control_channel(request)
             .await
             .map_err(|e| e.to_string())?
             .into_inner())
@@ -503,6 +517,16 @@ impl NullnetGrpcInterface {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
+
+    #[test]
+    fn older_encrypted_steer_message_uses_host_routing() {
+        use prost::Message;
+        // An older server sets egress_steer (12) and encrypted (16).
+        let setup = nullnet_grpc::VxlanSetup::decode(&[0x60, 1, 0x80, 1, 1][..]).unwrap();
+        assert_eq!(setup.egress_steer, Some(true));
+        assert!(setup.encrypted);
+        assert!(!setup.task_egress);
+    }
 
     #[test]
     fn proxy_metric_guards_account_for_cancellation() {

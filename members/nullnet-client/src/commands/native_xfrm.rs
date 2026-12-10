@@ -1,5 +1,7 @@
 //! IPsec associations for dedicated endpoints and multiplexed host pairs.
+use super::inner_xfrm::CryptoNamespace;
 use super::native_netlink::{CREATE, NativeSocket, REQUEST, attr, attrs, blocking};
+use super::policy::types::XFRM_IF_ID;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -15,6 +17,9 @@ type Peer = (Ipv4Addr, Ipv4Addr, u16);
 type Owners = Arc<AsyncMutex<HashSet<u32>>>;
 static PEERS: LazyLock<Mutex<HashMap<Peer, Owners>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static EDGES: LazyLock<Mutex<HashMap<u32, Edge>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+type InnerEdges = HashMap<u32, (Edge, Arc<CryptoNamespace>)>;
+static INNER: LazyLock<Mutex<InnerEdges>> = LazyLock::new(Mutex::default);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct XfrmStateSnapshot {
@@ -51,6 +56,17 @@ struct Edge {
 impl Edge {
     fn mark(self) -> u32 {
         MARK_PREFIX | self.id
+    }
+    fn inner(self) -> bool {
+        self.port == 0
+    }
+
+    fn endpoint(self, ip: Ipv4Addr) -> Ipv4Addr {
+        if self.inner() {
+            super::policy::types::esp_endpoint(ip.into()).into()
+        } else {
+            ip
+        }
     }
     fn direction(self) -> u32 {
         u32::from(self.local > self.remote)
@@ -106,10 +122,16 @@ fn selector(source: Ipv4Addr, destination: Ipv4Addr, port: u16, inexact: bool) -
         body[..16].copy_from_slice(&address(destination));
         body[16..32].copy_from_slice(&address(source));
     }
-    body[32..34].copy_from_slice(&port.to_be_bytes());
-    body[34..36].copy_from_slice(&u16::MAX.to_be_bytes());
+    if port != 0 {
+        body[32..34].copy_from_slice(&port.to_be_bytes());
+        body[34..36].copy_from_slice(&u16::MAX.to_be_bytes());
+    }
     body[40..42].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
-    body[42..45].copy_from_slice(&[u8::from(!inexact) * 32, u8::from(!inexact) * 32, 17]);
+    body[42..45].copy_from_slice(&[
+        u8::from(!inexact) * 32,
+        u8::from(!inexact) * 32,
+        if port == 0 { 0 } else { 17 },
+    ]);
     body
 }
 fn lifetime() -> Vec<u8> {
@@ -134,13 +156,16 @@ fn state_message(edge: Edge, direction: u32, key: &[u8; 32], delete: bool) -> (u
     } else {
         (edge.local, edge.remote)
     };
+    let (source, destination) = (edge.endpoint(source), edge.endpoint(destination));
     let spi = edge.spi(direction);
     if delete {
         let mut body = address(destination);
         body.extend(spi.to_be_bytes());
         body.extend((libc::AF_INET as u16).to_ne_bytes());
         body.extend([50, 0]);
-        if !inbound {
+        if edge.inner() {
+            body.extend(attr(31, &XFRM_IF_ID.to_ne_bytes()));
+        } else if !inbound {
             body.extend(mark_attribute(edge.mark()));
         }
         return (17, REQUEST, body);
@@ -151,7 +176,7 @@ fn state_message(edge: Edge, direction: u32, key: &[u8; 32], delete: bool) -> (u
     body[96..160].copy_from_slice(&lifetime());
     body[208..212].copy_from_slice(&edge.mark().to_ne_bytes());
     body[212..214].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
-    body[214] = 0;
+    body[214] = u8::from(edge.inner());
     let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
     let derived = Sha256::digest(format!("{hex}{direction}").as_bytes());
     let derived_hex: String = derived.iter().map(|b| format!("{b:02x}")).collect();
@@ -168,11 +193,13 @@ fn state_message(edge: Edge, direction: u32, key: &[u8; 32], delete: bool) -> (u
     replay[..4].copy_from_slice(&words.to_ne_bytes());
     replay[20..24].copy_from_slice(&REPLAY_WINDOW.to_ne_bytes());
     body.extend(attr(23, &replay));
-    if inbound {
+    if edge.inner() {
+        body.extend(attr(31, &XFRM_IF_ID.to_ne_bytes()));
+    } else if inbound {
         body.extend(attr(29, &edge.mark().to_ne_bytes()));
         body.extend(attr(30, &u32::MAX.to_ne_bytes()));
     }
-    if !inbound {
+    if !edge.inner() && !inbound {
         body.extend(mark_attribute(edge.mark()));
     }
     (16, CREATE, body)
@@ -190,29 +217,47 @@ fn policy_mark(edge: Edge, inbound: bool) -> Vec<u8> {
 }
 
 fn policy_message(edge: Edge, inbound: bool, delete: bool) -> (u16, u16, Vec<u8>) {
+    policy_direction(edge, u8::from(!inbound), delete)
+}
+
+fn policy_direction(edge: Edge, direction: u8, delete: bool) -> (u16, u16, Vec<u8>) {
+    let inbound = direction != 1;
     let (source, destination) = if inbound {
         (edge.remote, edge.local)
     } else {
         (edge.local, edge.remote)
     };
-    let direction = u8::from(!inbound);
+    let attributes = if edge.inner() {
+        attr(31, &XFRM_IF_ID.to_ne_bytes())
+    } else {
+        policy_mark(edge, inbound)
+    };
     let mut body = selector(source, destination, edge.port, false);
     if delete {
-        body.extend(if inbound { 0 } else { edge.policy_index() }.to_ne_bytes());
+        body.extend(
+            if inbound || edge.inner() {
+                0
+            } else {
+                edge.policy_index()
+            }
+            .to_ne_bytes(),
+        );
         body.extend([direction, 0, 0, 0]);
-        body.extend(policy_mark(edge, inbound));
+        body.extend(attributes);
         return (20, REQUEST, body);
     }
     body.extend(lifetime());
     body.resize(168, 0);
-    if !inbound {
+    if !inbound && !edge.inner() {
         body[152..156].copy_from_slice(&edge.policy_priority().to_ne_bytes());
         body[156..160].copy_from_slice(&edge.policy_index().to_ne_bytes());
     }
     body[160] = direction;
     let mut template = identity(
-        destination,
-        if inbound {
+        edge.endpoint(destination),
+        if edge.inner() && inbound {
+            edge.spi(1 - edge.direction())
+        } else if inbound {
             0
         } else {
             edge.spi(edge.direction())
@@ -220,13 +265,20 @@ fn policy_message(edge: Edge, inbound: bool, delete: bool) -> (u16, u16, Vec<u8>
     );
     template.extend((libc::AF_INET as u16).to_ne_bytes());
     template.extend([0, 0]);
-    template.extend(address(source));
-    template.extend((if inbound { 0 } else { edge.mark() }).to_ne_bytes());
+    template.extend(address(edge.endpoint(source)));
+    template.extend(
+        (if inbound && !edge.inner() {
+            0
+        } else {
+            edge.mark()
+        })
+        .to_ne_bytes(),
+    );
     template.extend([0; 4]);
     template.extend([255; 12]);
-    template[48] = 0;
+    template[48] = u8::from(edge.inner());
     body.extend(attr(5, &template));
-    body.extend(policy_mark(edge, inbound));
+    body.extend(attributes);
     (19, CREATE, body)
 }
 
@@ -265,6 +317,21 @@ pub(super) fn mark(id: u32) -> u32 {
 }
 
 pub(crate) async fn diagnostic_snapshot(owner: u32) -> Result<XfrmSnapshot, String> {
+    let inner = INNER.lock().unwrap().get(&owner).cloned();
+    if let Some((edge, ns)) = inner {
+        return blocking(move || {
+            ns.request(|socket| {
+                parse_diagnostic_snapshot(
+                    &socket.dump(18, &[0; 24])?,
+                    &socket.dump(21, &[0; 64])?,
+                    edge,
+                    1,
+                )
+            })
+        })
+        .await
+        .map_err(|e| e.to_string());
+    }
     let (edge, owner_count) = {
         let edges = EDGES.lock().unwrap();
         let edge = edges
@@ -314,9 +381,15 @@ fn parse_diagnostic_snapshot(
         if protocol != 50 || reqid != edge.mark() {
             continue;
         }
-        if spi == outbound_spi && source == edge.local && destination == edge.remote {
+        if spi == outbound_spi
+            && source == edge.endpoint(edge.local)
+            && destination == edge.endpoint(edge.remote)
+        {
             outbound = Some(parse_state_snapshot(message, true)?);
-        } else if spi == inbound_spi && source == edge.remote && destination == edge.local {
+        } else if spi == inbound_spi
+            && source == edge.endpoint(edge.remote)
+            && destination == edge.endpoint(edge.local)
+        {
             inbound = Some(parse_state_snapshot(message, false)?);
         }
     }
@@ -355,9 +428,13 @@ fn policy_present(messages: &[Vec<u8>], edge: Edge, inbound: bool) -> io::Result
         }
         if message[..56] == expected_selector
             && message[160] == u8::from(!inbound)
-            && attrs(&message[168..])?
-                .iter()
-                .any(|(kind, value)| *kind == 21 && *value == expected_mark)
+            && attrs(&message[168..])?.iter().any(|(kind, value)| {
+                if edge.inner() {
+                    *kind == 31 && *value == XFRM_IF_ID.to_ne_bytes()
+                } else {
+                    *kind == 21 && *value == expected_mark
+                }
+            })
         {
             return Ok(true);
         }
@@ -564,7 +641,47 @@ async fn remove_unique(owner: u32, edge: Edge) -> io::Result<()> {
     }
 }
 
+fn inner_messages(edge: Edge, key: &[u8; 32], remove: bool) -> [(u16, u16, Vec<u8>); 5] {
+    [
+        state_message(edge, edge.direction(), key, remove),
+        state_message(edge, 1 - edge.direction(), key, remove),
+        policy_direction(edge, 1, remove),
+        policy_direction(edge, 0, remove),
+        policy_direction(edge, 2, remove),
+    ]
+}
+
+pub(super) async fn install_inner(
+    id: u32,
+    generation: u32,
+    ns: Arc<CryptoNamespace>,
+    endpoints: (Ipv4Addr, Ipv4Addr),
+    key: [u8; 32],
+) -> io::Result<()> {
+    let edge = Edge {
+        id,
+        generation,
+        local: endpoints.0,
+        remote: endpoints.1,
+        port: 0,
+    };
+    // The per-VNI lifecycle serializes this owner. Record it before the batch so the
+    // normal rollback can also retire a partially acknowledged installation.
+    INNER.lock().unwrap().insert(id, (edge, ns.clone()));
+    blocking(move || ns.request(|socket| batch(socket, &inner_messages(edge, &key, false), false)))
+        .await
+}
+
 pub(super) async fn remove(owner: u32) -> io::Result<()> {
+    let inner = INNER.lock().unwrap().get(&owner).cloned();
+    if let Some((edge, ns)) = inner {
+        blocking(move || {
+            ns.request(|socket| batch(socket, &inner_messages(edge, &[0; 32], true), true))
+        })
+        .await?;
+        INNER.lock().unwrap().remove(&owner);
+        return Ok(());
+    }
     let edge = EDGES.lock().unwrap().get(&owner).copied();
     let Some(edge) = edge else {
         return Ok(());

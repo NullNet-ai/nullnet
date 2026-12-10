@@ -247,23 +247,31 @@ async fn teardown_proxy_sessions(
         return;
     };
 
-    // Collect matching proxy clients with their service replica info
-    let proxy_teardowns: Vec<_> = reg
-        .all_clients_owned()
-        .into_iter()
-        .filter(|(c, _, rip, rd)| proxy_filter.matches(c, *rip, rd.as_deref()))
-        .map(|(c, ci, replica_ip, replica_docker)| {
-            (
-                c,
-                ci.client_ip(),
-                ci.net_id(),
-                ci.docker_container().cloned(),
-                replica_ip,
-                replica_docker,
-                ci.group_carrier().is_some(),
-            )
-        })
-        .collect();
+    let mut proxy_teardowns = Vec::new();
+    for replica in reg.replicas() {
+        let ip = replica.ip();
+        let docker = replica.docker_container();
+        let mut collect = |(client, info): (&Client, &super::clients::ClientInfo)| {
+            if !info.is_pending() && proxy_filter.matches(client, ip, docker) {
+                proxy_teardowns.push((
+                    client.clone(),
+                    info.client_ip(),
+                    info.net_id(),
+                    info.docker_container().cloned(),
+                    ip,
+                    docker.map(str::to_owned),
+                    info.group_carrier().is_some(),
+                ));
+            }
+        };
+        if let ProxyFilter::ByClient(client) = proxy_filter {
+            if let Some(entry) = replica.clients().get_key_value(client) {
+                collect(entry);
+            }
+        } else {
+            replica.clients().iter().for_each(collect);
+        }
+    }
 
     // Remove client entries first, then tear down proxy→service networks
     // only if no other client still shares the same net_id.

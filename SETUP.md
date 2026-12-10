@@ -318,11 +318,21 @@ backward-compatible stages.
   host-scoped controller first pauses dedicated setups, then additively admits one more probe per
   healthy window; renewed congestion immediately returns the rate to zero. Stable queues do not
   activate it, and only sustained successful probes under traffic remove the limit (idle time does
-  not count as recovery). Every client IP gets its own group, generation, encryption key, and
-  marked IPsec associations. A standard group seeds a VNI-filtered carrier; multiplexed groups are
-  assigned to the least-loaded live carrier, so both paths use the same dataplane and UDP 4791.
-  Packet metadata and endpoint maps preserve per-client isolation. Same-host groups use the same
-  isolation policy with direct eBPF redirection and no VXLAN hairpin.
+  not count as recovery). Every client IP gets its own group, generation, and encryption key.
+  Across hosts each group has its own IPsec associations. A standard group creates a VXLAN carrier,
+  and multiplexed groups reuse the least-loaded live carrier. When both agents support inner-address
+  IPsec and the iptables u32 matcher, multiplexed ingress carries ESP inside VXLAN on UDP 4791.
+  The underlay can see the VNI, generation tag and per-edge tunnel addresses. IPsec authenticates and
+  encrypts the original packet. Agents create the private XFRM routing namespace on demand and
+  release it after its final edge retires.
+  Older peers and standard groups use IPsec around the UDP 4791 carrier. On one host,
+  standard ingress creates a dedicated veth pair, MACsec endpoints and workload interfaces on
+  demand. Multiplexed ingress shares workload attachments and places up to 64 edges on each
+  underlying veth pair. Each pair has its own traffic-control receive block. Nullnet creates the pair
+  and its classifier holder on demand and removes both when their last edge retires.
+  Nullnet allocates shared traffic-control block IDs upwards from `0x4e700000` and skips IDs
+  present at agent startup. Use lower IDs for independently managed blocks created at runtime.
+  Each group accepts decrypted traffic only on its own MACsec interface.
 - `backends = ["peer-a", "peer-b"]` lists services this service may trigger. A peer with a nonzero
   `port` uses that port as its trigger; a declared portless peer remains saved but installs no
   trigger. A service may include itself; same-replica traffic remains a normal backend session.
@@ -497,9 +507,23 @@ backends. Applying updates only backend lists. Completed observations remain
 available; results cannot overwrite a configuration edited since activation.
 
 Backend and egress VXLAN edges create dedicated interfaces on UDP 47890.
-Encrypted ingress uses VNI-filtered group carriers on UDP 4791; each carrier can host multiple
-independently keyed client groups. Both ports are separate from Docker Swarm's UDP 4789. Egress
+Encrypted ingress uses VNI-filtered group carriers on UDP 4791. Each carrier can host multiple
+independently keyed client groups. Both ports are separate from Docker Swarm’s UDP 4789.
+Allow UDP 4791 between peers for ESP inside VXLAN. This mode requires a kernel with the
+XFRM receive fix for CVE-2026-72463 (Debian 13 package 6.12.113-1 or later). Egress
 policy rules use priorities 1000–1015 and protocol 242; reserve these for Nullnet.
+Gateway-local task interception requires the updated server and client, Docker cgroup v2,
+and the iptables cgroup path matcher. An older server keeps gateway-local egress on its
+original host-side forwarding path during a rolling upgrade. Task-side MACsec begins after
+both components are updated. Give each
+gateway-local task a separate network namespace. If multiple containers share one, Nullnet
+blocks external IPv4 TCP/UDP egress there and reports the conflict until ownership is unique.
+For a registered Docker task on the gateway node, encrypted IPv4 TCP/UDP egress uses a
+task-local OUTPUT hook. It holds the first external packet until the MACsec path is ready.
+Reserve queue 240, packet mark `0x4e6e0001`, conntrack mark bit `0x40000000`,
+routing table 51441 and chain `NN_TASK_EGRESS`
+inside those task namespaces. The hook remains while the task is registered. The route
+through the encrypted interface disappears when its egress network is retired.
 Reserve TC blocks 7801–7832 and interface names `nn-tc-0` through `nn-tc-15`
 for Nullnet's shared classifiers. These down dummy interfaces carry no traffic. Startup removes
 stale holders using their reserved name, group, and device type before rebuilding the classifiers.

@@ -11,6 +11,7 @@ tun-rs = { version = "2.8.18", features = ["async_tokio"] }
 etherparse = "0.21.0"
 clap = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["net", "sync", "rt-multi-thread", "macros", "io-util", "time", "fs", "process"] }
+serde_json.workspace = true
 serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }
 nullnet-liberror.workspace = true
 nullnet-grpc-lib.workspace = true

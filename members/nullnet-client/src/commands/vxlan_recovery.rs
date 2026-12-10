@@ -94,7 +94,7 @@ pub(super) fn owned_indices(links: &[LinkMessage]) -> HashSet<u32> {
                 || marked_endpoint(link)
                 || link.attributes.iter().any(|attribute| {
                     matches!(attribute, LinkAttribute::Group(group)
-                        if *group == super::policy::types::GROUP)
+                        if super::policy::owns_link_group(*group))
                 })
         })
         .map(|link| link.header.index)

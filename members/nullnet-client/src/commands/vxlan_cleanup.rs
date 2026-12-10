@@ -7,14 +7,61 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
 
 // A single worker owns this temporary group; only retiring links enter it.
-const RETIRING_GROUP: u32 = 0x4e40_0000;
+pub(super) const RETIRING_GROUP: u32 = 0x4e40_0000;
 const DELETE_BATCH: usize = 128;
 static ACTIVE_SETUPS: AtomicUsize = AtomicUsize::new(0);
+enum Retirement {
+    Endpoint {
+        _guard: Arc<OwnedMutexGuard<()>>,
+        cleanup: Option<super::endpoint_io::Cleanup>,
+    },
+    Policy(Vec<u32>),
+}
+
+#[derive(Eq, Hash, PartialEq)]
+enum RootLink {
+    Name(String),
+    Index(u32),
+}
+
+impl Retirement {
+    fn root_links(&self) -> Option<Vec<RootLink>> {
+        match self {
+            Self::Endpoint { cleanup, .. } => Some(
+                cleanup
+                    .as_ref()?
+                    .root_names
+                    .iter()
+                    .cloned()
+                    .map(RootLink::Name)
+                    .collect(),
+            ),
+            Self::Policy(indices) => Some(indices.iter().copied().map(RootLink::Index).collect()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum RetiringOwner {
+    Group(u32),
+    Carrier(u32),
+}
+
+impl RetiringOwner {
+    async fn delete(self, handle: &Handle) -> Result<(), String> {
+        match self {
+            Self::Group(group) => delete_group(handle, group).await,
+            Self::Carrier(index) => super::native_vxlan::remove_link(index)
+                .await
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
+
 type Request = (
-    u32,
-    Arc<OwnedMutexGuard<()>>,
+    RetiringOwner,
+    Retirement,
     oneshot::Sender<Result<(), String>>,
-    Option<super::endpoint_io::Cleanup>,
 );
 static CLEANUP: OnceLock<mpsc::Sender<Request>> = OnceLock::new();
 
@@ -45,11 +92,50 @@ pub(super) async fn remove_with_cleanup(
     guard: Arc<OwnedMutexGuard<()>>,
     cleanup: Option<super::endpoint_io::Cleanup>,
 ) -> Result<(), String> {
+    enqueue(
+        handle,
+        RetiringOwner::Group(group),
+        Retirement::Endpoint {
+            _guard: guard,
+            cleanup,
+        },
+    )
+    .await
+}
+
+pub(super) async fn remove_policy(
+    handle: &Handle,
+    group: u32,
+    indices: Vec<u32>,
+) -> Result<(), String> {
+    enqueue(
+        handle,
+        RetiringOwner::Group(group),
+        Retirement::Policy(indices),
+    )
+    .await
+}
+
+pub(super) async fn remove_carrier(handle: &Handle, index: u32) -> Result<(), String> {
+    enqueue(
+        handle,
+        RetiringOwner::Carrier(index),
+        Retirement::Policy(vec![index]),
+    )
+    .await
+}
+
+async fn enqueue(
+    handle: &Handle,
+    group: RetiringOwner,
+    retirement: Retirement,
+) -> Result<(), String> {
     let sender = CLEANUP.get_or_init(|| {
         let (sender, mut receiver) = mpsc::channel::<Request>(1024);
         let handle = handle.clone();
         tokio::spawn(async move {
             let mut batch = Vec::with_capacity(DELETE_BATCH);
+            let mut retry_retiring_group = false;
             while let Some(first) = receiver.recv().await {
                 batch.push(first);
                 while batch.len() < DELETE_BATCH {
@@ -62,26 +148,34 @@ pub(super) async fn remove_with_cleanup(
                 let mut flow_cleanups = Vec::with_capacity(batch.len());
                 let mut offset = 0;
                 while offset < batch.len() {
-                    // Keep RTNL deletion batches small while setup is active.
+                    // Policy-only retirements can share a larger unregister pass during setup.
                     let limit = if ACTIVE_SETUPS.load(Ordering::Relaxed) == 0 {
                         DELETE_BATCH
+                    } else if batch
+                        .iter()
+                        .all(|(_, retirement, _)| matches!(retirement, Retirement::Policy(_)))
+                    {
+                        64
                     } else {
                         16
                     };
                     let end = (offset + limit).min(batch.len());
                     let groups = batch[offset..end]
                         .iter()
-                        .map(|(group, _, _, _)| *group)
+                        .map(|(group, _, _)| *group)
                         .collect();
                     let names: Option<Vec<_>> = batch[offset..end]
                         .iter()
-                        .map(|(_, _, _, cleanup)| cleanup.as_ref().map(|c| c.root_names.clone()))
+                        .map(|(_, retirement, _)| retirement.root_links())
                         .collect();
                     let complete = names.is_some();
                     let names = names.map(|names| names.into_iter().flatten().collect());
                     let cleanups: Vec<_> = batch[offset..end]
                         .iter()
-                        .filter_map(|(_, _, _, c)| c.clone())
+                        .filter_map(|(_, retirement, _)| match retirement {
+                            Retirement::Endpoint { cleanup, .. } => cleanup.clone(),
+                            Retirement::Policy(_) => None,
+                        })
                         .collect();
                     if !cleanups.is_empty()
                         && let Err(error) = super::endpoint_io::retire_batch(
@@ -94,7 +188,15 @@ pub(super) async fn remove_with_cleanup(
                     {
                         result = Err(error.to_string());
                     }
-                    match remove_groups(&handle, groups, names, complete).await {
+                    let deletion = async {
+                        if retry_retiring_group {
+                            delete_group(&handle, RETIRING_GROUP).await?;
+                        }
+                        remove_groups(&handle, groups, names, complete).await
+                    }
+                    .await;
+                    retry_retiring_group = deletion.is_err();
+                    match deletion {
                         Ok(()) => {
                             for cleanup in &cleanups {
                                 if let Some(id) = cleanup.crypto_id
@@ -116,7 +218,7 @@ pub(super) async fn remove_with_cleanup(
                 {
                     result = Err(error.to_string());
                 }
-                for (_, _guard, response, _) in batch.drain(..) {
+                for (_, _retirement, response) in batch.drain(..) {
                     let _ = response.send(result.clone());
                 }
             }
@@ -125,7 +227,7 @@ pub(super) async fn remove_with_cleanup(
     });
     let (response, received) = oneshot::channel();
     sender
-        .send((group, guard, response, cleanup))
+        .send((group, retirement, response))
         .await
         .map_err(|e| e.to_string())?;
     received.await.map_err(|e| e.to_string())?
@@ -133,20 +235,23 @@ pub(super) async fn remove_with_cleanup(
 
 async fn remove_groups(
     handle: &Handle,
-    groups: HashSet<u32>,
-    names: Option<HashSet<String>>,
+    groups: HashSet<RetiringOwner>,
+    names: Option<HashSet<RootLink>>,
     complete: bool,
 ) -> Result<(), String> {
     if groups.len() == 1 {
-        return delete_group(handle, *groups.iter().next().unwrap()).await;
+        return groups.iter().next().unwrap().delete(handle).await;
     }
     let requests: Vec<_> = match names {
         Some(names) => names
             .into_iter()
             .map(|name| {
-                LinkUnspec::new_with_name(&name)
-                    .link_group(RETIRING_GROUP)
-                    .build()
+                match name {
+                    RootLink::Name(name) => LinkUnspec::new_with_name(&name),
+                    RootLink::Index(index) => LinkUnspec::new_with_index(index),
+                }
+                .link_group(RETIRING_GROUP)
+                .build()
             })
             .collect(),
         None => handle
@@ -158,8 +263,8 @@ async fn remove_groups(
             .map_err(|e| e.to_string())?
             .into_iter()
             .filter(|link| {
-                link.attributes.iter().any(
-                    |attr| matches!(attr, LinkAttribute::Group(group) if groups.contains(group)),
+                groups.contains(&RetiringOwner::Carrier(link.header.index)) || link.attributes.iter().any(
+                    |attr| matches!(attr, LinkAttribute::Group(group) if groups.contains(&RetiringOwner::Group(*group))),
                 )
             })
             .map(|link| {
@@ -184,7 +289,7 @@ async fn remove_groups(
             // Finish both assigned and unassigned groups on partial failure.
             let mut cleanup = delete_group(handle, RETIRING_GROUP).await;
             for group in &groups {
-                if let Err(error) = delete_group(handle, *group).await {
+                if let Err(error) = group.delete(handle).await {
                     cleanup = Err(error);
                 }
             }
@@ -194,7 +299,7 @@ async fn remove_groups(
     delete_group(handle, RETIRING_GROUP).await
 }
 
-async fn delete_group(handle: &Handle, group: u32) -> Result<(), String> {
+pub(super) async fn delete_group(handle: &Handle, group: u32) -> Result<(), String> {
     let mut request = handle.link().del(0);
     request
         .message_mut()
@@ -215,6 +320,12 @@ async fn delete_group(handle: &Handle, group: u32) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    impl From<&str> for RootLink {
+        fn from(name: &str) -> Self {
+            Self::Name(name.into())
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires root and an isolated root network namespace"]
     async fn named_batches_and_partial_discovery_preserve_foreign_devices() {
@@ -230,7 +341,7 @@ mod tests {
         }
         remove_groups(
             &handle,
-            HashSet::from([110, 111]),
+            HashSet::from([RetiringOwner::Group(110), RetiringOwner::Group(111)]),
             Some(HashSet::from(["nnct_a".into(), "nnct_b".into()])),
             true,
         )
@@ -250,7 +361,7 @@ mod tests {
         }
         remove_groups(
             &handle,
-            HashSet::from([110, 111]),
+            HashSet::from([RetiringOwner::Group(110), RetiringOwner::Group(111)]),
             Some(HashSet::from(["nnct_a".into(), "nnct_missing".into()])),
             false,
         )
@@ -328,7 +439,7 @@ mod tests {
         delete_group(&handle, 110).await.unwrap();
         remove_groups(
             &handle,
-            HashSet::from([110, 111]),
+            HashSet::from([RetiringOwner::Group(110), RetiringOwner::Group(111)]),
             Some(HashSet::from([
                 "nnct_left".into(),
                 "nnct_right".into(),

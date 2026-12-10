@@ -987,6 +987,14 @@ impl NullnetGrpcImpl {
         let (ingress_allow_tcp_ports, ingress_allow_udp_ports) =
             ingress_allow_ports(&guard, Some(sender_ip) == *PROXY_IP);
         Ok(Response::new(ServicesListResponse {
+            local_encrypted_egress_containers: if Some(sender_ip) == *PROXY_IP
+                && *ENCRYPTION_ENABLED
+                && *NET_TYPE == Net::Vxlan
+            {
+                live_containers.into_iter().collect()
+            } else {
+                Vec::new()
+            },
             service_triggers,
             ingress_allow_tcp_ports,
             ingress_allow_udp_ports,
@@ -2487,7 +2495,14 @@ async fn setup_edge(
         && client.is_proxy().is_some()
         && backend_entry_port.is_none()
         && !egress;
-    let group_transport = group.then(|| orchestrator.group_transport(net_id, reserved_carrier));
+    let group_transport = group.then(|| {
+        let mut transport = orchestrator.group_transport(net_id, reserved_carrier);
+        transport.inner_esp = policy
+            && client_ethernet != server_ethernet
+            && orchestrator.inner_esp_pair(client_ethernet, server_ethernet);
+        transport.dedicated_local = !policy && client_ethernet == server_ethernet;
+        transport
+    });
     let xfrm_transport =
         (!group && encrypted && *NET_TYPE == Net::Vxlan && client_ethernet != server_ethernet)
             .then(|| orchestrator.xfrm_transport(client_ethernet, server_ethernet));

@@ -167,6 +167,7 @@ pub(crate) struct EgressEdgeInfo {
 #[derive(Debug, Clone)]
 pub struct Orchestrator {
     clients: Arc<RwLock<HashMap<IpAddr, OutboundStream>>>,
+    inner_esp_clients: Arc<StdMutex<std::collections::HashSet<IpAddr>>>,
     /// Keeps replacement registration behind cleanup for the same node only.
     client_lifecycles: Arc<Mutex<HashMap<IpAddr, Arc<Mutex<()>>>>>,
     /// Live certificate streams own the ingress connection counts on their gRPC transport.
@@ -204,6 +205,7 @@ impl Orchestrator {
         let events = EventStore::new();
         Self {
             clients: Arc::new(RwLock::new(HashMap::new())),
+            inner_esp_clients: Default::default(),
             client_lifecycles: Arc::new(Mutex::new(HashMap::new())),
             proxies: Arc::new(RwLock::new(HashMap::new())),
             pending: Arc::new(Mutex::new(HashMap::new())),
@@ -238,7 +240,15 @@ impl Orchestrator {
             .send(Ok(self.policy_heartbeat()))
             .await
             .handle_err(location!())?;
-        self.replace_client(client_ip, outbound.clone()).await;
+        self.replace_client(
+            client_ip,
+            outbound.clone(),
+            request
+                .metadata()
+                .get("nullnet-inner-esp")
+                .is_some_and(|v| v.as_bytes() == b"1"),
+        )
+        .await;
         let closing_outbound = outbound.downgrade();
         self.policy_heartbeats(client_ip, outbound);
         if crate::routine_diagnostics() {
@@ -280,10 +290,17 @@ impl Orchestrator {
             .clone()
     }
 
-    async fn replace_client(&self, client_ip: IpAddr, outbound: OutboundStream) {
+    async fn replace_client(&self, client_ip: IpAddr, outbound: OutboundStream, inner_esp: bool) {
         let lifecycle = self.client_lifecycle(client_ip).await;
         let _guard = lifecycle.lock().await;
-        self.clients.write().await.insert(client_ip, outbound);
+        let mut clients = self.clients.write().await;
+        let mut capable = self.inner_esp_clients.lock().unwrap();
+        if inner_esp {
+            capable.insert(client_ip);
+        } else {
+            capable.remove(&client_ip);
+        }
+        clients.insert(client_ip, outbound);
     }
 
     #[cfg(test)]
@@ -313,6 +330,7 @@ impl Orchestrator {
             return;
         }
         clients.remove(&client_ip);
+        self.inner_esp_clients.lock().unwrap().remove(&client_ip);
         drop(clients);
 
         eprintln!("Control channel from '{client_ip}' closed");
@@ -1303,6 +1321,11 @@ impl Orchestrator {
             })
     }
 
+    pub(crate) fn inner_esp_pair(&self, a: IpAddr, b: IpAddr) -> bool {
+        let clients = self.inner_esp_clients.lock().unwrap();
+        clients.contains(&a) && clients.contains(&b)
+    }
+
     pub(crate) fn group_transport(&self, net_id: u32, carrier: Option<u64>) -> GroupTransport {
         let generation = self.policy_generation.fetch_add(1, Ordering::Relaxed);
         GroupTransport {
@@ -1311,6 +1334,8 @@ impl Orchestrator {
             peer_container: false,
             generation,
             carrier_id: carrier.unwrap_or(generation),
+            dedicated_local: false,
+            inner_esp: false,
         }
     }
 
@@ -1905,7 +1930,8 @@ mod control_channel_tests {
         .expect("close did not remove the old channel");
 
         let (replacement, _replacement_rx) = mpsc::channel(1);
-        let replacement_install = orchestrator.replace_client(client_ip, replacement.clone());
+        let replacement_install =
+            orchestrator.replace_client(client_ip, replacement.clone(), false);
         tokio::pin!(replacement_install);
         tokio::select! {
             biased;

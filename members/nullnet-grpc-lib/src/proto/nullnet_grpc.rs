@@ -78,6 +78,12 @@ pub struct GroupTransport {
     /// the least-loaded live carrier. Both endpoints receive the same identity.
     #[prost(uint64, tag = "5")]
     pub carrier_id: u64,
+    /// Standard same-host ingress owns its transport and workload links.
+    #[prost(bool, tag = "6")]
+    pub dedicated_local: bool,
+    /// Both control streams support ESP inside the group VXLAN.
+    #[prost(bool, tag = "7")]
+    pub inner_esp: bool,
 }
 /// Both endpoints are prepared; the initiator may release held packets.
 #[allow(clippy::all)]
@@ -215,6 +221,9 @@ pub struct VxlanSetup {
     /// `group_transport`; absent means legacy per-edge transport.
     #[prost(uint32, optional, tag = "18")]
     pub xfrm_transport_id: ::core::option::Option<u32>,
+    /// Gateway-local egress with task OUTPUT interception on this server revision.
+    #[prost(bool, tag = "19")]
+    pub task_egress: bool,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -298,6 +307,10 @@ pub struct ServicesListResponse {
     pub ingress_allow_tcp_ports: ::prost::alloc::vec::Vec<u32>,
     #[prost(uint32, repeated, tag = "3")]
     pub ingress_allow_udp_ports: ::prost::alloc::vec::Vec<u32>,
+    #[prost(string, repeated, tag = "4")]
+    pub local_encrypted_egress_containers: ::prost::alloc::vec::Vec<
+        ::prost::alloc::string::String,
+    >,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
