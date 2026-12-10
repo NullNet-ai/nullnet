@@ -75,10 +75,7 @@ fn ingress_words(tcp: &[u32], udp: &[u32]) -> Result<HashMap<u32, u64>, Error> {
 /// Identifies the edge a peer allowlist entry belongs to, so a teardown (which
 /// carries only the net id, not the remote IP) can decrement the right peer.
 #[derive(Hash, Eq, PartialEq, Clone, Copy)]
-pub enum NetId {
-    Vlan(u16),
-    Vxlan(u32),
-}
+pub struct NetId(pub u32);
 
 /// Live handle to the attached firewall. Holds the loaded `Ebpf` (dropping it
 /// detaches the program) and the peer/port allowlists shared with the control

@@ -1,7 +1,7 @@
 //! Permission-gated IPv4 forwarding over reusable group carriers.
 use aya_ebpf::{
     EbpfContext,
-    bindings::{__sk_buff, TC_ACT_OK, TC_ACT_SHOT, bpf_tunnel_key},
+    bindings::{__sk_buff, TC_ACT_SHOT, bpf_tunnel_key},
     helpers::{
         bpf_ktime_get_ns, bpf_redirect, bpf_skb_get_tunnel_key, bpf_skb_get_tunnel_opt,
         bpf_skb_set_tunnel_key, bpf_skb_set_tunnel_opt,
@@ -25,6 +25,16 @@ static POLICY_IN: HashMap<u32, Rule> = HashMap::with_max_entries(65536, 0);
 static POLICY_DEADLINE: Array<u64> = Array::with_max_entries(1, 0);
 #[map]
 static POLICY_FLOWS: LruHashMap<FlowKey, u64> = LruHashMap::with_max_entries(262144, 0);
+
+#[map]
+static STAGES: aya_ebpf::maps::ProgramArray = aya_ebpf::maps::ProgramArray::with_max_entries(3, 0);
+
+fn next(ctx: &TcContext, stage: u32) -> i32 {
+    unsafe {
+        STAGES.tail_call(ctx, stage);
+    }
+    TC_ACT_SHOT
+}
 
 fn alive() -> bool {
     POLICY_DEADLINE
@@ -94,11 +104,11 @@ fn flow(
 }
 
 #[classifier]
-pub fn nullnet_policy_out(ctx: TcContext) -> i32 {
-    outgoing(&ctx).unwrap_or(TC_ACT_SHOT)
+pub fn nullnet_policy_out(mut ctx: TcContext) -> i32 {
+    outgoing(&mut ctx).unwrap_or(TC_ACT_SHOT)
 }
 
-fn outgoing(ctx: &TcContext) -> Result<i32, i64> {
+fn outgoing(ctx: &mut TcContext) -> Result<i32, i64> {
     if !alive() {
         return Err(-1);
     }
@@ -119,22 +129,17 @@ fn outgoing(ctx: &TcContext) -> Result<i32, i64> {
         let id = rule.vni.to_be_bytes();
         let side = if rule.local > rule.peer { 1u8 } else { 2u8 };
         ctx.store(0, &[2u8, side, id[0], id[1], id[2], id[3]], 0)?;
-        // A host-owned dedicated MACsec link is already the transmit device.
-        if interface == rule.transport {
-            return Ok(TC_ACT_OK);
-        }
-        return Ok(unsafe { bpf_redirect(rule.transport, 0) } as i32);
+    } else {
+        send_vxlan(ctx, &rule)?;
     }
-
-    if rule.crypto_clear != 0 {
-        ctx.store(0, &types::CLEAR_MAC, 0)?;
-        ctx.set_mark(0);
-        return Ok(unsafe { bpf_redirect(rule.crypto_clear, 0) } as i32);
-    }
-    send_vxlan(ctx, &rule, rule.mark)
+    let id = types::wire_id(rule.generation, rule.peer);
+    ctx.cb_mut()[0] = id as u32;
+    ctx.cb_mut()[1] = (id >> 32) as u32;
+    ctx.cb_mut()[2] = rule.transport;
+    Ok(next(ctx, 0))
 }
 
-fn send_vxlan(ctx: &TcContext, rule: &Rule, mark: u32) -> Result<i32, i64> {
+fn send_vxlan(ctx: &TcContext, rule: &Rule) -> Result<(), i64> {
     let mut tunnel: bpf_tunnel_key = unsafe { zeroed() };
     tunnel.tunnel_id = rule.vni;
     tunnel.tunnel_ttl = 64;
@@ -148,8 +153,18 @@ fn send_vxlan(ctx: &TcContext, rule: &Rule, mark: u32) -> Result<i32, i64> {
     {
         return Err(-1);
     }
-    ctx.set_mark(mark);
-    Ok(unsafe { bpf_redirect(rule.transport, 0) } as i32)
+    ctx.set_mark(0);
+    Ok(())
+}
+
+#[classifier]
+pub fn policy_encrypt(ctx: TcContext) -> i32 {
+    let id = u64::from(ctx.cb()[0]) | (u64::from(ctx.cb()[1]) << 32);
+    let output = ctx.cb()[2];
+    if super::transform(&ctx, true, id).is_none() {
+        return TC_ACT_SHOT;
+    }
+    unsafe { bpf_redirect(output, 0) as i32 }
 }
 
 #[classifier]
@@ -161,41 +176,56 @@ fn incoming(ctx: &TcContext) -> Result<i32, i64> {
     if !alive() {
         return Err(-1);
     }
-    if ctx.load::<u8>(23)? == crate::PROTO_ESP {
-        return forward_esp(ctx);
+    let id = super::wire_id(ctx).ok_or(-1)?;
+    let rule = unsafe { POLICY_IN.get(&(0x0a00_0000 | (id as u32 & 0x00ff_ffff))) }
+        .copied()
+        .ok_or(-1)?;
+    if rule.enabled == 0
+        || types::wire_id(rule.generation, rule.local) != id
+        || unsafe { (*ctx.as_ptr().cast::<__sk_buff>()).ifindex } != rule.transport
+    {
+        return Err(-1);
     }
+    if rule.underlay_local != rule.underlay_remote {
+        check_tunnel(ctx, &rule)?;
+    }
+    Ok(next(ctx, 1))
+}
+
+#[classifier]
+pub fn policy_decrypt(mut ctx: TcContext) -> i32 {
+    let Some(id) = super::wire_id(&ctx) else {
+        return TC_ACT_SHOT;
+    };
+    if super::transform(&ctx, false, id).is_none() {
+        return TC_ACT_SHOT;
+    }
+    ctx.cb_mut()[0] = id as u32;
+    ctx.cb_mut()[1] = (id >> 32) as u32;
+    next(&ctx, 2)
+}
+
+#[classifier]
+pub fn policy_deliver(ctx: TcContext) -> i32 {
+    deliver(&ctx).unwrap_or(TC_ACT_SHOT)
+}
+
+fn deliver(ctx: &TcContext) -> Result<i32, i64> {
     let (len, proto) = header(ctx)?;
     let local = u32::from_be(ctx.load::<u32>(30)?);
     let rule = unsafe { POLICY_IN.get(&local) }.copied().ok_or(-1)?;
-    if u32::from_be(ctx.load::<u32>(26)?) != rule.peer {
+    let id = u64::from(ctx.cb()[0]) | (u64::from(ctx.cb()[1]) << 32);
+    if rule.enabled == 0
+        || types::wire_id(rule.generation, local) != id
+        || rule.transport != unsafe { (*ctx.as_ptr().cast::<__sk_buff>()).ifindex }
+        || u32::from_be(ctx.load::<u32>(26)?) != rule.peer
+    {
         return Err(-1);
-    }
-    if rule.underlay_local == rule.underlay_remote {
-        if rule.enabled == 0
-            || unsafe { (*ctx.as_ptr().cast::<__sk_buff>()).ifindex } != rule.transport
-        {
-            return Err(-1);
-        }
-    } else if rule.crypto_clear != 0 {
-        if rule.enabled == 0
-            || unsafe { (*ctx.as_ptr().cast::<__sk_buff>()).ifindex } != rule.crypto_clear
-        {
-            return Err(-1);
-        }
-    } else {
-        if unsafe { (*ctx.as_ptr().cast::<__sk_buff>()).mark } != rule.mark {
-            return Err(-1);
-        }
-        check_tunnel(ctx, &rule)?;
     }
     flow(ctx, &rule, rule.output, len, proto, true)?;
     translate(ctx, 30, rule.app_ip, len, proto)?;
     ctx.store(0, &rule.mac, 0)?;
     ctx.set_mark(0);
-    if rule.underlay_local == rule.underlay_remote && rule.output == rule.transport {
-        ctx.change_type(0)?; // PACKET_HOST for delivery on this MACsec link.
-        return Ok(TC_ACT_OK);
-    }
     Ok(unsafe { bpf_redirect(rule.output, 0) } as i32)
 }
 
@@ -216,58 +246,4 @@ fn check_tunnel(ctx: &TcContext, rule: &Rule) -> Result<(), i64> {
         return Err(-1);
     }
     Ok(())
-}
-
-fn esp_rule(endpoint: u32) -> Option<Rule> {
-    let vni = endpoint & types::ESP_VNI;
-    let offset = if endpoint & types::ESP_ROLE == 0 {
-        1
-    } else {
-        3
-    };
-    let container = 0x0a00_0000 | (vni << 3) | offset;
-    unsafe {
-        POLICY_IN
-            .get(&container)
-            .or_else(|| POLICY_IN.get(&(container + 1)))
-    }
-    .copied()
-}
-
-fn forward_esp(ctx: &TcContext) -> Result<i32, i64> {
-    if u16::from_be(ctx.load::<u16>(12)?) != 0x0800
-        || ctx.load::<u8>(14)? != 0x45
-        || u16::from_be(ctx.load::<u16>(20)?) & 0x3fff != 0
-    {
-        return Err(-1);
-    }
-    let source = u32::from_be(ctx.load::<u32>(26)?);
-    let destination = u32::from_be(ctx.load::<u32>(30)?);
-    let spi = u32::from_be(ctx.load::<u32>(34)?);
-    let index = unsafe { (*ctx.as_ptr().cast::<__sk_buff>()).ifindex };
-    let direction = u32::from(source > destination);
-    let expected_spi = |rule: &Rule| 0x4e00_0000 | ((rule.mark & 0x3f_ffff) << 1) | direction;
-    if let Some(rule) = esp_rule(source)
-        && rule.enabled != 0
-        && index == rule.crypto_cipher
-        && types::esp_endpoint(rule.local) == source
-        && types::esp_endpoint(rule.peer) == destination
-        && spi == expected_spi(&rule)
-    {
-        return send_vxlan(ctx, &rule, 0);
-    }
-    let rule = esp_rule(destination).ok_or(-1)?;
-    if rule.crypto_cipher == 0
-        || rule.enabled == 0
-        || index != rule.transport
-        || types::esp_endpoint(rule.local) != destination
-        || types::esp_endpoint(rule.peer) != source
-        || spi != expected_spi(&rule)
-    {
-        return Err(-1);
-    }
-    check_tunnel(ctx, &rule)?;
-    ctx.store(0, &types::CIPHER_MAC, 0)?;
-    ctx.set_mark(0);
-    Ok(unsafe { bpf_redirect(rule.crypto_cipher, 0) } as i32)
 }

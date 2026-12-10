@@ -224,52 +224,12 @@ impl ClientInfo {
         time_ms: u128,
         docker_container: Option<String>,
     ) -> Self {
-        Self::with_pool_generation(
-            client_ip,
-            client_net,
-            server_net,
-            net_id,
-            time_ms,
-            docker_container,
-            uuid::Uuid::new_v4().as_u128() as u64,
-        )
-    }
-
-    pub(crate) fn sharing_network(
-        client_ip: IpAddr,
-        client_net: Ipv4Addr,
-        server_net: Ipv4Addr,
-        net_id: u32,
-        time_ms: u128,
-        docker_container: Option<String>,
-        pool_generation: u64,
-    ) -> Self {
-        Self::with_pool_generation(
-            client_ip,
-            client_net,
-            server_net,
-            net_id,
-            time_ms,
-            docker_container,
-            pool_generation,
-        )
-    }
-
-    fn with_pool_generation(
-        client_ip: IpAddr,
-        client_net: Ipv4Addr,
-        server_net: Ipv4Addr,
-        net_id: u32,
-        time_ms: u128,
-        docker_container: Option<String>,
-        pool_generation: u64,
-    ) -> Self {
         Self {
             client_ip,
             client_net,
             server_net,
             net_id,
-            pool_generation,
+            pool_generation: uuid::Uuid::new_v4().as_u128() as u64,
             time_ms,
             active_holds: 0,
             open_connections: Vec::new(),
@@ -342,10 +302,6 @@ impl ClientInfo {
 
     pub(crate) fn net_id(&self) -> u32 {
         self.net_id
-    }
-
-    pub(crate) fn pool_generation(&self) -> u64 {
-        self.pool_generation
     }
 
     pub(crate) fn time_ms(&self) -> u128 {
@@ -455,23 +411,7 @@ mod tests {
 
     #[test]
     fn fresh_edges_get_distinct_pool_generations() {
-        assert_ne!(edge().pool_generation(), edge().pool_generation());
-    }
-
-    #[test]
-    fn clients_sharing_a_network_share_its_pool_generation() {
-        let original = edge();
-        let shared = ClientInfo::sharing_network(
-            original.client_ip(),
-            original.client_net(),
-            original.server_net(),
-            original.net_id(),
-            original.time_ms(),
-            None,
-            original.pool_generation(),
-        );
-
-        assert_eq!(original.pool_generation(), shared.pool_generation());
+        assert_ne!(edge().pool_generation, edge().pool_generation);
     }
 
     #[test]

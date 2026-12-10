@@ -1,14 +1,13 @@
 use crate::net_id_pool::DEFAULT_VXLAN_DSTPORT;
 use ipnetwork::Ipv4Network;
 use nullnet_grpc_lib::nullnet_grpc::{
-    GroupTransport, HostMapping, MsgId, Net, NetMessage, VlanSetup, VlanTeardown, VxlanSetup,
-    VxlanTeardown, net_message,
+    GroupTransport, HostMapping, MsgId, NetMessage, VxlanSetup, VxlanTeardown, net_message,
 };
 use nullnet_liberror::{ErrorHandler, Location, location};
 use std::net::{IpAddr, Ipv4Addr};
 
 /// Per-edge role for the egress forward-proxy feature. Only meaningful on the
-/// single edge of an egress edge (VXLAN only); ignored for VLAN.
+/// single edge of an egress edge.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum EgressRole {
     /// Not an egress edge (backend/proxy edges).
@@ -22,171 +21,35 @@ pub(crate) enum EgressRole {
     Intercept,
 }
 
-pub(crate) trait NetExt {
-    #[allow(clippy::too_many_arguments)]
-    fn setup(
-        self,
-        msg_id: String,
-        dest: IpAddr,
-        remote_server_name: Option<String>,
-        net_id: u32,
-        remote: IpAddr,
-        docker_containers: (Option<String>, Option<String>),
-        dnat_port: Option<u32>,
-        encryption_key: [u8; 32],
-        xfrm_transport_id: Option<u32>,
-        dstport: Option<u32>,
-        encrypted: bool,
-        egress: EgressRole,
-        group_transport: Option<GroupTransport>,
-    ) -> Option<(Ipv4Addr, NetMessage)>;
-
-    #[allow(clippy::too_many_arguments)]
-    fn teardown(
-        self,
-        net_id: u32,
-        side: &str,
-        docker_container: Option<String>,
-        local_ip: IpAddr,
-        remote_ip: IpAddr,
-        dstport: Option<u16>,
-        msg_id: String,
-        group: bool,
-    ) -> NetMessage;
-}
-
-impl NetExt for Net {
-    fn setup(
-        self,
-        msg_id: String,
-        dest: IpAddr,
-        remote_server_name: Option<String>,
-        net_id: u32,
-        remote: IpAddr,
-        docker_containers: (Option<String>, Option<String>),
-        dnat_port: Option<u32>,
-        encryption_key: [u8; 32],
-        xfrm_transport_id: Option<u32>,
-        dstport: Option<u32>,
-        encrypted: bool,
-        egress: EgressRole,
-        group_transport: Option<GroupTransport>,
-    ) -> Option<(Ipv4Addr, NetMessage)> {
-        match self {
-            Net::Vlan => vlan_setup(
-                msg_id,
-                dest,
-                remote_server_name,
-                net_id,
-                remote,
-                encryption_key,
-                encrypted,
-            ),
-            Net::Vxlan => vxlan_setup(
-                msg_id,
-                dest,
-                remote_server_name,
-                net_id,
-                remote,
-                docker_containers,
-                dnat_port,
-                encryption_key,
-                xfrm_transport_id,
-                dstport.unwrap_or(u32::from(DEFAULT_VXLAN_DSTPORT)),
-                encrypted,
-                egress,
-                group_transport,
-            ),
-        }
-    }
-
-    fn teardown(
-        self,
-        net_id: u32,
-        side: &str,
-        docker_container: Option<String>,
-        local_ip: IpAddr,
-        remote_ip: IpAddr,
-        dstport: Option<u16>,
-        msg_id: String,
-        group: bool,
-    ) -> NetMessage {
-        let msg_id = Some(MsgId { id: msg_id });
-        match self {
-            Net::Vlan => NetMessage {
-                message: Some(net_message::Message::VlanTeardown(VlanTeardown {
-                    vlan_id: net_id,
-                    msg_id,
-                })),
-            },
-            Net::Vxlan => NetMessage {
-                message: Some(net_message::Message::VxlanTeardown(VxlanTeardown {
-                    vxlan_id: net_id,
-                    ns_name: format!("ns_{net_id}_{side}"),
-                    br_name: format!("br_{net_id}_{side}"),
-                    docker_container,
-                    local_ip: local_ip.to_string(),
-                    remote_ip: remote_ip.to_string(),
-                    dstport: u32::from(dstport.unwrap_or(DEFAULT_VXLAN_DSTPORT)),
-                    msg_id,
-                    group,
-                })),
-            },
-        }
-    }
-}
-
-#[allow(clippy::unnecessary_wraps)]
-fn vlan_setup(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn teardown(
+    net_id: u32,
+    side: &str,
+    docker_container: Option<String>,
+    local_ip: IpAddr,
+    remote_ip: IpAddr,
+    dstport: Option<u16>,
     msg_id: String,
-    dest: IpAddr,
-    remote_server_name: Option<String>,
-    vlan_id: u32,
-    remote: IpAddr,
-    encryption_key: [u8; 32],
-    encrypted: bool,
-) -> Option<(Ipv4Addr, NetMessage)> {
-    // Map vlan_id to a /30 block within 10.0.0.0/8.
-    // Each ID gets 4 IPs (2 usable), with 2 IPs used for server/client veth.
-    let offset = vlan_id * 4;
-    let [_, a, b, c] = offset.to_be_bytes();
-
-    let server_veth = Ipv4Addr::new(10, a, b, c + 1);
-    let client_veth = Ipv4Addr::new(10, a, b, c + 2);
-
-    let (local_veth, remote_veth) = if remote_server_name.is_some() {
-        // this is for client
-        (client_veth, server_veth)
-    } else {
-        // this is for server
-        (server_veth, client_veth)
-    };
-
-    let host_mapping = remote_server_name.map(|name| HostMapping {
-        ip: server_veth.to_string(),
-        name,
-    });
-
-    Some((
-        local_veth,
-        NetMessage {
-            message: Some(net_message::Message::VlanSetup(VlanSetup {
-                msg_id: Some(MsgId { id: msg_id }),
-                vlan_id,
-                local_veth: local_veth.to_string(),
-                remote_veth: remote_veth.to_string(),
-                local_ip: dest.to_string(),
-                remote_ip: remote.to_string(),
-                host_mapping,
-                encryption_key: encryption_key.to_vec(),
-                encrypted,
-            })),
-        },
-    ))
+    group: bool,
+) -> NetMessage {
+    let msg_id = Some(MsgId { id: msg_id });
+    NetMessage {
+        message: Some(net_message::Message::VxlanTeardown(VxlanTeardown {
+            vxlan_id: net_id,
+            ns_name: format!("ns_{net_id}_{side}"),
+            br_name: format!("br_{net_id}_{side}"),
+            docker_container,
+            local_ip: local_ip.to_string(),
+            remote_ip: remote_ip.to_string(),
+            dstport: u32::from(dstport.unwrap_or(DEFAULT_VXLAN_DSTPORT)),
+            msg_id,
+            group,
+        })),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn vxlan_setup(
+pub(crate) fn vxlan_setup(
     msg_id: String,
     dest: IpAddr,
     remote_server_name: Option<String>,
@@ -195,9 +58,7 @@ fn vxlan_setup(
     docker_containers: (Option<String>, Option<String>),
     dnat_port: Option<u32>,
     encryption_key: [u8; 32],
-    xfrm_transport_id: Option<u32>,
     dstport: u32,
-    encrypted: bool,
     egress: EgressRole,
     group_transport: Option<GroupTransport>,
 ) -> Option<(Ipv4Addr, NetMessage)> {
@@ -277,14 +138,11 @@ fn vxlan_setup(
                 dnat_port,
                 encryption_key: encryption_key.to_vec(),
                 dstport,
-                task_egress: encrypted
-                    && dest == remote
+                task_egress: dest == remote
                     && (egress_steer.is_some() || egress_intercept.is_some()),
                 egress_steer,
                 egress_intercept,
-                encrypted,
                 group_transport,
-                xfrm_transport_id,
             })),
         },
     ))
@@ -300,31 +158,27 @@ mod tests {
         let other: IpAddr = Ipv4Addr::new(192, 0, 2, 1).into();
         for role in [EgressRole::None, EgressRole::Steer, EgressRole::Intercept] {
             for remote in [local, other] {
-                for encrypted in [true, false] {
-                    let (_, msg) = vxlan_setup(
-                        "test".into(),
-                        local,
-                        None,
-                        1,
-                        remote,
-                        (None, None),
-                        None,
-                        [0; 32],
-                        None,
-                        47890,
-                        encrypted,
-                        role,
-                        None,
-                    )
-                    .unwrap();
-                    let Some(net_message::Message::VxlanSetup(setup)) = msg.message else {
-                        panic!("expected VXLAN setup")
-                    };
-                    assert_eq!(
-                        setup.task_egress,
-                        remote == local && encrypted && role != EgressRole::None
-                    );
-                }
+                let (_, msg) = vxlan_setup(
+                    "test".into(),
+                    local,
+                    None,
+                    1,
+                    remote,
+                    (None, None),
+                    None,
+                    [0; 32],
+                    47890,
+                    role,
+                    None,
+                )
+                .unwrap();
+                let Some(net_message::Message::VxlanSetup(setup)) = msg.message else {
+                    panic!("expected VXLAN setup")
+                };
+                assert_eq!(
+                    setup.task_egress,
+                    remote == local && role != EgressRole::None
+                );
             }
         }
     }
@@ -332,30 +186,6 @@ mod tests {
     // Regression test for a bug where the client-side and server-side setup
     // calls returned the same address, making session client/server IPs
     // appear equal in the UI (Sessions/Topology pages).
-    #[test]
-    fn vlan_setup_client_and_server_addresses_differ() {
-        let dest = IpAddr::from(Ipv4Addr::new(1, 1, 1, 1));
-        let remote = IpAddr::from(Ipv4Addr::new(2, 2, 2, 2));
-        let key = [0u8; 32];
-
-        let (server_addr, _) =
-            vlan_setup("m1".to_string(), dest, None, 5, remote, key, false).unwrap();
-        let (client_addr, _) = vlan_setup(
-            "m2".to_string(),
-            dest,
-            Some("srv".to_string()),
-            5,
-            remote,
-            key,
-            false,
-        )
-        .unwrap();
-
-        assert_ne!(server_addr, client_addr);
-        assert_eq!(server_addr, Ipv4Addr::new(10, 0, 0, 21));
-        assert_eq!(client_addr, Ipv4Addr::new(10, 0, 0, 22));
-    }
-
     #[test]
     fn vxlan_setup_client_and_server_addresses_differ() {
         let dest = IpAddr::from(Ipv4Addr::new(1, 1, 1, 1));
@@ -371,9 +201,7 @@ mod tests {
             (None, None),
             None,
             key,
-            None,
             4789,
-            false,
             EgressRole::None,
             None,
         )
@@ -387,9 +215,7 @@ mod tests {
             (None, None),
             None,
             key,
-            None,
             4789,
-            false,
             EgressRole::None,
             None,
         )

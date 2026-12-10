@@ -26,7 +26,7 @@ configure_hotplug() {
 }
 
 apt-get update && \
-apt-get install -y iptables conntrack ipset openvswitch-switch unzip build-essential kmod procps udev && \
+apt-get install -y iptables conntrack ipset unzip build-essential kmod procps udev && \
 configure_conntrack && \
 configure_network_manager && \
 configure_hotplug && \

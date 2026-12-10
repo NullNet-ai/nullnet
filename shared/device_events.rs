@@ -1,4 +1,4 @@
-//! Reserved virtual-device names; Docker and legacy OVS VLAN ports are excluded.
+//! Reserved virtual-device names used by Nullnet.
 pub fn owned_name(name: &[u8], descendants: bool) -> bool {
     let end = name
         .iter()

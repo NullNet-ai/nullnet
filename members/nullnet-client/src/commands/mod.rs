@@ -1,105 +1,22 @@
-use ipnetwork::Ipv4Network;
-use netlink::NetLinkCommand;
 use nullnet_liberror::{Error, ErrorHandler, Location, location};
-use ovs::OvsCommand;
 use rtnetlink::{Handle, new_connection};
-use std::net::Ipv4Addr;
 
 pub(crate) mod dnat;
+pub(crate) mod edge_crypto;
 pub(crate) mod egress;
 mod endpoint_io;
 pub(crate) mod endpoint_namespace;
 mod endpoint_tc;
-pub(crate) mod inner_xfrm;
-pub(crate) mod native_macsec;
 mod native_netlink;
 mod native_vxlan;
-pub(crate) mod native_xfrm;
 mod netlink;
 pub(crate) mod nfqueue;
-mod ovs;
 pub(crate) mod policy;
 pub(crate) mod route_conflicts;
 pub(crate) mod vxlan;
 mod vxlan_cleanup;
 pub(crate) mod vxlan_environment;
 mod vxlan_recovery;
-
-pub(crate) async fn setup_br0(rtnetlink_handle: &RtNetLinkHandle) {
-    // create the bridge
-    OvsCommand::AddBridge.execute();
-
-    // set the bridge up and ovs-system up
-    rtnetlink_handle
-        .execute(NetLinkCommand::SetInterfaceUp("br0"))
-        .await;
-    rtnetlink_handle
-        .execute(NetLinkCommand::SetInterfaceUp("ovs-system"))
-        .await;
-
-    // delete existing OpenFlow rules
-    OvsCommand::DeleteFlows.execute();
-
-    // add our TAP to the bridge as a trunk port first, so the flow rules
-    // below can reference it by name
-    OvsCommand::AddTrunkPort.execute();
-
-    // Safe fallback (same as OVS's original single default rule) for
-    // anything not covered by a more specific rule — mainly the brief
-    // window between an access port being created and its own redirect
-    // rule (installed in `configure_access_port`) landing.
-    OvsCommand::AddDefaultFlow.execute();
-
-    // Traffic arriving from the trunk (i.e. already decrypted by
-    // nullnet-client's userspace forwarder) is delivered by normal
-    // VLAN-aware switching.
-    OvsCommand::AddTrunkDeliveryFlow.execute();
-}
-
-pub(crate) async fn configure_access_port(
-    rtnetlink_handle: &RtNetLinkHandle,
-    vlan_id: u16,
-    net: Ipv4Network,
-) {
-    let veth_name = format!("veth-{vlan_id}");
-    let veth_peer_name = format!("{veth_name}p");
-
-    // create the veth pair, set it up, and assign the IP address to the veth interface
-    rtnetlink_handle
-        .execute(NetLinkCommand::HandleVethPairCreation(
-            net,
-            &veth_name,
-            &veth_peer_name,
-        ))
-        .await;
-
-    // add the peer interface to the bridge as an access port
-    OvsCommand::AddAccessPort(&veth_peer_name, vlan_id).execute();
-
-    // Redirect this port's traffic to the trunk instead of letting OVS
-    // switch it directly to another local access port — and re-add the
-    // 802.1Q tag that gets stripped along the way, since the raw `output`
-    // action used to reach the trunk doesn't do that automatically the way
-    // `actions=normal` would.
-    OvsCommand::AddAccessRedirectFlow(&veth_peer_name, vlan_id).execute();
-}
-
-pub(crate) async fn remove_vlan(rtnetlink_handle: &RtNetLinkHandle, vlan_id: u16) {
-    // remove this port's redirect flow before the port itself disappears,
-    // so no stale rule is left behind that could later match a different,
-    // unrelated port reusing the same OVS port number
-    let veth_peer_name = format!("veth-{vlan_id}p");
-    OvsCommand::DeleteAccessRedirectFlow(&veth_peer_name).execute();
-
-    // delete the veth pair
-    rtnetlink_handle
-        .execute(NetLinkCommand::DeleteVeth(vlan_id))
-        .await;
-}
-
-pub(crate) async fn find_ethernet_ip(rtnetlink_handle: &RtNetLinkHandle) -> Option<Ipv4Addr> {
-    netlink::find_ethernet_ip(&rtnetlink_handle.handle).await
-}
 
 pub(crate) async fn conflicting_cidrs(
     rtnetlink_handle: &RtNetLinkHandle,
@@ -175,10 +92,6 @@ impl RtNetLinkHandle {
             handle: rtnetlink_handle,
         })
     }
-
-    async fn execute(&self, command: NetLinkCommand<'_>) {
-        command.execute(self).await;
-    }
 }
 
 /// Returns the MSS-clamp install error, if there was one. It can't be reported
@@ -199,13 +112,7 @@ pub(crate) async fn cleanup_network(
         .await
         .handle_err(location!())?;
     vxlan_cleanup_namespaces().await?;
-    vlan_cleanup_network(rtnetlink_handle).await;
-    // State a killed process never got to tear down, and that no `VxlanTeardown`
-    // will ever arrive for: the in-memory maps pairing each resource with its
-    // tunnel died with it. Strictly after the link teardown above — dropping an
-    // XFRM policy while its VXLAN is still up would briefly let that tunnel's
-    // packets onto the wire unencrypted.
-    native_xfrm::purge().await.handle_err(location!())?;
+    netlink::delete_all_veths(&rtnetlink_handle.handle).await;
     endpoint_tc::initialize().await.handle_err(location!())?;
     purge_stale_xfrm();
     crate::host_mappings::purge_stale_mappings();
@@ -214,29 +121,51 @@ pub(crate) async fn cleanup_network(
     Ok(mss_error)
 }
 
-// Preserve routed overlay traffic without changing the host's FORWARD policy.
+fn ensure_iptables_rule(table: &str, rule: &[&str]) -> std::io::Result<()> {
+    let run = |operation| {
+        std::process::Command::new("iptables")
+            .args(["-w", "-t", table, operation])
+            .args(rule)
+            .output()
+    };
+    if run("-C")?.status.success() {
+        return Ok(());
+    }
+    let installed = run("-I")?;
+    if installed.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            String::from_utf8_lossy(&installed.stderr).into_owned(),
+        ))
+    }
+}
+
 fn install_overlay_forwarding() -> std::io::Result<()> {
-    for group in ["0x4e000000/0xffc00000", "0x4e700000/0xffffffff"] {
+    const DEDICATED: &str = "0x4e000000/0xffc00000";
+    // Docker can forward a partially checksummed packet into a dedicated edge.
+    // Complete it while its transport header is still plaintext.
+    ensure_iptables_rule(
+        "mangle",
+        &[
+            "POSTROUTING",
+            "-m",
+            "devgroup",
+            "--dst-group",
+            DEDICATED,
+            "-j",
+            "CHECKSUM",
+            "--checksum-fill",
+        ],
+    )?;
+    for group in [DEDICATED, "0x4e700000/0xffffffff"] {
         for direction in ["--src-group", "--dst-group"] {
-            let rule = [
-                "FORWARD", "-m", "devgroup", direction, group, "-j", "ACCEPT",
-            ];
-            let check = std::process::Command::new("iptables")
-                .args(["-w", "-C"])
-                .args(rule)
-                .output()?;
-            if check.status.success() {
-                continue;
-            }
-            let installed = std::process::Command::new("iptables")
-                .args(["-w", "-I"])
-                .args(rule)
-                .output()?;
-            if !installed.status.success() {
-                return Err(std::io::Error::other(
-                    String::from_utf8_lossy(&installed.stderr).into_owned(),
-                ));
-            }
+            ensure_iptables_rule(
+                "filter",
+                &[
+                    "FORWARD", "-m", "devgroup", direction, group, "-j", "ACCEPT",
+                ],
+            )?;
         }
     }
     Ok(())
@@ -644,17 +573,6 @@ fn owned_vxlan_link(name: &str) -> bool {
         }
     }
     false
-}
-
-/// Cleanup existing veth and VLANs
-async fn vlan_cleanup_network(rtnetlink_handle: &RtNetLinkHandle) {
-    // clean up existing veth interfaces
-    rtnetlink_handle
-        .execute(NetLinkCommand::DeleteAllVeths)
-        .await;
-
-    // delete existing bridge if any
-    OvsCommand::DeleteBridge.execute();
 }
 
 #[cfg(test)]

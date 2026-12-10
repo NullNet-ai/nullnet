@@ -400,7 +400,7 @@ impl ProxyHttp for NullnetProxy {
         println!("upstream: {}\n", upstream.address);
         #[cfg(debug_assertions)]
         println!(
-            "TOTAL VLANS SETUP TIME: {} ms\n",
+            "TOTAL VXLAN EDGES SETUP TIME: {} ms\n",
             init_t.elapsed().as_millis()
         );
         Ok(Box::new(pooled_http_peer(upstream)))

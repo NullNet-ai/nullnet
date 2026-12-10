@@ -3,10 +3,10 @@ syntax = "proto3";
 package nullnet_grpc;
 
 service NullnetGrpc {
-  // TAP-based clients APIs --------------------------------------------------------------------------------------------
+  // VXLAN clients APIs --------------------------------------------------------------------------------------------
 
   // Network type declaration
-  rpc NetworkType(Empty) returns (NetType);
+  rpc GetFirewallPolicy(Empty) returns (FirewallPolicy);
 
   // Host report — the client sends its raw local observations (running
   // containers + listening processes); the server joins them against the
@@ -95,10 +95,10 @@ service NullnetGrpc {
   rpc WatchHttpRoutes(Empty) returns (stream HttpRouteBundle);
 }
 
-// TAP-based clients ---------------------------------------------------------------------------------------------------
+// VXLAN clients ---------------------------------------------------------------------------------------------------
 
-message NetType {
-   Net net = 1;
+message FirewallPolicy {
+   reserved 1;
    // Host-NIC eBPF firewall policy, decided globally by the server (single point
    // of decision) and applied by the client at startup. Ports are u16 on the
    // wire's uint32. `egress_gateway` is derived server-side: true iff the caller
@@ -111,16 +111,9 @@ message NetType {
    bool egress_gateway = 6;
 }
 
-enum Net {
-  VXLAN = 0;
-  VLAN = 1;
-}
-
 message NetMessage {
+  reserved 1, 2;
   oneof message {
-    // VLAN setup and teardown
-    VlanSetup vlan_setup = 1;
-    VlanTeardown vlan_teardown = 2;
     // VXLAN setup and teardown
     VxlanSetup vxlan_setup = 3;
     VxlanTeardown vxlan_teardown = 4;
@@ -139,9 +132,8 @@ message PolicyHeartbeat {
 }
 
 message GroupTransport {
-  // Per-group XFRM identity and AES-256 key. Different active groups use
-  // different identities and keys even when they share a carrier VXLAN.
-  uint32 id = 1;
+  reserved 1;
+  // Fresh master key for the two directional packet keys.
   bytes encryption_key = 2;
   bool peer_container = 3;
   uint64 generation = 4;
@@ -150,8 +142,7 @@ message GroupTransport {
   uint64 carrier_id = 5;
   // Standard same-host ingress owns its transport and workload links.
   bool dedicated_local = 6;
-  // Both control streams support ESP inside the group VXLAN.
-  bool inner_esp = 7;
+  reserved 7;
 }
 
 // Both endpoints are prepared; the initiator may release held packets.
@@ -180,34 +171,6 @@ message ContainerResume {
   string docker_container = 2;
 }
 
-message VlanSetup {
-  MsgId msg_id = 1;
-  uint32 vlan_id = 2;
-  string local_veth = 3;
-  string remote_veth = 4;
-  string local_ip = 5;
-  string remote_ip = 6;
-  optional HostMapping host_mapping = 7;
-  // Per-tunnel AES-256 key (32 raw bytes), generated once by the server and
-  // sent identically to both endpoints. Used to encrypt/decrypt traffic in
-  // the client's userspace VLAN forwarder (see forward/send.rs, forward/receive.rs).
-  // Meaningless (placeholder zero bytes) when `encrypted` is false.
-  bytes encryption_key = 8;
-  // Whether this tunnel is encrypted, mirroring the server's ENCRYPTION_ENABLED
-  // env var at the time this edge was set up. When false, the client skips
-  // `encryption_key` entirely and forwards this VLAN's traffic in the clear.
-  bool encrypted = 9;
-}
-
-message VlanTeardown {
-  uint32 vlan_id = 1;
-  // Acked once the teardown has actually run, so the server can hold the net id
-  // out of the pool until this edge is really gone. Optional: a client that
-  // predates this field simply never acks, and the server frees on its grace
-  // timer instead.
-  optional MsgId msg_id = 2;
-}
-
 message VxlanSetup {
   MsgId msg_id = 1;
   uint32 vxlan_id = 2;
@@ -234,20 +197,13 @@ message VxlanSetup {
   // AES-256 key sent identically to both endpoints. Group ingress carries its
   // independently keyed transport in `group_transport`; other VXLAN edges
   // use this field directly.
-  // Meaningless (placeholder zero bytes) when `encrypted` is false.
   bytes encryption_key = 14;
   // VXLAN UDP destination port (replaces the IANA-standard 4789 default).
   // XFRM policies select by outer host pair, destination port, and mark.
   uint32 dstport = 15;
-  // Whether this tunnel is encrypted, mirroring the server's ENCRYPTION_ENABLED
-  // env var at the time this edge was set up. When false, the client skips
-  // `encryption_key` and sets up a bare vxlan/veth link with no XFRM
-  // SA/policy or MACsec (see nullnet-client's commands/vxlan.rs).
-  bool encrypted = 16;
+  reserved 16;
   GroupTransport group_transport = 17;
-  // Shared dedicated cross-host XFRM carrier. Group ingress uses
-  // `group_transport`; absent means legacy per-edge transport.
-  optional uint32 xfrm_transport_id = 18;
+  reserved 18;
   // Gateway-local egress with task OUTPUT interception on this server revision.
   bool task_egress = 19;
 }
@@ -547,12 +503,11 @@ message Empty { }
 
 // Agent event report — sent from nullnet-client or nullnet-proxy to the server.
 message AgentEvent {
+  reserved 2, 4, 26;
   oneof event {
     // Client error events
     AgentVxlanSetupFailed       vxlan_setup_failed       = 1;
-    AgentVlanSetupFailed        vlan_setup_failed        = 2;
     AgentVxlanTeardownFailed    vxlan_teardown_failed    = 3;
-    AgentVlanTeardownFailed     vlan_teardown_failed     = 4;
     AgentDnatInstallFailed      dnat_install_failed      = 5;
     AgentDnatRemovalFailed      dnat_removal_failed      = 6;
     AgentHostMappingFailed      host_mapping_failed      = 7;
@@ -575,7 +530,6 @@ message AgentEvent {
     AgentConntrackSubscribeFailed conntrack_subscribe_failed = 24;
     // Client info events
     AgentVxlanSetupCompleted      vxlan_setup_completed      = 25;
-    AgentVlanSetupCompleted       vlan_setup_completed       = 26;
     AgentControlChannelEstablished control_channel_established = 27;
     AgentServicesListUpdated      services_list_updated      = 28;
     // Proxy error events
@@ -596,9 +550,7 @@ message AgentEvent {
 }
 
 message AgentVxlanSetupFailed       { uint32 vxlan_id = 1; string ns_name = 2; int32 error_code = 3; optional string detail = 4; }
-message AgentVlanSetupFailed        { uint32 vlan_id = 1; string local_veth = 2; string error_reason = 3; }
 message AgentVxlanTeardownFailed    { uint32 vxlan_id = 1; string ns_name = 2; int32 error_code = 3; }
-message AgentVlanTeardownFailed     { uint32 vlan_id = 1; string error_reason = 2; }
 message AgentDnatInstallFailed      { uint32 port = 1; string overlay_ip = 2; }
 message AgentDnatRemovalFailed      { uint32 port = 1; string overlay_ip = 2; }
 message AgentHostMappingFailed      { string hostname = 1; string ip = 2; optional string docker_container = 3; }
@@ -620,7 +572,6 @@ message AgentMssClampInstallFailed  { string error_message = 1; }
 message AgentEgressPolicyCheckFailed { string docker_container = 1; string dst_ip = 2; string error_message = 3; }
 message AgentConntrackFlushFailed   { string ip = 1; string error_message = 2; }
 message AgentVxlanSetupCompleted    { uint32 vxlan_id = 1; string ns_name = 2; }
-message AgentVlanSetupCompleted     { uint32 vlan_id = 1; }
 message AgentControlChannelEstablished {}
 message AgentServicesListUpdated    { uint32 num_services = 1; }
 message AgentUpstreamLookupFailed   { string service_name = 1; string client_ip = 2; string error_message = 3; }

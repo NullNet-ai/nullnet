@@ -229,6 +229,7 @@ impl BridgeIpCache {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn ips(&self) -> Vec<Ipv4Addr> {
         self.inner.read().unwrap().docker.keys().copied().collect()
     }

@@ -701,30 +701,6 @@ fn remove_iptables_rule(args: &[&str]) -> bool {
 
 const LOCAL_FORWARD_COMMENT: &str = "nullnet-local-egress-";
 
-/// Same-host egress needs one NAT pass, scoped to the initiator's address.
-pub(crate) fn install_local_forward(net_id: u32, container_ips: &[Ipv4Addr]) -> bool {
-    if !remove_local_forwards(Some(net_id)) {
-        return false;
-    }
-    let mut rules: ForwardRules = container_ips
-        .iter()
-        .flat_map(|ip| forward_rules(None, &ip.to_string()))
-        .collect();
-    for (_, rule) in &mut rules {
-        rule.extend([
-            "-m".into(),
-            "comment".into(),
-            "--comment".into(),
-            format!("{LOCAL_FORWARD_COMMENT}{net_id}"),
-        ]);
-    }
-    if !apply_forward_rules(&rules, "-A") {
-        remove_local_forwards(Some(net_id));
-        return false;
-    }
-    true
-}
-
 /// Discover exact installed rules so cleanup also survives a NIC change/restart.
 pub(crate) fn remove_local_forwards(net_id: Option<u32>) -> bool {
     remove_forward_rules(|output| parse_local_forward_rules(output, net_id))

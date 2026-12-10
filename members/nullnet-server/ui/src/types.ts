@@ -188,7 +188,6 @@ export type EventJson =
   | WithSeverity & { type: 'node_disconnected'; ip: string; unavailable_services?: string[] }
   | WithSeverity & { type: 'service_registered'; name: string; stack: string }
   | WithSeverity & { type: 'service_unregistered'; name: string; stack: string }
-  | WithSeverity & { type: 'service_declaration_skipped'; node: string; service: string; reason: string }
   | WithSeverity & { type: 'setup_started'; net_id: number; service: string; client_ip: string }
   | WithSeverity & { type: 'setup_ack'; net_id: number; service: string; latency_ms: number }
   | WithSeverity & { type: 'edge_setup_unconfirmed'; net_id: number; service: string }
@@ -232,9 +231,7 @@ export type EventJson =
   | WithSeverity & { type: 'port_mapping_conflict'; stack_a: string; service_a: string; stack_b: string; service_b: string; protocol: string; listen_port: number }
   // Client error events
   | WithSeverity & { type: 'vxlan_setup_failed'; vxlan_id: number; ns_name: string; error_code: number; detail?: string }
-  | WithSeverity & { type: 'vlan_setup_failed'; vlan_id: number; local_veth: string; error_reason: string }
   | WithSeverity & { type: 'vxlan_teardown_failed'; vxlan_id: number; ns_name: string; error_code: number }
-  | WithSeverity & { type: 'vlan_teardown_failed'; vlan_id: number; error_reason: string }
   | WithSeverity & { type: 'dnat_install_failed'; port: number; overlay_ip: string }
   | WithSeverity & { type: 'dnat_removal_failed'; port: number; overlay_ip: string }
   | WithSeverity & { type: 'host_mapping_failed'; hostname: string; ip: string; docker_container?: string }
@@ -260,7 +257,6 @@ export type EventJson =
   | WithSeverity & { type: 'conntrack_flush_failed'; ip: string; error_message: string }
   // Client info events
   | WithSeverity & { type: 'vxlan_setup_completed'; vxlan_id: number; ns_name: string }
-  | WithSeverity & { type: 'vlan_setup_completed'; vlan_id: number }
   | WithSeverity & { type: 'control_channel_established' }
   | WithSeverity & { type: 'services_list_updated'; num_services: number }
   // Proxy error events

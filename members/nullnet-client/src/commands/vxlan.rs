@@ -7,7 +7,7 @@ use crate::nfqueue::BridgeIpCache;
 use ipnetwork::Ipv4Network;
 use nullnet_liberror::{Error, ErrorHandler, Location, location};
 use rtnetlink::packet_route::link::{InfoData, InfoVeth};
-use rtnetlink::{Handle, LinkUnspec, LinkVeth, LinkVxlan};
+use rtnetlink::{Handle, LinkDummy, LinkUnspec, LinkVeth, LinkVxlan};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
@@ -20,14 +20,12 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 /// how the 1080-byte ceiling was measured against this underlay.
 const OVERLAY_MTU: u32 = 1080;
 
-/// MACsec adds up to 32 bytes of overhead (SecTAG + ICV for GCM-AES-256); the
-/// underlying veth gets the extra room so the macsec interface on top of it
-/// can still carry a full `OVERLAY_MTU`-sized frame.
-const MACSEC_VETH_MTU: u32 = OVERLAY_MTU + 32;
+// Outer Ethernet header, authenticated generation and sequence, and AEAD tag.
+const CARRIER_MTU: u32 = OVERLAY_MTU + 46;
 
 // Reserved link groups batch one tunnel side's deletion in a single RTNL
 // operation. Net ids use 21 bits; the low bit distinguishes the two sides.
-fn link_group(vxlan_id: u32, client_side: bool) -> u32 {
+pub(super) fn link_group(vxlan_id: u32, client_side: bool) -> u32 {
     0x4e00_0000 | (vxlan_id << 1) | u32::from(client_side)
 }
 
@@ -44,7 +42,6 @@ fn peer_addresses(params: &VxlanSetupParams) -> [Ipv4Addr; 2] {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct VxlanSetupParams {
     pub(crate) vxlan_id: u32,
-    pub(crate) xfrm_transport_id: u32,
     pub(crate) ns_name: String,
     pub(crate) ns_net: Ipv4Network,
     pub(crate) br_name: String,
@@ -53,7 +50,6 @@ pub(crate) struct VxlanSetupParams {
     pub(crate) remote_ip: Ipv4Addr,
     pub(crate) key_hex: String,
     pub(crate) dstport: u16,
-    pub(crate) encrypted: bool,
     pub(crate) docker_container: Option<String>,
 }
 
@@ -68,7 +64,7 @@ struct EndpointNames {
     transport_s: String,
     transport_c: String,
     vxlan: String,
-    macsec: String,
+    delivery: String,
 }
 
 impl EndpointNames {
@@ -78,7 +74,7 @@ impl EndpointNames {
             transport_s: format!("veth-{id}-s"),
             transport_c: format!("veth-{id}-c"),
             vxlan: format!("nnv_{id}_{side}"),
-            macsec: format!("macsec-{id}{side}"),
+            delivery: format!("nnv_d{id}{side}"),
         }
     }
 }
@@ -94,6 +90,7 @@ static ENDPOINTS: LazyLock<StdMutex<HashMap<String, Arc<Endpoint>>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 struct Endpoint {
+    crypto: super::edge_crypto::Binding,
     params: VxlanSetupParams,
     namespace: Option<Arc<super::endpoint_namespace::EndpointNamespace>>,
     gateway: u32,
@@ -112,7 +109,7 @@ pub(crate) struct TransportEndpointSnapshot {
     pub(crate) side: &'static str,
     pub(crate) forwarding: Result<super::endpoint_namespace::LinkSnapshot, String>,
     pub(crate) transport: Option<Result<super::endpoint_namespace::LinkSnapshot, String>>,
-    pub(crate) macsec: Option<Result<super::native_macsec::MacsecSnapshot, String>>,
+    pub(crate) sequences: Result<(u64, u64), String>,
 }
 
 #[derive(Clone, Debug)]
@@ -120,7 +117,6 @@ pub(crate) struct EdgeTransportSnapshot {
     pub(crate) placement: &'static str,
     pub(crate) endpoints: Vec<TransportEndpointSnapshot>,
     pub(crate) underlay: Option<Result<super::endpoint_namespace::PathSnapshot, String>>,
-    pub(crate) xfrm: Option<Result<super::native_xfrm::XfrmSnapshot, String>>,
 }
 
 async fn lock(id: u32) -> OwnedMutexGuard<()> {
@@ -175,6 +171,10 @@ async fn create_endpoint(
         .handle_err(location!())?
         .header
         .index;
+        namespace
+            .software_checksums(&inner_name)
+            .await
+            .handle_err(location!())?;
         let inner = get_link_by_name(&namespace.handle, &inner_name)
             .await
             .map_err(|e| format!("look up endpoint peer · {}", e.to_str()))
@@ -185,17 +185,17 @@ async fn create_endpoint(
     } else {
         (None, None)
     };
-    let (transport, forwarding) = if params.local_ip == params.remote_ip {
+    let transport = if params.local_ip == params.remote_ip {
         let result = handle
             .link()
             .add(
                 LinkVeth::new(&names.transport_s, &names.transport_c)
-                    .mtu(MACSEC_VETH_MTU)
+                    .mtu(CARRIER_MTU)
                     .address(veth_mac(params.vxlan_id, 1))
                     .link_group(link_group(params.vxlan_id, false))
                     .set_info_data(InfoData::Veth(InfoVeth::Peer(
                         LinkUnspec::new_with_name(&names.transport_c)
-                            .mtu(MACSEC_VETH_MTU)
+                            .mtu(CARRIER_MTU)
                             .address(veth_mac(params.vxlan_id, 2))
                             .link_group(link_group(params.vxlan_id, true))
                             .build(),
@@ -222,31 +222,17 @@ async fn create_endpoint(
         } else {
             &names.transport_s
         };
-        let transport = get_link_by_name(handle, name)
+        get_link_by_name(handle, name)
             .await
             .map_err(|e| format!("look up transport link · {}", e.to_str()))
             .handle_err(location!())?
             .header
-            .index;
-        let forwarding = if params.encrypted {
-            super::native_macsec::prepare(
-                names.macsec.clone(),
-                transport,
-                veth_mac(params.vxlan_id, if client { 1 } else { 2 }),
-                group,
-            )
-            .await
-            .map_err(|e| format!("prepare MACsec link · {e}"))
-            .handle_err(location!())?
-        } else {
-            transport
-        };
-        (transport, forwarding)
+            .index
     } else {
-        let transport = add_link_echo(
+        add_link_echo(
             handle,
             LinkVxlan::new(&names.vxlan, params.vxlan_id)
-                .mtu(OVERLAY_MTU)
+                .mtu(CARRIER_MTU)
                 .link_group(group)
                 .local(params.local_ip)
                 .remote(params.remote_ip)
@@ -257,28 +243,29 @@ async fn create_endpoint(
         .map_err(|e| format!("create VXLAN link · {e}"))
         .handle_err(location!())?
         .header
-        .index;
-        (transport, transport)
+        .index
     };
-    let mut forwarding_name = if params.local_ip == params.remote_ip {
-        if params.encrypted {
-            names.macsec.clone()
-        } else if client {
-            names.transport_c.clone()
-        } else {
-            names.transport_s.clone()
-        }
-    } else {
+    let forwarding = add_link_echo(
+        handle,
+        LinkDummy::new(&names.delivery)
+            .link_group(group)
+            .mtu(OVERLAY_MTU)
+            .arp(true)
+            .address(veth_mac(params.vxlan_id, if client { 2 } else { 1 }))
+            .build(),
+    )
+    .await
+    .map_err(|e| format!("create authenticated delivery interface · {e}"))
+    .handle_err(location!())?
+    .header
+    .index;
+    let mut forwarding_name = names.delivery.clone();
+    let transport_name = if params.local_ip != params.remote_ip {
         names.vxlan.clone()
-    };
-    let mut transport_name = if params.local_ip == params.remote_ip {
-        if client {
-            names.transport_c.clone()
-        } else {
-            names.transport_s.clone()
-        }
+    } else if client {
+        names.transport_c.clone()
     } else {
-        names.vxlan.clone()
+        names.transport_s.clone()
     };
     let gateway = outer.unwrap_or(forwarding);
     if outer.is_none() {
@@ -294,20 +281,26 @@ async fn create_endpoint(
             .map_err(|e| format!("rename forwarding link · {e}"))
             .handle_err(location!())?;
         forwarding_name = params.br_name.clone();
-        if forwarding == transport {
-            transport_name = params.br_name.clone();
-        }
     }
-    let encrypted = params.encrypted && params.local_ip != params.remote_ip;
-    let classifier = super::endpoint_tc::install(
-        forwarding,
-        outer,
-        params.br_net.ip(),
-        encrypted.then_some(params.xfrm_transport_id),
-    )
+    let id = params.vxlan_id;
+    let host_output = outer.is_none().then(|| forwarding_name.clone());
+    let master = decode_key(&params.key_hex)?;
+    let crypto = super::native_netlink::blocking(move || {
+        if let Some(name) = host_output {
+            super::endpoint_namespace::software_checksums(
+                &super::endpoint_namespace::config_socket()?,
+                &name,
+            )?;
+        }
+        super::edge_crypto::install(id, client, &master, transport, forwarding)
+    })
     .await
-    .map_err(|e| format!("install endpoint classifier · {e}"))
     .handle_err(location!())?;
+    let classifier =
+        super::endpoint_tc::install(forwarding, outer, params.br_net.ip(), Some(transport))
+            .await
+            .map_err(|e| format!("install endpoint classifier · {e}"))
+            .handle_err(location!())?;
     let target = namespace.clone();
     let io = super::native_netlink::blocking(move || {
         let mut root = EndpointIo::open(None)?;
@@ -344,6 +337,7 @@ async fn create_endpoint(
         client_side: client,
     });
     Ok(Endpoint {
+        crypto,
         params,
         namespace,
         gateway,
@@ -389,7 +383,7 @@ pub(crate) async fn setup(
             .unwrap()
             .insert(params.ns_name.clone(), endpoint.clone());
         let activation = async {
-            activate(endpoint.clone(), &params).await?;
+            activate(endpoint.clone()).await?;
             synchronize(vec![endpoint.clone()])
                 .await
                 .map_err(|e| format!("synchronize endpoint · {}", e.to_str()))
@@ -421,35 +415,7 @@ pub(crate) async fn setup(
     .handle_err(location!())?
 }
 
-async fn activate(endpoint: Arc<Endpoint>, params: &VxlanSetupParams) -> Result<(), Error> {
-    if params.encrypted {
-        let key = decode_key(&params.key_hex)?;
-        if params.local_ip == params.remote_ip {
-            super::native_macsec::associations(
-                endpoint.forwarding,
-                veth_mac(
-                    params.vxlan_id,
-                    if params.br_name.ends_with("_c") { 1 } else { 2 },
-                ),
-                key,
-            )
-            .await
-            .map_err(|e| format!("install MACsec associations · {e}"))
-            .handle_err(location!())?;
-        } else {
-            super::native_xfrm::install_port(
-                params.vxlan_id,
-                params.xfrm_transport_id,
-                0,
-                (params.local_ip, params.remote_ip),
-                key,
-                params.dstport,
-            )
-            .await
-            .map_err(|e| format!("install IPsec transport · {e}"))
-            .handle_err(location!())?;
-        }
-    }
+async fn activate(endpoint: Arc<Endpoint>) -> Result<(), Error> {
     super::native_netlink::blocking(move || {
         let (root, target) = &mut *endpoint.io.lock().unwrap();
         let p = &endpoint.params;
@@ -523,10 +489,10 @@ pub(crate) async fn diagnostic_snapshot(
                         "server"
                     },
                     endpoint.params.local_ip == endpoint.params.remote_ip,
-                    endpoint.params.encrypted,
                     endpoint.forwarding,
                     endpoint.transport,
                     endpoint.params.remote_ip,
+                    endpoint.crypto.sequences(),
                 )
             })
             .collect()
@@ -536,39 +502,18 @@ pub(crate) async fn diagnostic_snapshot(
     } else {
         "cross_host"
     };
-    let macsec_indices: Vec<_> = endpoints
-        .iter()
-        .filter_map(|endpoint| (endpoint.1 && endpoint.2).then_some(endpoint.3))
-        .collect();
     let cross_host = endpoints
         .iter()
         .find(|endpoint| !endpoint.1)
-        .map(|endpoint| (endpoint.2, endpoint.5));
-    let (macsec, underlay, xfrm) = tokio::join!(
-        async {
-            if macsec_indices.is_empty() {
-                Ok(HashMap::new())
-            } else {
-                super::native_macsec::snapshots(macsec_indices).await
-            }
-        },
-        async {
-            match cross_host {
-                Some((_, remote)) => {
-                    Some(super::endpoint_namespace::path_snapshot(&rtnetlink.handle, remote).await)
-                }
-                None => None,
-            }
-        },
-        async {
-            match cross_host {
-                Some((true, _)) => Some(super::native_xfrm::diagnostic_snapshot(id).await),
-                _ => None,
-            }
+        .map(|endpoint| endpoint.4);
+    let underlay = match cross_host {
+        Some(remote) => {
+            Some(super::endpoint_namespace::path_snapshot(&rtnetlink.handle, remote).await)
         }
-    );
+        None => None,
+    };
     let mut snapshots = Vec::with_capacity(endpoints.len());
-    for (side, same_host, encrypted, forwarding, transport, _) in endpoints {
+    for (side, _, forwarding, transport, _, sequences) in endpoints {
         let forwarding_snapshot =
             super::endpoint_namespace::link_snapshot(&rtnetlink.handle, forwarding).await;
         let transport_snapshot = if transport == forwarding {
@@ -576,25 +521,17 @@ pub(crate) async fn diagnostic_snapshot(
         } else {
             Some(super::endpoint_namespace::link_snapshot(&rtnetlink.handle, transport).await)
         };
-        let macsec_snapshot = (same_host && encrypted).then(|| match &macsec {
-            Ok(snapshots) => snapshots
-                .get(&forwarding)
-                .cloned()
-                .ok_or_else(|| format!("MACsec index {forwarding} missing")),
-            Err(error) => Err(error.to_string()),
-        });
         snapshots.push(TransportEndpointSnapshot {
             side,
             forwarding: forwarding_snapshot,
             transport: transport_snapshot,
-            macsec: macsec_snapshot,
+            sequences,
         });
     }
     EdgeTransportSnapshot {
         placement,
         endpoints: snapshots,
         underlay,
-        xfrm,
     }
 }
 
@@ -675,9 +612,6 @@ pub(crate) async fn teardown(
             )
             .await
             .handle_err(location!())?;
-            super::native_xfrm::remove(id)
-                .await
-                .handle_err(location!())?;
             retirement.handle_err(location!())?;
         }
         cache.remove_overlay(&ns_name);
@@ -714,8 +648,6 @@ async fn destroy_endpoint(
             namespace: endpoint.namespace.clone(),
             root_ips: [endpoint.params.ns_net.ip(), endpoint.params.br_net.ip()],
             container_ip: endpoint.params.ns_net.ip(),
-            crypto_id: (endpoint.params.local_ip != endpoint.params.remote_ip)
-                .then_some(endpoint.params.vxlan_id),
         }),
     )
     .await
@@ -873,7 +805,6 @@ mod endpoint_packet_tests {
         let cache = BridgeIpCache::new();
         let params = VxlanSetupParams {
             vxlan_id: 1959100,
-            xfrm_transport_id: 1959100,
             ns_name: "ns_1959100_s".into(),
             ns_net: Ipv4Network::new("10.250.11.1".parse().unwrap(), 29).unwrap(),
             br_name: "br_1959100_s".into(),
@@ -882,7 +813,6 @@ mod endpoint_packet_tests {
             remote_ip: "192.0.2.1".parse().unwrap(),
             key_hex: "42".repeat(32),
             dstport: crate::DEFAULT_VXLAN_DSTPORT,
-            encrypted: true,
             docker_container: None,
         };
         setup(&root, &params, &cache).await.unwrap();
@@ -978,7 +908,6 @@ mod endpoint_packet_tests {
             cache.test_namespace(name.clone(), namespace);
             endpoints.push(VxlanSetupParams {
                 vxlan_id: id,
-                xfrm_transport_id: id,
                 ns_name: name.clone(),
                 ns_net: Ipv4Network::new(Ipv4Addr::new(10, 251, subnet, offset), 29).unwrap(),
                 br_name: format!("br_{id}_{side}"),
@@ -987,7 +916,6 @@ mod endpoint_packet_tests {
                 remote_ip,
                 key_hex: key.repeat(32),
                 dstport: port,
-                encrypted: true,
                 docker_container: Some(name),
             });
         }
@@ -1056,10 +984,7 @@ mod endpoint_packet_tests {
     async fn fresh_endpoints_deliver_packets_and_release_owned_resources() {
         let handle = RtNetLinkHandle::new().unwrap();
         let cache = BridgeIpCache::new();
-        for (case, (encrypted, host_side)) in [(false, false), (true, false), (true, true)]
-            .into_iter()
-            .enumerate()
-        {
+        for (case, host_side) in [false, true].into_iter().enumerate() {
             let id = 1_959_100 + case as u32;
             let mut endpoints = Vec::new();
             for (side, host, endpoint_offset, gateway_offset) in
@@ -1074,7 +999,6 @@ mod endpoint_packet_tests {
                 }
                 let params = VxlanSetupParams {
                     vxlan_id: id,
-                    xfrm_transport_id: id,
                     ns_name: name.clone(),
                     ns_net: Ipv4Network::new(
                         Ipv4Addr::new(10, 250, case as u8, endpoint_offset),
@@ -1091,7 +1015,6 @@ mod endpoint_packet_tests {
                     remote_ip: Ipv4Addr::new(192, 0, 2, 1),
                     key_hex: "42".repeat(32),
                     dstport: 4790,
-                    encrypted,
                     docker_container: (!host).then_some(name),
                 };
                 setup(&handle, &params, &cache).await.unwrap();
@@ -1120,9 +1043,9 @@ mod endpoint_packet_tests {
                 .unwrap();
             assert!(
                 status.success(),
-                "packet delivery failed for encrypted={encrypted}, host_side={host_side}"
+                "packet delivery failed for host_side={host_side}"
             );
-            if case == 1 {
+            if !host_side {
                 let source = &endpoints[0].ns_name;
                 let destination = endpoints[1].ns_net.ip().to_string();
                 for args in [

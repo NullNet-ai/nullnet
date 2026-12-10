@@ -1,5 +1,3 @@
-#[cfg(any(debug_assertions, test))]
-use crate::env::NET_TYPE;
 use crate::orchestrator::EgressEdgeInfo;
 #[cfg(any(debug_assertions, test))]
 use crate::services::clients::ClientInfo;
@@ -173,13 +171,12 @@ impl ClientInfo {
         let server_br = self.server_net();
         let net_id = self.net_id();
         let time_ms = self.time_ms();
-        let net_type_str = NET_TYPE.as_str_name();
         if show_ends {
             format!(
-                "[label=\"{net_type_str} {net_id} [{time_ms}ms]\", taillabel=\"{client_br}\", headlabel=\"{server_br}\"]"
+                "[label=\"VXLAN {net_id} [{time_ms}ms]\", taillabel=\"{client_br}\", headlabel=\"{server_br}\"]"
             )
         } else {
-            format!("[label=\"{net_type_str} {net_id} [{time_ms}ms]\"]")
+            format!("[label=\"VXLAN {net_id} [{time_ms}ms]\"]")
         }
     }
 }

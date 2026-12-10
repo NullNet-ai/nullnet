@@ -6,8 +6,8 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+hmac = "0.13"
 sha2 = "0.11.0"
-tun-rs = { version = "2.8.18", features = ["async_tokio"] }
 etherparse = "0.21.0"
 clap = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["net", "sync", "rt-multi-thread", "macros", "io-util", "time", "fs", "process"] }
@@ -21,6 +21,5 @@ rtnetlink = "0.24.0"
 netlink-sys = { version = "0.9.0", features = ["tokio_socket"] }
 futures.workspace = true
 nfq = "0.2"
-aes-gcm.workspace = true
 aya = "0.16"
 libc = "0.2"

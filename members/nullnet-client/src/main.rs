@@ -12,17 +12,11 @@ macro_rules! routine_log {
 }
 
 use crate::cli::Args;
-use crate::commands::{
-    RtNetLinkHandle, cleanup_network, conflicting_cidrs, firewall_interfaces, setup_br0,
-};
+use crate::commands::{RtNetLinkHandle, cleanup_network, conflicting_cidrs, firewall_interfaces};
 use crate::control_channel::control_channel;
 use crate::env::{CONTROL_SERVICE_ADDR, CONTROL_SERVICE_CA_CERT, CONTROL_SERVICE_PORT};
-use crate::forward::receive::receive;
-use crate::forward::send::send;
 use crate::host_mappings::HostMappingsState;
-use crate::local_endpoints::LocalEndpoints;
 use crate::nfqueue::{TriggerMap, TriggerOwner};
-use crate::peers::peer::Peers;
 use crate::triggers::TriggersState;
 use clap::Parser;
 use nullnet_grpc_lib::NullnetGrpcInterface;
@@ -30,7 +24,7 @@ use nullnet_grpc_lib::NullnetGrpcInterface;
 use nullnet_grpc_lib::nullnet_grpc::AgentServicesListUpdated;
 use nullnet_grpc_lib::nullnet_grpc::{
     AgentEvent, AgentFirewallRulesLoadFailed, AgentMssClampInstallFailed,
-    AgentServicesListUpdateFailed, Container, Listener, Net, NetType, ServiceReport,
+    AgentServicesListUpdateFailed, Container, FirewallPolicy, Listener, ServiceReport,
     agent_event::Event as AgentEventKind,
 };
 use nullnet_liberror::{Error, ErrorHandler, Location, location};
@@ -39,15 +33,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{panic, process};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::{Notify, RwLock};
-use tun_rs::{DeviceBuilder, Layer};
 
 mod cli;
 mod commands;
 mod conntrack;
 mod control_channel;
-mod crypto;
 mod device_events;
 mod docker;
 mod ebpf;
@@ -55,19 +47,63 @@ mod edge_diagnostics;
 mod egress_policy;
 mod egress_state;
 mod env;
-mod forward;
 mod host_mappings;
-mod local_endpoints;
 mod nfqueue;
-mod peers;
 mod triggers;
 
-pub const FORWARD_PORT: u16 = 9999;
-pub const TAP_NAME: &str = "nullnet0";
 /// Shared VXLAN dstport for a tunnel that doesn't need a dedicated one — must
 /// match nullnet-server's `DEFAULT_VXLAN_DSTPORT` (net_id_pool.rs) and the
 /// eBPF firewall's `VXLAN_PORT` constant (ebpf/src/main.rs).
 pub const DEFAULT_VXLAN_DSTPORT: u16 = 47890;
+
+fn load_edge_crypto() -> Result<aya::Ebpf, String> {
+    let mut object = aya::Ebpf::load(aya::include_bytes_aligned!(concat!(
+        env!("NULLNET_BIN_PATH"),
+        "-edge-crypto"
+    )))
+    .map_err(|error| format!("creating crypto maps: {error:?}"))?;
+    for name in [
+        "edge_seal",
+        "edge_open",
+        "nullnet_policy_out",
+        "nullnet_policy_in",
+        "policy_encrypt",
+        "policy_decrypt",
+        "policy_deliver",
+    ] {
+        let program: &mut aya::programs::SchedClassifier = object
+            .program_mut(name)
+            .ok_or_else(|| format!("embedded object is missing {name}"))?
+            .try_into()
+            .map_err(|error| format!("{name}: {error:?}"))?;
+        program
+            .load()
+            .map_err(|error| format!("loading {name}: {error:?}"))?;
+    }
+    for (index, name) in ["policy_encrypt", "policy_decrypt", "policy_deliver"]
+        .into_iter()
+        .enumerate()
+    {
+        let program: &aya::programs::SchedClassifier = object
+            .program(name)
+            .ok_or(name)?
+            .try_into()
+            .map_err(|e| format!("{e:?}"))?;
+        let fd = program
+            .fd()
+            .map_err(|e| e.to_string())?
+            .try_clone()
+            .map_err(|e| e.to_string())?;
+        let mut stages = aya::maps::ProgramArray::try_from(
+            object.map_mut("STAGES").ok_or("missing policy stages")?,
+        )
+        .map_err(|e| e.to_string())?;
+        stages
+            .set(index as u32, &fd, 0)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(object)
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
@@ -90,10 +126,13 @@ async fn main() -> Result<(), Error> {
 
     // read CLI arguments
     let Args {
-        num_tasks,
         device_event_bypass_only,
         ..
     } = Args::parse();
+    if let Err(error) = commands::edge_crypto::initialize() {
+        eprintln!("Fatal: mandatory eBPF edge encryption could not be loaded: {error}");
+        process::exit(1);
+    }
     let bypass_status = device_events::start().await;
     if device_event_bypass_only {
         println!(
@@ -107,6 +146,10 @@ async fn main() -> Result<(), Error> {
     let rtnetlink_handle = RtNetLinkHandle::new()?;
 
     let grpc_server = grpc_init().await?;
+    let firewall_policy = grpc_server
+        .get_firewall_policy()
+        .await
+        .handle_err(location!())?;
     let mss_error = match cleanup_network(&rtnetlink_handle).await {
         Ok(error) => error,
         Err(error) => {
@@ -122,10 +165,6 @@ async fn main() -> Result<(), Error> {
             return Err(error);
         }
     };
-
-    // maps of all the peers
-    let peers = Arc::new(RwLock::new(Peers::default()));
-    let peers_2 = peers.clone();
 
     let grpc_server2 = grpc_server.clone();
     let grpc_server3 = grpc_server.clone();
@@ -147,26 +186,17 @@ async fn main() -> Result<(), Error> {
         });
     }
 
-    let net_type = grpc_server.network_type().await.handle_err(location!())?;
+    commands::vxlan_environment::start(grpc_server.clone())
+        .await
+        .handle_err(location!())?;
 
-    if net_type.net() == Net::Vlan {
-        setup_tap(num_tasks, peers, &rtnetlink_handle).await?;
-        setup_br0(&rtnetlink_handle).await;
-    }
-
-    if net_type.net() == Net::Vxlan {
-        commands::vxlan_environment::start(grpc_server.clone())
-            .await
-            .handle_err(location!())?;
-    }
-
-    print_info(net_type.net());
+    print_info();
 
     // bring up the host-NIC eBPF default-deny firewall. Must happen before the
     // control channel learns peers so its add()/remove() land in the PEERS map.
     // Held alive for the whole run (drop = detach). Fails closed: any error
     // aborts startup rather than running unprotected.
-    let ebpf_firewall = match setup_ebpf_firewall(&rtnetlink_handle, &net_type).await {
+    let ebpf_firewall = match setup_ebpf_firewall(&rtnetlink_handle, &firewall_policy).await {
         Ok(fw) => {
             routine_log!("eBPF host firewall enabled (strict nullnet-only)");
             fw
@@ -233,7 +263,6 @@ async fn main() -> Result<(), Error> {
     tokio::spawn(async move {
         if let Err(e) = control_channel(
             grpc_server2,
-            peers_2,
             rtnetlink_handle,
             triggers_state_cc,
             host_mappings_state,
@@ -303,10 +332,10 @@ async fn main() -> Result<(), Error> {
 }
 
 /// Prints useful info about the local environment and the created interface.
-fn print_info(net: Net) {
+fn print_info() {
     routine_log!("\n{}", "=".repeat(40));
     routine_log!("Nullnet is up and running!");
-    routine_log!("Network type: {net:?}");
+    routine_log!("Transport: VXLAN");
     routine_log!("{}\n", "=".repeat(40));
 }
 
@@ -315,7 +344,7 @@ fn print_info(net: Net) {
 /// than running unprotected.
 async fn setup_ebpf_firewall(
     rtnetlink_handle: &RtNetLinkHandle,
-    net_type: &NetType,
+    firewall_policy: &FirewallPolicy,
 ) -> Result<ebpf::Firewall, Error> {
     let server_ip = resolve_server_ip()
         .ok_or("could not resolve CONTROL_SERVICE_ADDR to an IPv4 address")
@@ -331,7 +360,7 @@ async fn setup_ebpf_firewall(
     let interfaces = firewall_interfaces(rtnetlink_handle).await?;
 
     // Firewall policy is decided globally by the server and delivered in the
-    // NetworkType response (fetched before this runs). Ports arrive as u16-in-u32;
+    // GetFirewallPolicy response (fetched before this runs). Ports arrive as u16-in-u32;
     // skip any out-of-range value rather than silently truncating it to a port.
     let to_u16 = |ports: &[u32]| {
         ports
@@ -342,11 +371,11 @@ async fn setup_ebpf_firewall(
     let cfg = ebpf::FirewallConfig {
         server_ip,
         control_port: *CONTROL_SERVICE_PORT,
-        egress_gateway: net_type.egress_gateway,
-        ingress_tcp: to_u16(&net_type.ingress_allow_tcp_ports),
-        ingress_udp: to_u16(&net_type.ingress_allow_udp_ports),
-        egress_tcp: to_u16(&net_type.egress_allow_tcp_ports),
-        egress_udp: to_u16(&net_type.egress_allow_udp_ports),
+        egress_gateway: firewall_policy.egress_gateway,
+        ingress_tcp: to_u16(&firewall_policy.ingress_allow_tcp_ports),
+        ingress_udp: to_u16(&firewall_policy.ingress_allow_udp_ports),
+        egress_tcp: to_u16(&firewall_policy.egress_allow_tcp_ports),
+        egress_udp: to_u16(&firewall_policy.egress_allow_udp_ports),
     };
     if cfg.egress_gateway {
         routine_log!(
@@ -727,50 +756,6 @@ fn parse_container_report(output: &str) -> Vec<Container> {
             })
         })
         .collect()
-}
-
-async fn setup_tap(
-    num_tasks: u8,
-    peers: Arc<RwLock<Peers>>,
-    rtnetlink_handle: &RtNetLinkHandle,
-) -> Result<(), Error> {
-    // set up the local environment
-    let endpoints = LocalEndpoints::setup(rtnetlink_handle).await?;
-    let forward_socket = endpoints.forward_socket.clone();
-
-    // create the asynchronous TAP device, and split it into reader & writer halves
-    let device = DeviceBuilder::new()
-        .name(TAP_NAME)
-        .layer(Layer::L2)
-        // TODO: MTU? GSO?
-        // .mtu(mtu)
-        .build_async()
-        .handle_err(location!())?;
-
-    let reader_shared = Arc::new(device);
-    let writer_shared = reader_shared.clone();
-
-    // spawn a number of asynchronous tasks to handle incoming and outgoing network traffic
-    for _ in 0..num_tasks / 2 {
-        let writer = writer_shared.clone();
-        let reader = reader_shared.clone();
-        let socket_1 = forward_socket.clone();
-        let socket_2 = socket_1.clone();
-        let peers_1 = peers.clone();
-        let peers_2 = peers.clone();
-
-        // handle incoming traffic
-        tokio::spawn(async move {
-            Box::pin(receive(&writer, &socket_1, &peers_1)).await;
-        });
-
-        // handle outgoing traffic
-        tokio::spawn(async move {
-            Box::pin(send(&reader, &socket_2, peers_2)).await;
-        });
-    }
-
-    Ok(())
 }
 
 // fn redirect_stdout_stderr_to_file()

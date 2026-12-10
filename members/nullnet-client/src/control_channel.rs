@@ -1,6 +1,6 @@
 mod lifecycle;
 
-use crate::commands::{RtNetLinkHandle, configure_access_port, dnat, egress, remove_vlan};
+use crate::commands::{RtNetLinkHandle, dnat, egress};
 use crate::conntrack::LivenessSets;
 use crate::ebpf::{FirewallPeers, NetId};
 use crate::egress_policy::{FLUSH_SUPPRESSION, PolicyVerdicts, flush_container_conntrack};
@@ -9,7 +9,6 @@ use crate::host_mappings::{
     HOSTS_MARKER, HostMappingsState, edit_container_hosts, hosts_file_lock, write_hosts_file,
 };
 use crate::nfqueue::BridgeIpCache;
-use crate::peers::peer::{Peers, VethKey};
 use crate::triggers::TriggersState;
 use ipnetwork::Ipv4Network;
 use nullnet_grpc_lib::NullnetGrpcInterface;
@@ -17,21 +16,19 @@ use nullnet_grpc_lib::nullnet_grpc::{
     AgentContainerResumeFailed, AgentContainerSuspendFailed, AgentControlChannelAckFailed,
     AgentControlChannelClosed, AgentDnatInstallFailed, AgentDnatRemovalFailed,
     AgentEgressSteerInstallFailed, AgentGatewayForwardInstallFailed, AgentHostMappingFailed,
-    AgentVlanSetupFailed, AgentVlanTeardownFailed, AgentVxlanSetupFailed, AgentVxlanTeardownFailed,
+    AgentVxlanSetupFailed, AgentVxlanTeardownFailed,
 };
 #[cfg(debug_assertions)]
+use nullnet_grpc_lib::nullnet_grpc::{AgentControlChannelEstablished, AgentVxlanSetupCompleted};
 use nullnet_grpc_lib::nullnet_grpc::{
-    AgentControlChannelEstablished, AgentVlanSetupCompleted, AgentVxlanSetupCompleted,
-};
-use nullnet_grpc_lib::nullnet_grpc::{
-    AgentEvent, ContainerResume, ContainerSuspend, HostMapping, MsgId, VlanSetup, VlanTeardown,
-    VxlanSetup, VxlanTeardown, agent_event::Event as AgentEventKind, net_message,
+    AgentEvent, ContainerResume, ContainerSuspend, HostMapping, MsgId, VxlanSetup, VxlanTeardown,
+    agent_event::Event as AgentEventKind, net_message,
 };
 use nullnet_liberror::{Error, ErrorHandler, Location, location};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, PoisonError};
+use tokio::sync::mpsc;
 use tokio::sync::mpsc::Sender;
-use tokio::sync::{RwLock, mpsc};
 
 /// Fire-and-forget: send an agent event to the server without blocking the caller.
 fn fire_event(grpc: &NullnetGrpcInterface, kind: AgentEventKind) {
@@ -72,7 +69,6 @@ async fn ack_control(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn control_channel(
     server: NullnetGrpcInterface,
-    peers: Arc<RwLock<Peers>>,
     rtnetlink_handle: RtNetLinkHandle,
     triggers_state: Arc<TriggersState>,
     host_mappings_state: Arc<HostMappingsState>,
@@ -84,7 +80,7 @@ pub(crate) async fn control_channel(
 ) -> Result<(), Error> {
     let (outbound, grpc_rx) = mpsc::channel(64);
     let mut inbound = server
-        .control_channel_with_inner_esp(grpc_rx, super::commands::vxlan_environment::inner_esp())
+        .control_channel(grpc_rx)
         .await
         .handle_err(location!())?;
 
@@ -133,7 +129,6 @@ pub(crate) async fn control_channel(
             }
         };
         let rtnetlink_handle = rtnetlink_handle.clone();
-        let peers = peers.clone();
         let outbound = outbound.clone();
         let host_mappings_state = host_mappings_state.clone();
         let server = server.clone();
@@ -143,34 +138,6 @@ pub(crate) async fn control_channel(
                 crate::commands::policy::heartbeat(&heartbeat.server_epoch, &bridge_cache)
                     .await
                     .handle_err(location!())?;
-            }
-            Some(net_message::Message::VlanSetup(vlan_setup)) => {
-                tokio::spawn(async move {
-                    let _ = handle_vlan_setup(
-                        vlan_setup,
-                        rtnetlink_handle,
-                        peers,
-                        outbound,
-                        host_mappings_state,
-                        server,
-                        firewall_peers,
-                    )
-                    .await;
-                });
-            }
-            Some(net_message::Message::VlanTeardown(vlan_teardown)) => {
-                tokio::spawn(async move {
-                    let _ = handle_vlan_teardown(
-                        vlan_teardown,
-                        rtnetlink_handle,
-                        peers,
-                        outbound,
-                        host_mappings_state,
-                        server,
-                        firewall_peers,
-                    )
-                    .await;
-                });
             }
             Some(net_message::Message::VxlanSetup(vxlan_setup)) => {
                 let rtnetlink_handle = rtnetlink_handle.clone();
@@ -319,187 +286,6 @@ pub(crate) async fn control_channel(
     Ok(())
 }
 
-async fn handle_vlan_setup(
-    message: VlanSetup,
-    rtnetlink_handle: RtNetLinkHandle,
-    peers: Arc<RwLock<Peers>>,
-    outbound: Sender<MsgId>,
-    host_mappings_state: Arc<HostMappingsState>,
-    grpc: NullnetGrpcInterface,
-    firewall_peers: Arc<FirewallPeers>,
-) -> Result<(), Error> {
-    let msg_id = &message
-        .msg_id
-        .ok_or("Missing message ID in VLAN setup message")
-        .handle_err(location!())?;
-    let local_veth = message
-        .local_veth
-        .parse::<Ipv4Addr>()
-        .handle_err(location!())?;
-    let remote_ip = message
-        .remote_ip
-        .parse::<Ipv4Addr>()
-        .handle_err(location!())?;
-    let remote_veth = message
-        .remote_veth
-        .parse::<Ipv4Addr>()
-        .handle_err(location!())?;
-    let vlan_id = u16::try_from(message.vlan_id)
-        .handle_err(location!())
-        .inspect_err(|e| {
-            fire_event(
-                &grpc,
-                AgentEventKind::VlanSetupFailed(AgentVlanSetupFailed {
-                    vlan_id: message.vlan_id,
-                    local_veth: local_veth.to_string(),
-                    error_reason: e.to_str().to_string(),
-                }),
-            );
-        })?;
-    // Fail before touching the network if the key is malformed — running
-    // this tunnel without a valid key would mean forwarding traffic in the
-    // clear instead of encrypted. Skipped entirely when the server had
-    // encryption disabled (ENCRYPTION_ENABLED=false) — `encryption_key` is
-    // just placeholder zero bytes in that case, not a real key to validate.
-    let encryption_key: Option<[u8; 32]> = if message.encrypted {
-        Some(
-            message
-                .encryption_key
-                .try_into()
-                .map_err(|_| "VLAN setup message carried a malformed encryption key")
-                .handle_err(location!())
-                .inspect_err(|e| {
-                    fire_event(
-                        &grpc,
-                        AgentEventKind::VlanSetupFailed(AgentVlanSetupFailed {
-                            vlan_id: message.vlan_id,
-                            local_veth: local_veth.to_string(),
-                            error_reason: e.to_str().to_string(),
-                        }),
-                    );
-                })?,
-        )
-    } else {
-        None
-    };
-
-    // setup VLAN on this machine
-    #[cfg(debug_assertions)]
-    let init_t = std::time::Instant::now();
-    configure_access_port(
-        &rtnetlink_handle,
-        vlan_id,
-        Ipv4Network::new(local_veth, 30).unwrap(),
-    )
-    .await;
-    #[cfg(debug_assertions)]
-    println!(
-        "veth {local_veth} setup completed in {} ms",
-        init_t.elapsed().as_millis()
-    );
-
-    // register peer + this tunnel's encryption state
-    {
-        let mut peers = peers.write().await;
-        peers.insert(VethKey::new(remote_veth, vlan_id), remote_ip);
-        match encryption_key {
-            Some(key) => peers.insert_key(vlan_id, &key),
-            None => peers.insert_plaintext(vlan_id),
-        }
-    }
-
-    // allow this peer's data-plane traffic through the host firewall
-    firewall_peers.add(NetId::Vlan(vlan_id), remote_ip);
-
-    // add host mapping if needed
-    if let Some(host_mapping) = &message.host_mapping {
-        if add_host_mapping(host_mapping, None).is_err() {
-            fire_event(
-                &grpc,
-                AgentEventKind::HostMappingFailed(AgentHostMappingFailed {
-                    hostname: host_mapping.name.clone(),
-                    ip: host_mapping.ip.clone(),
-                    docker_container: None,
-                }),
-            );
-        }
-        host_mappings_state.record_vlan(vlan_id, host_mapping.clone());
-    }
-
-    // acknowledge message
-    if outbound.send(msg_id.clone()).await.is_err() {
-        fire_event(
-            &grpc,
-            AgentEventKind::ControlChannelAckFailed(AgentControlChannelAckFailed {
-                msg_id: msg_id.id.clone(),
-                message_type: "vlan_setup".to_string(),
-            }),
-        );
-    }
-
-    #[cfg(debug_assertions)]
-    fire_event(
-        &grpc,
-        AgentEventKind::VlanSetupCompleted(AgentVlanSetupCompleted {
-            vlan_id: u32::from(vlan_id),
-        }),
-    );
-
-    Ok(())
-}
-
-async fn handle_vlan_teardown(
-    message: VlanTeardown,
-    rtnetlink_handle: RtNetLinkHandle,
-    peers: Arc<RwLock<Peers>>,
-    outbound: Sender<MsgId>,
-    host_mappings_state: Arc<HostMappingsState>,
-    grpc: NullnetGrpcInterface,
-    firewall_peers: Arc<FirewallPeers>,
-) -> Result<(), Error> {
-    let ack_id = message.msg_id.clone();
-    let vlan_id = u16::try_from(message.vlan_id)
-        .handle_err(location!())
-        .inspect_err(|e| {
-            fire_event(
-                &grpc,
-                AgentEventKind::VlanTeardownFailed(AgentVlanTeardownFailed {
-                    vlan_id: message.vlan_id,
-                    error_reason: e.to_str().to_string(),
-                }),
-            );
-        })?;
-
-    // teardown VLAN on this machine
-    #[cfg(debug_assertions)]
-    let init_t = std::time::Instant::now();
-
-    remove_vlan(&rtnetlink_handle, vlan_id).await;
-
-    #[cfg(debug_assertions)]
-    println!(
-        "VLAN teardown completed in {} ms",
-        init_t.elapsed().as_millis()
-    );
-
-    // remove peer
-    peers.write().await.remove(vlan_id);
-
-    // drop this peer's firewall allowance (refcounted; only removed if unused)
-    firewall_peers.remove(NetId::Vlan(vlan_id));
-
-    // remove host mapping if one was installed at setup
-    if let Some(host_mapping) = host_mappings_state.take_vlan(vlan_id) {
-        let _ = remove_host_mapping(&host_mapping, None);
-    }
-
-    // Acked last: the server frees the net id on this, so everything above must
-    // already be undone.
-    ack_control(&outbound, ack_id, &grpc, "vlan_teardown").await;
-
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_vxlan_setup(
     message: VxlanSetup,
@@ -539,39 +325,32 @@ async fn handle_vxlan_setup(
         .remote_ip
         .parse::<Ipv4Addr>()
         .handle_err(location!())?;
+    if message.task_egress != ((egress_steer || egress_intercept) && local_ip == remote_ip) {
+        return Err("Inconsistent gateway-local egress setup").handle_err(location!());
+    }
     let dstport = u16::try_from(message.dstport).handle_err(location!())?;
-    // Fail before touching the network if the key is malformed — running
-    // this tunnel without a valid key would mean forwarding traffic in the
-    // clear instead of encrypted. Skipped entirely when the server had
-    // encryption disabled (ENCRYPTION_ENABLED=false) — `encryption_key` is
-    // just placeholder zero bytes in that case, and `commands::vxlan::setup`
-    // ignores it (see the `encrypted` field passed below).
-    let encryption_key: [u8; 32] = if message.encrypted {
-        message
-            .encryption_key
-            .try_into()
-            .map_err(|_| "VXLAN setup message carried a malformed encryption key")
-            .handle_err(location!())
-            .inspect_err(|e| {
-                fire_event(
-                    &grpc,
-                    AgentEventKind::VxlanSetupFailed(AgentVxlanSetupFailed {
-                        vxlan_id,
-                        ns_name: ns_name.clone(),
-                        error_code: -1,
-                        detail: Some(format!("validate encryption key · {}", e.to_str())),
-                    }),
-                );
-                eprintln!("[vxlan_setup] {}", e.to_str());
-            })?
-    } else {
-        [0u8; 32]
-    };
+    let encryption_key: [u8; 32] = message
+        .encryption_key
+        .try_into()
+        .map_err(|_| "VXLAN setup message carried a malformed encryption key")
+        .handle_err(location!())
+        .inspect_err(|e| {
+            fire_event(
+                &grpc,
+                AgentEventKind::VxlanSetupFailed(AgentVxlanSetupFailed {
+                    vxlan_id,
+                    ns_name: ns_name.clone(),
+                    error_code: -1,
+                    detail: Some(format!("validate encryption key · {}", e.to_str())),
+                }),
+            );
+            eprintln!("[vxlan_setup] {}", e.to_str());
+        })?;
 
     // allow this peer's data-plane (VXLAN underlay) traffic through the host
     // firewall before the tunnel comes up, so the first packets aren't dropped.
     if local_ip != remote_ip {
-        firewall_peers.add(NetId::Vxlan(vxlan_id), remote_ip);
+        firewall_peers.add(NetId(vxlan_id), remote_ip);
     }
 
     // setup VXLAN on this machine (optionally attaching a Docker container)
@@ -579,7 +358,6 @@ async fn handle_vxlan_setup(
     let init_t = std::time::Instant::now();
     let vxlan_params = crate::commands::vxlan::VxlanSetupParams {
         vxlan_id,
-        xfrm_transport_id: message.xfrm_transport_id.unwrap_or(vxlan_id),
         ns_name: ns_name.clone(),
         ns_net,
         br_name: br_name.clone(),
@@ -588,10 +366,9 @@ async fn handle_vxlan_setup(
         remote_ip,
         key_hex: hex_encode(&encryption_key),
         dstport,
-        encrypted: message.encrypted,
-        // A colocated encrypted gateway receives the original task packet over MACsec.
+        // A colocated encrypted gateway receives the original task packet over the encrypted edge.
         // Other egress routes are selected when the Docker packet reaches the host.
-        docker_container: if egress_steer && !message.task_egress {
+        docker_container: if egress_steer && local_ip != remote_ip {
             None
         } else {
             message.docker_container.clone()
@@ -645,8 +422,7 @@ async fn handle_vxlan_setup(
         let container_ip = egress_source(&triggers_state, message.docker_container.as_deref());
         match (proxy_gw, container_ip) {
             (Some(gw), Some(cip)) => {
-                let encrypted_local = message.task_egress;
-                let installed = if encrypted_local {
+                let installed = if local_gateway {
                     let container = message
                         .docker_container
                         .as_deref()
@@ -670,24 +446,10 @@ async fn handle_vxlan_setup(
                             false
                         }
                     }
-                } else if local_gateway {
-                    let mut sources: Vec<_> = bridge_cache
-                        .ips()
-                        .into_iter()
-                        .filter(|ip| {
-                            bridge_cache.get(*ip).as_deref() == message.docker_container.as_deref()
-                        })
-                        .collect();
-                    if !sources.contains(&cip) {
-                        sources.push(cip);
-                    }
-                    egress::install_local_forward(vxlan_id, &sources)
                 } else {
                     egress::install_steer(vxlan_id, &br_name, gw, snat_src, cip)
                 };
-                if local_gateway && !encrypted_local {
-                    egress_state.record(vxlan_id, EgressRecord::Local);
-                } else if !local_gateway {
+                if !local_gateway {
                     egress_state.record(
                         vxlan_id,
                         EgressRecord::Steer {
@@ -741,7 +503,7 @@ async fn handle_vxlan_setup(
                 return Err("egress steering has no gateway or source").handle_err(location!());
             }
         }
-    } else if egress_intercept && (local_ip != remote_ip || message.task_egress) {
+    } else if egress_intercept {
         egress_state.record(
             vxlan_id,
             EgressRecord::Gateway {
@@ -902,9 +664,6 @@ async fn handle_vxlan_teardown(
         && let Some(rec) = egress_state.take(message.vxlan_id)
     {
         match rec {
-            EgressRecord::Local => {
-                local_cleanup_ok = egress::remove_local_forwards(Some(message.vxlan_id));
-            }
             EgressRecord::Steer {
                 br_name,
                 snat_src,
@@ -920,7 +679,7 @@ async fn handle_vxlan_teardown(
     }
 
     // drop this peer's firewall allowance (refcounted; only removed if unused)
-    firewall_peers.remove(NetId::Vxlan(message.vxlan_id));
+    firewall_peers.remove(NetId(message.vxlan_id));
 
     // remove DNAT before tearing the tunnel down so existing flows reset
     // cleanly. The `container_ip` matches the `-s` we used at install time.

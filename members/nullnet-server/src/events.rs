@@ -103,12 +103,6 @@ pub(crate) enum Event {
         stack: String,
         timestamp: u64,
     },
-    ServiceDeclarationSkipped {
-        node: String,
-        service: String,
-        reason: String,
-        timestamp: u64,
-    },
     SetupStarted {
         net_id: u32,
         service: String,
@@ -299,21 +293,10 @@ pub(crate) enum Event {
         detail: Option<String>,
         timestamp: u64,
     },
-    VlanSetupFailed {
-        vlan_id: u16,
-        local_veth: String,
-        error_reason: String,
-        timestamp: u64,
-    },
     VxlanTeardownFailed {
         vxlan_id: u32,
         ns_name: String,
         error_code: i32,
-        timestamp: u64,
-    },
-    VlanTeardownFailed {
-        vlan_id: u16,
-        error_reason: String,
         timestamp: u64,
     },
     DnatInstallFailed {
@@ -467,10 +450,6 @@ pub(crate) enum Event {
         ns_name: String,
         timestamp: u64,
     },
-    VlanSetupCompleted {
-        vlan_id: u16,
-        timestamp: u64,
-    },
     ControlChannelEstablished {
         timestamp: u64,
     },
@@ -589,7 +568,6 @@ impl Event {
             Self::NodeDisconnected { .. } => "node_disconnected",
             Self::ServiceRegistered { .. } => "service_registered",
             Self::ServiceUnregistered { .. } => "service_unregistered",
-            Self::ServiceDeclarationSkipped { .. } => "service_declaration_skipped",
             Self::SetupStarted { .. } => "setup_started",
             Self::SetupAck { .. } => "setup_ack",
             Self::EdgeSetupUnconfirmed { .. } => "edge_setup_unconfirmed",
@@ -633,9 +611,7 @@ impl Event {
                 "certificate_credentials_store_failed"
             }
             Self::VxlanSetupFailed { .. } => "vxlan_setup_failed",
-            Self::VlanSetupFailed { .. } => "vlan_setup_failed",
             Self::VxlanTeardownFailed { .. } => "vxlan_teardown_failed",
-            Self::VlanTeardownFailed { .. } => "vlan_teardown_failed",
             Self::DnatInstallFailed { .. } => "dnat_install_failed",
             Self::DnatRemovalFailed { .. } => "dnat_removal_failed",
             Self::HostMappingFailed { .. } => "host_mapping_failed",
@@ -652,7 +628,6 @@ impl Event {
             Self::ContainerSuspendFailed { .. } => "container_suspend_failed",
             Self::ContainerResumeFailed { .. } => "container_resume_failed",
             Self::VxlanSetupCompleted { .. } => "vxlan_setup_completed",
-            Self::VlanSetupCompleted { .. } => "vlan_setup_completed",
             Self::ControlChannelEstablished { .. } => "control_channel_established",
             Self::ServicesListUpdated { .. } => "services_list_updated",
             Self::UpstreamLookupFailed { .. } => "upstream_lookup_failed",
@@ -732,9 +707,6 @@ impl Event {
             VxlanSetupFailed { error_code, .. } | VxlanTeardownFailed { error_code, .. } => {
                 error_code.to_string()
             }
-            VlanSetupFailed { error_reason, .. } | VlanTeardownFailed { error_reason, .. } => {
-                error_reason.clone()
-            }
             DnatInstallFailed { port, .. } | DnatRemovalFailed { port, .. } => port.to_string(),
             HostMappingFailed {
                 hostname,
@@ -802,7 +774,6 @@ impl Event {
             | Self::ServiceUnregistered { .. }
             | Self::ServiceReachabilityToggled { .. }
             | Self::VxlanSetupCompleted { .. }
-            | Self::VlanSetupCompleted { .. }
             | Self::ControlChannelEstablished { .. }
             | Self::ServicesListUpdated { .. }
             | Self::ProxyConnected { .. }
@@ -812,7 +783,6 @@ impl Event {
             | Self::CertificateRemoved { .. } => Severity::Info,
 
             Self::NodeDisconnected { .. }
-            | Self::ServiceDeclarationSkipped { .. }
             | Self::ServiceReplicaCountChanged { .. }
             | Self::ReplicaUnregistered {
                 persistent: true, ..
@@ -845,9 +815,7 @@ impl Event {
             | Self::CertificateRenewalFailed { .. }
             | Self::IngressSetupFailed { .. }
             | Self::VxlanSetupFailed { .. }
-            | Self::VlanSetupFailed { .. }
             | Self::VxlanTeardownFailed { .. }
-            | Self::VlanTeardownFailed { .. }
             | Self::DnatInstallFailed { .. }
             | Self::DnatRemovalFailed { .. }
             | Self::HostMappingFailed { .. }
@@ -874,19 +842,6 @@ impl Event {
     pub(crate) fn node_connected(ip: String) -> Self {
         Self::NodeConnected {
             ip,
-            timestamp: now_secs(),
-        }
-    }
-
-    pub(crate) fn service_declaration_skipped(
-        node: String,
-        service: String,
-        reason: String,
-    ) -> Self {
-        Self::ServiceDeclarationSkipped {
-            node,
-            service,
-            reason,
             timestamp: now_secs(),
         }
     }
@@ -1194,32 +1149,11 @@ impl Event {
         }
     }
 
-    pub(crate) fn vlan_setup_failed(
-        vlan_id: u16,
-        local_veth: String,
-        error_reason: String,
-    ) -> Self {
-        Self::VlanSetupFailed {
-            vlan_id,
-            local_veth,
-            error_reason,
-            timestamp: now_secs(),
-        }
-    }
-
     pub(crate) fn vxlan_teardown_failed(vxlan_id: u32, ns_name: String, error_code: i32) -> Self {
         Self::VxlanTeardownFailed {
             vxlan_id,
             ns_name,
             error_code,
-            timestamp: now_secs(),
-        }
-    }
-
-    pub(crate) fn vlan_teardown_failed(vlan_id: u16, error_reason: String) -> Self {
-        Self::VlanTeardownFailed {
-            vlan_id,
-            error_reason,
             timestamp: now_secs(),
         }
     }
@@ -1376,13 +1310,6 @@ impl Event {
         Self::VxlanSetupCompleted {
             vxlan_id,
             ns_name,
-            timestamp: now_secs(),
-        }
-    }
-
-    pub(crate) fn vlan_setup_completed(vlan_id: u16) -> Self {
-        Self::VlanSetupCompleted {
-            vlan_id,
             timestamp: now_secs(),
         }
     }

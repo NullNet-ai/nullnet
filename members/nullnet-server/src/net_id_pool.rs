@@ -1,20 +1,11 @@
 use aes_gcm::aead::Generate;
 use ipnetwork::Ipv4Network;
-use std::sync::LazyLock;
 
-use crate::env::NET_TYPE;
-use nullnet_grpc_lib::nullnet_grpc::Net;
-
-/// Minimum allocatable NET ID (same for both VLAN and VXLAN).
+/// Minimum allocatable NET ID.
 pub(crate) const MIN_NET_ID: u32 = 101;
 
-/// Maximum allocatable NET ID, depends on `NET_TYPE`:
-/// - VLAN: 4094 (802.1Q is 12-bit; 0 and 4095 are reserved)
-/// - VXLAN: 2,097,151 (subnet mapping uses /29 blocks in 10.0.0.0/8)
-pub(crate) static MAX_NET_ID: LazyLock<u32> = LazyLock::new(|| match *NET_TYPE {
-    Net::Vlan => 4094,
-    Net::Vxlan => 2_097_151,
-});
+/// Last /29 in 10.0.0.0/8.
+pub(crate) const MAX_NET_ID: u32 = 2_097_151;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NetIdAllocationError {
@@ -34,13 +25,10 @@ impl ConflictSet {
     }
 
     pub(crate) fn from_cidrs(cidrs: &[String]) -> Result<Self, String> {
-        let block_size = match *NET_TYPE {
-            Net::Vlan => 4,
-            Net::Vxlan => 8,
-        };
+        let block_size = 8;
         let base = u32::from(std::net::Ipv4Addr::new(10, 0, 0, 0));
         let pool_start = base + MIN_NET_ID * block_size;
-        let pool_end = base + *MAX_NET_ID * block_size + block_size - 1;
+        let pool_end = base + MAX_NET_ID * block_size + block_size - 1;
         let mut ranges = Vec::new();
         for cidr in cidrs {
             let network: Ipv4Network = cidr
@@ -101,11 +89,11 @@ pub(crate) struct NetIdPool {
 
 impl NetIdPool {
     pub(crate) fn new() -> Self {
-        let mut available = vec![u64::MAX; (*MAX_NET_ID as usize / 64) + 1];
+        let mut available = vec![u64::MAX; (MAX_NET_ID as usize / 64) + 1];
         for id in 0..MIN_NET_ID {
             available[id as usize / 64] &= !(1 << (id % 64));
         }
-        let trailing = (*MAX_NET_ID as usize + 1) % 64;
+        let trailing = (MAX_NET_ID as usize + 1) % 64;
         if trailing != 0 {
             *available.last_mut().unwrap() &= (1u64 << trailing) - 1;
         }
@@ -124,13 +112,13 @@ impl NetIdPool {
     pub(crate) fn allocate_avoiding(&mut self, conflicts: &[&ConflictSet]) -> Option<u32> {
         let cursor = self.cursor;
         let id = if conflicts.iter().all(|conflicts| conflicts.is_empty()) {
-            self.next_available(cursor, *MAX_NET_ID).or_else(|| {
+            self.next_available(cursor, MAX_NET_ID).or_else(|| {
                 (cursor > MIN_NET_ID)
                     .then(|| self.next_available(MIN_NET_ID, cursor - 1))
                     .flatten()
             })
         } else {
-            self.find_eligible(cursor, *MAX_NET_ID, conflicts)
+            self.find_eligible(cursor, MAX_NET_ID, conflicts)
                 .or_else(|| {
                     (cursor > MIN_NET_ID)
                         .then(|| self.find_eligible(MIN_NET_ID, cursor - 1, conflicts))
@@ -139,11 +127,7 @@ impl NetIdPool {
         }?;
         self.available[id as usize / 64] &= !(1 << (id % 64));
         self.in_use += 1;
-        self.cursor = if id == *MAX_NET_ID {
-            MIN_NET_ID
-        } else {
-            id + 1
-        };
+        self.cursor = if id == MAX_NET_ID { MIN_NET_ID } else { id + 1 };
         Some(id)
     }
 
@@ -200,7 +184,7 @@ impl NetIdPool {
     }
 
     pub(crate) fn free(&mut self, id: u32) {
-        if id < MIN_NET_ID || id > *MAX_NET_ID {
+        if !(MIN_NET_ID..=MAX_NET_ID).contains(&id) {
             return;
         }
         let word = &mut self.available[id as usize / 64];
@@ -212,7 +196,7 @@ impl NetIdPool {
     }
 
     pub(crate) fn has_available(&self) -> bool {
-        self.in_use < *MAX_NET_ID - MIN_NET_ID + 1
+        self.in_use < MAX_NET_ID - MIN_NET_ID + 1
     }
 }
 
@@ -287,15 +271,15 @@ mod tests {
     fn test_net_ids_exhaustion() {
         let mut pool = NetIdPool::new();
         pool.available.fill(0);
-        pool.available[*MAX_NET_ID as usize / 64] |= 1 << (*MAX_NET_ID % 64);
-        pool.cursor = *MAX_NET_ID;
+        pool.available[MAX_NET_ID as usize / 64] |= 1 << (MAX_NET_ID % 64);
+        pool.cursor = MAX_NET_ID;
 
-        assert_eq!(pool.allocate(), Some(*MAX_NET_ID));
+        assert_eq!(pool.allocate(), Some(MAX_NET_ID));
         assert_eq!(pool.allocate(), None);
 
         // After freeing one, it becomes available again
-        pool.free(*MAX_NET_ID);
-        assert_eq!(pool.allocate(), Some(*MAX_NET_ID));
+        pool.free(MAX_NET_ID);
+        assert_eq!(pool.allocate(), Some(MAX_NET_ID));
         assert_eq!(pool.allocate(), None);
     }
 
@@ -304,7 +288,7 @@ mod tests {
         let mut pool = NetIdPool::new();
         pool.free(0);
         pool.free(100); // below MIN_NET_ID
-        pool.free(*MAX_NET_ID + 1); // above MAX_NET_ID
+        pool.free(MAX_NET_ID + 1); // above MAX_NET_ID
         assert_eq!(pool.in_use(), 0);
     }
 
@@ -329,9 +313,6 @@ mod tests {
 
     #[test]
     fn cidr_is_converted_to_all_intersecting_vxlan_ids() {
-        if *NET_TYPE != Net::Vxlan {
-            return;
-        }
         let conflicts = ConflictSet::from_cidrs(&["10.0.7.0/24".into()]).unwrap();
         assert_eq!(conflicts.ranges, vec![(224, 255)]);
     }

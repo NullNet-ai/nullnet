@@ -16,9 +16,9 @@ pub struct Options {
 }
 
 /// Set the NULLNET_BIN_PATH env var based on build option
-fn set_ebpf_build_base_dir(build_type: &str) {
+fn set_ebpf_build_base_dir(target: Architecture, build_type: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../target/bpfel-unknown-none/{build_type}/nullnet"))
+        .join(format!("../target/{target}/{build_type}/nullnet"))
         .to_path_buf();
     unsafe {
         std::env::set_var("NULLNET_BIN_PATH", &path);
@@ -30,9 +30,9 @@ fn build_project(opts: &Options) -> Result<(), anyhow::Error> {
     let mut args = vec!["build", "-p", "nullnet-client"];
     if opts.release {
         args.push("--release");
-        set_ebpf_build_base_dir("release");
+        set_ebpf_build_base_dir(opts.bpf_target, "release");
     } else {
-        set_ebpf_build_base_dir("debug");
+        set_ebpf_build_base_dir(opts.bpf_target, "debug");
     }
 
     let status = Command::new("cargo")
@@ -59,7 +59,7 @@ pub fn build(opts: Options) -> Result<(), anyhow::Error> {
 
 /// Run linter on the project with NULLNET_BIN_DIR env var set
 pub fn lint() -> Result<(), anyhow::Error> {
-    set_ebpf_build_base_dir("debug");
+    set_ebpf_build_base_dir(Architecture::BpfEl, "debug");
     let status = Command::new("cargo")
         .args([
             "clippy",

@@ -18,7 +18,6 @@ pub(super) struct Cleanup {
     pub namespace: Option<Arc<EndpointNamespace>>,
     pub root_ips: [Ipv4Addr; 2],
     pub container_ip: Ipv4Addr,
-    pub crypto_id: Option<u32>,
 }
 
 pub(super) struct Retirement {
@@ -350,7 +349,6 @@ mod tests {
                     Ipv4Addr::new(10, 252, subnet, 2),
                 ],
                 container_ip: Ipv4Addr::new(10, 252, subnet, 1),
-                crypto_id: None,
             });
         }
         clear_flows_batch(cleanups.clone()).await.unwrap();

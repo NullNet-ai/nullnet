@@ -1,7 +1,7 @@
 use crate::congestion::{CongestionController, ProxyLoad, RateTransition};
 use crate::env::{
-    EGRESS_ALLOW_TCP_PORTS, EGRESS_ALLOW_UDP_PORTS, ENCRYPTION_ENABLED, INGRESS_ALLOW_TCP_PORTS,
-    INGRESS_ALLOW_UDP_PORTS, NET_TYPE, PROXY_IP,
+    EGRESS_ALLOW_TCP_PORTS, EGRESS_ALLOW_UDP_PORTS, INGRESS_ALLOW_TCP_PORTS,
+    INGRESS_ALLOW_UDP_PORTS, PROXY_IP,
 };
 use crate::events::Event;
 #[cfg(debug_assertions)]
@@ -20,9 +20,9 @@ use nullnet_grpc_lib::nullnet_grpc::nullnet_grpc_server::NullnetGrpc;
 use nullnet_grpc_lib::nullnet_grpc::{
     AgentEvent, BackendLivenessReport, BackendTriggerRequest, CertBundle, EgressDestinationReport,
     EgressLivenessReport, EgressPolicyCheck, EgressPolicyVerdict, EgressTriggerRequest, Empty,
-    HttpRedirect, HttpRoute, HttpRouteBundle, IngressPolicyCheck, IngressPolicyVerdict, MsgId, Net,
-    NetMessage, NetType, PortMapping, PortMappingBundle, ProxyConnectionEnd, ProxyRequest,
-    ServiceProtocol, ServiceReport, ServiceTrigger, ServicesListResponse, Upstream,
+    FirewallPolicy, HttpRedirect, HttpRoute, HttpRouteBundle, IngressPolicyCheck,
+    IngressPolicyVerdict, MsgId, NetMessage, PortMapping, PortMappingBundle, ProxyConnectionEnd,
+    ProxyRequest, ServiceProtocol, ServiceReport, ServiceTrigger, ServicesListResponse, Upstream,
     agent_event::Event as AgentEventKind, http_route::Target as HttpRouteTarget,
 };
 use nullnet_liberror::{Error, ErrorHandler, Location, location};
@@ -49,7 +49,7 @@ pub(crate) struct NullnetGrpcImpl {
     /// for how it's turned into the wire table (including implicit fallback
     /// routes) the proxy actually consumes.
     routes: Arc<RwLock<RouteMap>>,
-    /// Orchestrator to manage TAP-based clients and NET setups
+    /// Orchestrator to manage VXLAN clients and NET setups
     orchestrator: Orchestrator,
     /// Latest TLS certificate set, kept in sync with `./certs` by a watcher.
     /// Proxies fetch the current value and subscribe for updates.
@@ -110,7 +110,6 @@ struct ProxyEdgeRequest<'a> {
     client_ip: &'a str,
     replica: &'a ProxyReplica,
     policy: bool,
-    measure_congestion: bool,
 }
 
 impl Drop for DedicatedAdmission {
@@ -336,12 +335,7 @@ impl NullnetGrpcImpl {
         let (stacks, index, route_map, startup_conflicts) =
             ServicesToml::load_validated(&db).await?;
         let services = Arc::new(RwLock::new(stacks));
-        crate::services::input::report_incompatible_declarations(
-            &index,
-            None,
-            &orchestrator.events,
-        )
-        .await;
+
         let match_index = Arc::new(RwLock::new(index));
         let routes = Arc::new(RwLock::new(route_map));
 
@@ -665,84 +659,6 @@ impl NullnetGrpcImpl {
             Err("Proxy edge disappeared after setup").handle_err(location!())
         };
 
-        let policy_eligible = *NET_TYPE == Net::Vxlan && *ENCRYPTION_ENABLED;
-        // Non-VXLAN configurations retain the existing bounded reuse behavior.
-        let reused = if max_networks.is_some() && !policy_eligible {
-            let mut services = self.services.write().await;
-            let reuse = services.get_mut(&stack).and_then(|stack_map| {
-                let ServiceInfo::Registered(reg) = stack_map.get_mut(service_name)? else {
-                    return None;
-                };
-                let max = reg.max_networks()?;
-                if reg.proxy_clients_count() < max as usize {
-                    return None;
-                }
-                let network = reg.find_reusable_network_on_proxy(proxy_ip)?;
-                let (
-                    upstream,
-                    client_net,
-                    server_net,
-                    net_id,
-                    replica_ip,
-                    replica_docker,
-                    setup_ms,
-                ) = &network;
-                reg.add_client_to_replica(
-                    *replica_ip,
-                    replica_docker.as_deref(),
-                    proxy_client.clone(),
-                    ClientInfo::sharing_network(
-                        proxy_ip,
-                        *client_net,
-                        *server_net,
-                        *net_id,
-                        *setup_ms,
-                        None,
-                        upstream.pool_generation,
-                    ),
-                );
-                reg.add_hold(&proxy_client);
-                Some((max, network))
-            });
-            if let Some((_, (_, client_net, server_net, net_id, _, _, setup_ms))) = &reuse {
-                let geo = client_ip.parse::<Ipv4Addr>().ok().and_then(|v4| {
-                    self.orchestrator.ensure_geo(v4);
-                    self.orchestrator.geo_get(v4)
-                });
-                self.orchestrator
-                    .sessions
-                    .open_ingress(
-                        &stack,
-                        service_name,
-                        *net_id,
-                        client_ip,
-                        &client_net.to_string(),
-                        &server_net.to_string(),
-                        proxy_ip,
-                        *setup_ms,
-                        geo,
-                    )
-                    .await;
-            }
-            drop(services);
-            reuse
-        } else {
-            None
-        };
-        if let Some((max, (upstream, _, _, net_id, _, _, _))) = reused {
-            self.orchestrator
-                .events
-                .emit(Event::max_networks_limit_enforced(
-                    service_name.to_string(),
-                    proxy_ip.to_string(),
-                    net_id,
-                    max,
-                ))
-                .await;
-
-            return Ok(pin_upstream(upstream).await?);
-        }
-
         // One retry. An ingress edge unwound because its client entry was torn
         // down mid-build, so building again is the whole
         // repair — and the request that triggered it still deserves an
@@ -753,7 +669,7 @@ impl NullnetGrpcImpl {
                 self.dedicated_admission(&stack, service_name, dedicated_count, max)
             });
             let hard_cap_allows_dedicated = max_networks.is_none() || dedicated_admission.is_some();
-            let adaptive_decision = (policy_eligible && hard_cap_allows_dedicated)
+            let adaptive_decision = hard_cap_allows_dedicated
                 .then(|| self.congestion.allow_dedicated(proxy_ip, replica.ip));
             if let Some(decision) = &adaptive_decision {
                 for transition in &decision.transitions {
@@ -794,8 +710,7 @@ impl NullnetGrpcImpl {
             if adaptive_overflow {
                 drop(dedicated_admission.take());
             }
-            let policy_overflow =
-                policy_eligible && (!hard_cap_allows_dedicated || adaptive_overflow);
+            let policy_overflow = !hard_cap_allows_dedicated || adaptive_overflow;
             match self
                 .new_proxy_edge(
                     ProxyEdgeRequest {
@@ -805,14 +720,13 @@ impl NullnetGrpcImpl {
                         client_ip,
                         replica: &replica,
                         policy: policy_overflow,
-                        measure_congestion: policy_eligible,
                     },
                     dedicated_admission.take(),
                 )
                 .await
             {
                 Ok(Some(response)) => {
-                    if policy_eligible && !policy_overflow {
+                    if !policy_overflow {
                         self.congestion
                             .record_dedicated_completion(proxy_ip, replica.ip);
                     }
@@ -843,24 +757,22 @@ impl NullnetGrpcImpl {
                     return Ok(pin_upstream(response.into_inner()).await?);
                 }
                 Ok(None) if attempt == 0 => {
-                    if policy_eligible {
-                        let current = self
-                            .services
-                            .read()
-                            .await
-                            .get(&stack)
-                            .and_then(|map| map.get(service_name))
-                            .and_then(|info| match info {
-                                ServiceInfo::Registered(reg) => {
-                                    Some(reg.dedicated_proxy_networks_count())
-                                }
-                                ServiceInfo::Unregistered(_) => None,
-                            });
-                        let Some(current) = current else {
-                            break;
-                        };
-                        dedicated_count = current;
-                    }
+                    let current = self
+                        .services
+                        .read()
+                        .await
+                        .get(&stack)
+                        .and_then(|map| map.get(service_name))
+                        .and_then(|info| match info {
+                            ServiceInfo::Registered(reg) => {
+                                Some(reg.dedicated_proxy_networks_count())
+                            }
+                            ServiceInfo::Unregistered(_) => None,
+                        });
+                    let Some(current) = current else {
+                        break;
+                    };
+                    dedicated_count = current;
                 }
                 Ok(None) => {
                     self.orchestrator
@@ -939,9 +851,7 @@ impl NullnetGrpcImpl {
                 if entry.host_ip.is_some_and(|ip| sender_ip != IpAddr::V4(ip)) {
                     continue;
                 }
-                if let Some(key) = &entry.docker_container
-                    && *NET_TYPE != Net::Vlan
-                {
+                if let Some(key) = &entry.docker_container {
                     for c in report.containers.iter().filter(|c| &c.match_key == key) {
                         service_list_by_stack
                             .entry(stack.clone())
@@ -987,10 +897,7 @@ impl NullnetGrpcImpl {
         let (ingress_allow_tcp_ports, ingress_allow_udp_ports) =
             ingress_allow_ports(&guard, Some(sender_ip) == *PROXY_IP);
         Ok(Response::new(ServicesListResponse {
-            local_encrypted_egress_containers: if Some(sender_ip) == *PROXY_IP
-                && *ENCRYPTION_ENABLED
-                && *NET_TYPE == Net::Vxlan
-            {
+            local_encrypted_egress_containers: if Some(sender_ip) == *PROXY_IP {
                 live_containers.into_iter().collect()
             } else {
                 Vec::new()
@@ -1108,7 +1015,7 @@ impl NullnetGrpcImpl {
 
         let entry_setup = EntrySetupContext {
             admission,
-            pressure: request.measure_congestion.then(|| self.congestion.clone()),
+            pressure: Some(self.congestion.clone()),
         };
         match self
             .net_edge_setup_with_admission(request.stack, entry, entry_setup)
@@ -2489,37 +2396,21 @@ async fn setup_edge(
             .await;
     }
 
-    let encrypted = *ENCRYPTION_ENABLED;
-    let group = encrypted
-        && *NET_TYPE == Net::Vxlan
-        && client.is_proxy().is_some()
-        && backend_entry_port.is_none()
-        && !egress;
+    let group = client.is_proxy().is_some() && backend_entry_port.is_none() && !egress;
     let group_transport = group.then(|| {
-        let mut transport = orchestrator.group_transport(net_id, reserved_carrier);
-        transport.inner_esp = policy
-            && client_ethernet != server_ethernet
-            && orchestrator.inner_esp_pair(client_ethernet, server_ethernet);
+        let mut transport = orchestrator.group_transport(reserved_carrier);
         transport.dedicated_local = !policy && client_ethernet == server_ethernet;
         transport
     });
-    let xfrm_transport =
-        (!group && encrypted && *NET_TYPE == Net::Vxlan && client_ethernet != server_ethernet)
-            .then(|| orchestrator.xfrm_transport(client_ethernet, server_ethernet));
     let encryption_key = if let Some(transport) = &group_transport {
         transport
             .encryption_key
             .as_slice()
             .try_into()
             .expect("policy keys are generated as 32 bytes")
-    } else if let Some((_, key)) = xfrm_transport {
-        key
-    } else if encrypted {
-        generate_key()
     } else {
-        [0u8; 32]
+        generate_key()
     };
-    let xfrm_transport_id = xfrm_transport.map(|(id, _)| id);
     let dstport = None;
     let group_carrier = group_transport
         .as_ref()
@@ -2549,9 +2440,7 @@ async fn setup_edge(
             (cd, sd),
             None,
             encryption_key,
-            xfrm_transport_id,
             dstport,
-            encrypted,
             server_egress,
             server_group,
         )
@@ -2575,9 +2464,7 @@ async fn setup_edge(
                 (cd, sd),
                 backend_entry_port,
                 encryption_key,
-                xfrm_transport_id,
                 dstport,
-                encrypted,
                 client_egress,
                 client_group,
             )
@@ -2587,8 +2474,7 @@ async fn setup_edge(
     let (server_ok, client_ok) = tokio::join!(server_res, client_res);
 
     // Local steering must not release packets into an unfinished peer.
-    let activate = *NET_TYPE == Net::Vxlan
-        && (backend_entry_port.is_some() || client_egress == EgressRole::Steer);
+    let activate = backend_entry_port.is_some() || client_egress == EgressRole::Steer;
     let ready = if server_ok.is_none() || client_ok.is_none() {
         false
     } else if group {
@@ -2800,7 +2686,10 @@ impl NullnetGrpcImpl {
 
 #[tonic::async_trait]
 impl NullnetGrpc for NullnetGrpcImpl {
-    async fn network_type(&self, req: Request<Empty>) -> Result<Response<NetType>, Status> {
+    async fn get_firewall_policy(
+        &self,
+        req: Request<Empty>,
+    ) -> Result<Response<FirewallPolicy>, Status> {
         // The caller is the egress gateway iff its address matches the configured
         // PROXY_IP — so the client no longer needs its own EGRESS_GATEWAY flag.
         let egress_gateway = match (req.remote_addr().map(|a| a.ip()), *PROXY_IP) {
@@ -2810,8 +2699,7 @@ impl NullnetGrpc for NullnetGrpcImpl {
         let stacks = self.services.read().await;
         let (ingress_allow_tcp_ports, ingress_allow_udp_ports) =
             ingress_allow_ports(&stacks, egress_gateway);
-        Ok(Response::new(NetType {
-            net: (*NET_TYPE).into(),
+        Ok(Response::new(FirewallPolicy {
             ingress_allow_tcp_ports,
             ingress_allow_udp_ports,
             egress_allow_tcp_ports: EGRESS_ALLOW_TCP_PORTS.clone(),
@@ -3026,14 +2914,8 @@ impl NullnetGrpc for NullnetGrpcImpl {
             AgentEventKind::VxlanSetupFailed(e) => {
                 Event::vxlan_setup_failed(e.vxlan_id, e.ns_name, e.error_code, e.detail)
             }
-            AgentEventKind::VlanSetupFailed(e) => {
-                Event::vlan_setup_failed(e.vlan_id as u16, e.local_veth, e.error_reason)
-            }
             AgentEventKind::VxlanTeardownFailed(e) => {
                 Event::vxlan_teardown_failed(e.vxlan_id, e.ns_name, e.error_code)
-            }
-            AgentEventKind::VlanTeardownFailed(e) => {
-                Event::vlan_teardown_failed(e.vlan_id as u16, e.error_reason)
             }
             AgentEventKind::DnatInstallFailed(e) => {
                 Event::dnat_install_failed(e.port as u16, e.overlay_ip)
@@ -3121,7 +3003,6 @@ impl NullnetGrpc for NullnetGrpcImpl {
             AgentEventKind::VxlanSetupCompleted(e) => {
                 Event::vxlan_setup_completed(e.vxlan_id, e.ns_name)
             }
-            AgentEventKind::VlanSetupCompleted(e) => Event::vlan_setup_completed(e.vlan_id as u16),
             AgentEventKind::ControlChannelEstablished(_) => Event::control_channel_established(),
             AgentEventKind::ServicesListUpdated(e) => Event::services_list_updated(e.num_services),
             AgentEventKind::UpstreamLookupFailed(e) => {
