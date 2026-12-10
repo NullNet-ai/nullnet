@@ -414,8 +414,7 @@ configurable idle window was the wrong instrument for egress:
   traffic. Contrast ingress, whose `client_ip` is an unbounded external population
   that must eventually be reclaimed.
 - There is no resource pressure to schedule against. VXLAN net ids run
-  `101..2_097_151` (`net_id_pool.rs`). VLAN's 4094 would be tighter, but Docker
-  forces VXLAN.
+  `101..2_097_151` (`net_id_pool.rs`).
 - Egress already has a correct, event-driven reaper keyed on the *right* thing:
   `teardown_egress_edges_for_node` (either endpoint disconnects) and
   `teardown_egress_edges_for_missing_containers` (driven off the client's

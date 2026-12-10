@@ -115,19 +115,19 @@
             <mxPoint x="130" y="585" as="targetPoint" />
           </mxGeometry>
         </mxCell>
-        <mxCell id="P4" value="④ Server orchestrates the overlay; client wires VLAN, VXLAN tunnel, and DNAT" style="text;html=1;align=left;fontSize=13;fontStyle=1;fontColor=#000000;fillColor=#e3c800;strokeColor=#B09500;" parent="1" vertex="1">
+        <mxCell id="P4" value="④ Server orchestrates the overlay; client wires the VXLAN tunnel and DNAT" style="text;html=1;align=left;fontSize=13;fontStyle=1;fontColor=#000000;fillColor=#e3c800;strokeColor=#B09500;" parent="1" vertex="1">
           <mxGeometry x="40" y="615" width="1100" height="20" as="geometry" />
         </mxCell>
         <mxCell id="s4" value="server pairs initiator with backend peer&lt;br&gt;allocates vxlan_id, IPs, dnat_port,&lt;br&gt;host_mapping (name → overlay_ip)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=10;align=left;fontColor=#000000;" parent="1" vertex="1">
           <mxGeometry x="35" y="640" width="190" height="50" as="geometry" />
         </mxCell>
-        <mxCell id="m7" value="VlanSetup (vlan_id, local/remote veth, host_mapping)" style="endArrow=classic;html=1;fontSize=11;fontColor=#FFFFFF;" parent="1" edge="1">
+        <mxCell id="m7" value="VxlanSetup (vxlan_id, local/remote IP, host_mapping)" style="endArrow=classic;html=1;fontSize=11;fontColor=#FFFFFF;" parent="1" edge="1">
           <mxGeometry relative="1" as="geometry">
             <mxPoint x="130" y="710" as="sourcePoint" />
             <mxPoint x="410" y="710" as="targetPoint" />
           </mxGeometry>
         </mxCell>
-        <mxCell id="s5" value="configure_access_port via rtnetlink&lt;br&gt;peers.insert(VethKey, remote_ip)" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=10;align=left;fontColor=#000000;" parent="1" vertex="1">
+        <mxCell id="s5" value="Prepare encrypted VXLAN endpoints&lt;br&gt;Install the peer firewall allowance" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=10;align=left;fontColor=#000000;" parent="1" vertex="1">
           <mxGeometry x="315" y="725" width="190" height="40" as="geometry" />
         </mxCell>
         <mxCell id="m8" value="ack(MsgId)" style="endArrow=classic;html=1;fontSize=11;fontColor=#FFFFFF;" parent="1" edge="1">

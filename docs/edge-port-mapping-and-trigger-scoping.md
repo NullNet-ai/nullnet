@@ -105,7 +105,7 @@ client skips the alias. No coordinated rollout needed.
 **Server**
 
 - `net.rs:224` and `net.rs:151` build `HostMapping { ip, name }` in
-  `vxlan_setup` / `vlan_setup`. Both need the callee's port threaded in from
+  `vxlan_setup`. It needs the callee's port threaded in from
   `send_net_setup`.
 - The value is the target **replica's** port, already resolvable where the edge
   is built: `run_net_edge_setup` holds

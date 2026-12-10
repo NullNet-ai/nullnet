@@ -15,7 +15,7 @@ plus the shared gRPC interface.
 .
 ├── members/
 │   ├── nullnet-client/      # runs on each host, exposes local services to the control plane
-│   ├── nullnet-server/      # control plane: orchestrates VLAN/VXLAN setup and tears them down
+│   ├── nullnet-server/      # control plane: orchestrates VXLAN setup and tears them down
 │   ├── nullnet-proxy/       # ingress proxy: maps `service_name:80` requests to the right host
 │   └── nullnet-grpc-lib/    # shared gRPC interface + generated types (proto + build.rs live here)
 ├── ebpf/                    # eBPF program loaded by nullnet-client (nightly toolchain)
@@ -66,10 +66,8 @@ after that backup are discarded by rollback. Repeating a successful prepare, dep
 is a no-op; retrying a failed preparation reuses its original pre-deployment backup. All three
 scripts take no arguments.
 
-Starting the nodes together shortens but does not eliminate the mixed-revision window. An
-unexpected service restart after preparation can also start its new on-disk binary early. Adjacent
-revisions must therefore remain wire-compatible; otherwise, split the protocol change into
-backward-compatible stages.
+The VXLAN-only release changes the control protocol. Schedule a maintenance window, stop the
+old clients before replacing the server, and start all clients on the matching revision.
 
 ## Usage
 
@@ -77,7 +75,6 @@ backward-compatible stages.
 
 - set environment variables (in `members/nullnet-server/.env`)
   ```
-  NET_TYPE=VXLAN
   CERT_ENCRYPTION_KEY=<32 raw bytes or 64 hex chars>
   JWT_SIGNING_KEY=<32 raw bytes or 64 hex chars>
   MFA_ENCRYPTION_KEY=<32 raw bytes or 64 hex chars>
@@ -85,7 +82,6 @@ backward-compatible stages.
   ADMIN_BOOTSTRAP_USERNAME=admin              # only used the first time the users table is empty
   ADMIN_BOOTSTRAP_PASSWORD=<a real password>  # ditto — defaults to admin/admin if either is unset
   PROXY_IP=192.168.1.100
-  ENCRYPTION_ENABLED=true
   INGRESS_ALLOW_TCP_PORTS=22,8080   # inbound TCP listeners every node accepts
   INGRESS_ALLOW_UDP_PORTS=          # inbound UDP listeners (e.g. Swarm gossip 7946)
   EGRESS_ALLOW_TCP_PORTS=           # outbound TCP dsts (e.g. 80,443 for updates)
@@ -133,13 +129,11 @@ backward-compatible stages.
   a per-initiator egress edge to this host. If unset, egress is disabled (the trigger is rejected
   with "PROXY_IP is not configured") — ingress still works.
 
-  `ENCRYPTION_ENABLED` toggles per-tunnel VLAN/VXLAN encryption (AES-256-GCM for VLAN, XFRM/MACsec
-  for VXLAN) and **defaults to `true`** — omit it to keep encryption on. Set it to `false`/`0`/`no`
-  to run tunnels unencrypted instead (a bare vxlan/veth link, no XFRM SA/policy or MACsec).
+  VXLAN is the only supported transport. All edges require encryption.
 
   The four `{INGRESS,EGRESS}_ALLOW_{TCP,UDP}_PORTS` lists are the **global** host-NIC firewall
   allowlist — decided here once (single point of decision) and delivered to every node in its
-  `NetworkType` response at startup. They apply uniformly to all clients (matched on destination
+  `GetFirewallPolicy` response at startup. They apply uniformly to all clients (matched on destination
   port). **Put `22` in `INGRESS_ALLOW_TCP_PORTS`** or every strict node loses SSH the moment its
   client starts. A node that needs name resolution / time sync needs `EGRESS_ALLOW_UDP_PORTS=53,123`;
   DHCP renewal needs `67` (and inbound `68` for broadcast replies). The gateway node (the one whose
@@ -319,20 +313,10 @@ backward-compatible stages.
   healthy window; renewed congestion immediately returns the rate to zero. Stable queues do not
   activate it, and only sustained successful probes under traffic remove the limit (idle time does
   not count as recovery). Every client IP gets its own group, generation, and encryption key.
-  Across hosts each group has its own IPsec associations. A standard group creates a VXLAN carrier,
-  and multiplexed groups reuse the least-loaded live carrier. When both agents support inner-address
-  IPsec and the iptables u32 matcher, multiplexed ingress carries ESP inside VXLAN on UDP 4791.
-  The underlay can see the VNI, generation tag and per-edge tunnel addresses. IPsec authenticates and
-  encrypts the original packet. Agents create the private XFRM routing namespace on demand and
-  release it after its final edge retires.
-  Older peers and standard groups use IPsec around the UDP 4791 carrier. On one host,
-  standard ingress creates a dedicated veth pair, MACsec endpoints and workload interfaces on
-  demand. Multiplexed ingress shares workload attachments and places up to 64 edges on each
-  underlying veth pair. Each pair has its own traffic-control receive block. Nullnet creates the pair
-  and its classifier holder on demand and removes both when their last edge retires.
-  Nullnet allocates shared traffic-control block IDs upwards from `0x4e700000` and skips IDs
-  present at agent startup. Use lower IDs for independently managed blocks created at runtime.
-  Each group accepts decrypted traffic only on its own MACsec interface.
+  Across hosts, groups use VXLAN on UDP 4791. On the same host they use a veth pair.
+  Dedicated ingress creates a carrier on demand. Multiplexed ingress shares the carrier
+  and workload attachments while retaining independent client keys and replay windows.
+  The last group's teardown releases the shared carrier.
 - `backends = ["peer-a", "peer-b"]` lists services this service may trigger. A peer with a nonzero
   `port` uses that port as its trigger; a declared portless peer remains saved but installs no
   trigger. A service may include itself; same-replica traffic remains a normal backend session.
@@ -457,7 +441,7 @@ backward-compatible stages.
   > returns, ICMP (always, both directions — echo + PMTUD), and the port allowlist. That allowlist is
   > **no longer set here** — it is decided globally on `nullnet-server` (the four
   > `{INGRESS,EGRESS}_ALLOW_{TCP,UDP}_PORTS` variables) and delivered to the client in its
-  > `NetworkType` response at startup, so there is a single point of decision. Make sure `22` is in the
+  > `GetFirewallPolicy` response at startup, so there is a single point of decision. Make sure `22` is in the
   > server's `INGRESS_ALLOW_TCP_PORTS` before starting a client over SSH, or the session dies. The
   > gateway-vs-strict posture is likewise derived server-side from `PROXY_IP` — no per-client flag.
   > IPv4 options are supported; TCP/UDP packets that reach the classifier already fragmented fail
@@ -509,17 +493,17 @@ available; results cannot overwrite a configuration edited since activation.
 Backend and egress VXLAN edges create dedicated interfaces on UDP 47890.
 Encrypted ingress uses VNI-filtered group carriers on UDP 4791. Each carrier can host multiple
 independently keyed client groups. Both ports are separate from Docker Swarm’s UDP 4789.
-Allow UDP 4791 between peers for ESP inside VXLAN. This mode requires a kernel with the
-XFRM receive fix for CVE-2026-72463 (Debian 13 package 6.12.113-1 or later). Egress
+Allow UDP 47890 and 4791 between peers. On startup the agent loads the mandatory eBPF
+classifiers for ChaCha20-Poly1305 encryption, authentication, and replay protection.
+A kernel that rejects these programs or their required maps prevents agent startup.
+Upgrade the server and all agents together. Egress
 policy rules use priorities 1000–1015 and protocol 242; reserve these for Nullnet.
 Gateway-local task interception requires the updated server and client, Docker cgroup v2,
-and the iptables cgroup path matcher. An older server keeps gateway-local egress on its
-original host-side forwarding path during a rolling upgrade. Task-side MACsec begins after
-both components are updated. Give each
+and the iptables cgroup path matcher. Upgrade all components together. Give each
 gateway-local task a separate network namespace. If multiple containers share one, Nullnet
 blocks external IPv4 TCP/UDP egress there and reports the conflict until ownership is unique.
 For a registered Docker task on the gateway node, encrypted IPv4 TCP/UDP egress uses a
-task-local OUTPUT hook. It holds the first external packet until the MACsec path is ready.
+task-local OUTPUT hook. It holds the first external packet until the encrypted path is ready.
 Reserve queue 240, packet mark `0x4e6e0001`, conntrack mark bit `0x40000000`,
 routing table 51441 and chain `NN_TASK_EGRESS`
 inside those task namespaces. The hook remains while the task is registered. The route

@@ -18,7 +18,7 @@ The kernel program (`ebpf/src/main.rs`) permits only:
 - **ARP** — next-hop resolution (`main.rs:72`)
 - **TCP to/from `SERVER_IP:CONTROL_PORT`** — gRPC control plane, either direction
   (`verdict_control_plane`, `main.rs:100-109`)
-- **UDP 4789 (VXLAN) or 9999 (forward) to/from a known peer** — data plane
+- **UDP 47890 (VXLAN) to/from a known peer** — data plane
   (`verdict_data_plane`, `main.rs:114-125`)
 
 Everything else is `TC_ACT_SHOT`, including **all ICMP and all IPv6**
@@ -33,8 +33,7 @@ for a real Linux box that the stateless firewall would also drop.
 |---|---|---|---|---|---|---|
 | 1 | ARP | L2 | both | ✅ allowed | — | next-hop resolution (`main.rs:72`) |
 | 2 | gRPC control plane | TCP 50051 | both | ✅ allowed | — | the one app flow that works (`verdict_control_plane`) |
-| 3 | VXLAN data plane | UDP 4789 | both (peers) | ✅ allowed | — | known peers only |
-| 4 | Forward data plane | UDP 9999 | both (peers) | ✅ allowed | — | known peers only |
+| 3 | VXLAN data plane | UDP 47890 | both (peers) | ✅ allowed | — | known peers only |
 | 5 | SSH admin access | TCP 22 | inbound | ❌ dropped | 🔴 critical | enabling over SSH kills the session — console-only today |
 | 6 | Dashboard + SSE | TCP 8080 | inbound | ❌ dropped | 🔴 critical | single HTTPS listener (`http_server/mod.rs:24`) |
 | 7 | ACME / Let's Encrypt | TCP 443 | outbound (+return) | ❌ dropped | 🔴 critical | issuance + 12h renewal (`cert/authority.rs`, `cert_renewal.rs:25`) |

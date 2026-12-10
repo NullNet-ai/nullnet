@@ -61,8 +61,6 @@ service's external destinations, because the destination lives inside each packe
 - **The proxy is a host process in the root namespace** with its overlay bridge
   `br_<id>_c` in root ns too. So TPROXY + an `IP_TRANSPARENT` listener live
   entirely in root ns on the proxy host — no netns/container indirection.
-- **The `forward` module (UDP 9999 L2 relay) is not reusable** — it's the
-  VLAN-mode data plane, mutually exclusive with VXLAN, with no stream/NAT concept.
 - **DNS is a v1 blocker, not a follow-up:** with transparent L4 the *service*
   resolves names itself, so if UDP 53 stays dropped the service can never obtain
   the IP to connect to. Egress is unusable until DNS is brokered. See wrinkles.
