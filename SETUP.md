@@ -502,6 +502,8 @@ available; results cannot overwrite a configuration edited since activation.
 Cross-host backend and egress edges use dedicated VXLAN interfaces on UDP 47890.
 Cross-host ingress uses VNI-filtered VXLAN carriers on UDP 4791. Each ingress carrier can host multiple
 independently keyed client groups. Same-host edges use local interfaces. Both ports are separate from Docker Swarm’s UDP 4789.
+Multiplexed ingress reserves `169.254.240.0/30` in each participating endpoint namespace.
+Creation fails before installing the attachment if an existing non-default IPv4 route overlaps that subnet.
 Allow UDP 47890 and 4791 between peers. On startup the agent loads the mandatory eBPF
 classifiers for ChaCha20-Poly1305 encryption, authentication, and replay protection.
 A kernel that rejects these programs or their required maps prevents agent startup.

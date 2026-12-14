@@ -774,6 +774,34 @@ pub(crate) async fn prune_exited_attachments(
     }
 }
 
+async fn check_shared_subnet(handle: &Handle) -> Result<(), String> {
+    use ipnetwork::Ipv4Network;
+    use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteHeader};
+
+    let subnet = Ipv4Network::new(Ipv4Addr::from(APP_IP), 30).map_err(error)?;
+    let mut request = RouteMessageBuilder::<Ipv4Addr>::new().build();
+    request.header.table = RouteHeader::RT_TABLE_UNSPEC;
+    let mut routes = handle.route().get(request).execute();
+    while let Some(route) = routes.try_next().await.map_err(error)? {
+        let prefix = route.header.destination_prefix_length;
+        if prefix == 0 {
+            continue;
+        }
+        for attr in &route.attributes {
+            if let RouteAttribute::Destination(RouteAddress::Inet(ip)) = attr {
+                let existing = Ipv4Network::new(*ip, prefix).map_err(error)?;
+                if existing.contains(subnet.network()) || subnet.contains(existing.network()) {
+                    return Err(format!(
+                        "shared attachment subnet {}/30 overlaps existing route {existing} in endpoint namespace",
+                        subnet.network()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn attachment(
     handle: &Handle,
     cache: &BridgeIpCache,
@@ -813,7 +841,10 @@ async fn attachment(
                 peer,
                 LOCAL_EDGE_GROUP_BASE | id,
             ),
-            None => (APP_NAME.into(), APP_IP, 30, GATEWAY_IP, GROUP),
+            None => {
+                check_shared_subnet(&namespace.handle).await?;
+                (APP_NAME.into(), APP_IP, 30, GATEWAY_IP, GROUP)
+            }
         };
         let (outer, inner, mac) =
             attachment_pair(handle, &namespace, &name, &inner_name, serial, group).await?;
@@ -2032,6 +2063,25 @@ mod tests {
         assert_ne!(transport, 0);
         assert_ne!(transport, other_transport);
         let cache = BridgeIpCache::new();
+        let conflict = RouteMessageBuilder::<Ipv4Addr>::new()
+            .destination_prefix(Ipv4Addr::from(GATEWAY_IP), 32)
+            .output_interface(1)
+            .table_id(10001)
+            .build();
+        handle
+            .handle
+            .route()
+            .add(conflict.clone())
+            .execute()
+            .await
+            .unwrap();
+        let failure = attachment(&handle.handle, &cache, None, &engine, None)
+            .await
+            .err()
+            .expect("overlap must reject the attachment");
+        assert!(failure.contains("169.254.240.0/30 overlaps existing route"));
+        assert!(get_link_by_name(&handle.handle, APP_NAME).await.is_err());
+        handle.handle.route().del(conflict).execute().await.unwrap();
         let first = attachment(&handle.handle, &cache, None, &engine, None)
             .await
             .unwrap();
