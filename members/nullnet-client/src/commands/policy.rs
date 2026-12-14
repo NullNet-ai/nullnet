@@ -34,7 +34,7 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell, Semaphore};
 #[path = "../../../../shared/policy.rs"]
 #[allow(dead_code)]
 pub(crate) mod types;
-use types::{APP_IP, GATEWAY_IP, GROUP, GROUP_PORT, MAX_GENERATION, OutKey, Rule};
+use types::{APP_IP, GROUP, GROUP_PORT, MAX_GENERATION, OutKey, Rule};
 unsafe impl aya::Pod for OutKey {}
 unsafe impl aya::Pod for Rule {}
 
@@ -136,6 +136,7 @@ struct CarrierState {
     operations: AtomicUsize,
 }
 struct Attachment {
+    gateway: Option<u32>,
     app_ip: u32,
     namespace: Arc<EndpointNamespace>,
     outer: u32,
@@ -190,8 +191,8 @@ impl Attachment {
             .destination_prefix(Ipv4Addr::from(peer), 32)
             .output_interface(self.inner)
             .pref_source(Ipv4Addr::from(self.app_ip));
-        if self.app_ip == APP_IP {
-            route.gateway(Ipv4Addr::from(GATEWAY_IP)).build()
+        if let Some(gateway) = self.gateway {
+            route.gateway(Ipv4Addr::from(gateway)).build()
         } else {
             route
                 .scope(rtnetlink::packet_route::route::RouteScope::Link)
@@ -774,11 +775,14 @@ pub(crate) async fn prune_exited_attachments(
     }
 }
 
-async fn check_shared_subnet(handle: &Handle) -> Result<(), String> {
+async fn shared_subnet(handle: &Handle) -> Result<u32, String> {
     use ipnetwork::Ipv4Network;
     use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteHeader};
 
-    let subnet = Ipv4Network::new(Ipv4Addr::from(APP_IP), 30).map_err(error)?;
+    // Exclude the reserved first and last /24 of IPv4 link-local space.
+    const FIRST: u32 = u32::from_be_bytes([169, 254, 1, 0]);
+    const LAST: u32 = u32::from_be_bytes([169, 254, 254, 255]);
+    let mut available = vec![true; ((LAST - FIRST + 1) / 4) as usize];
     let mut request = RouteMessageBuilder::<Ipv4Addr>::new().build();
     request.header.table = RouteHeader::RT_TABLE_UNSPEC;
     let mut routes = handle.route().get(request).execute();
@@ -790,16 +794,23 @@ async fn check_shared_subnet(handle: &Handle) -> Result<(), String> {
         for attr in &route.attributes {
             if let RouteAttribute::Destination(RouteAddress::Inet(ip)) = attr {
                 let existing = Ipv4Network::new(*ip, prefix).map_err(error)?;
-                if existing.contains(subnet.network()) || subnet.contains(existing.network()) {
-                    return Err(format!(
-                        "shared attachment subnet {}/30 overlaps existing route {existing} in endpoint namespace",
-                        subnet.network()
-                    ));
+                let start = u32::from(existing.network()).max(FIRST);
+                let end = u32::from(existing.broadcast()).min(LAST);
+                if start <= end {
+                    available[((start - FIRST) / 4) as usize..=((end - FIRST) / 4) as usize]
+                        .fill(false);
                 }
             }
         }
     }
-    Ok(())
+    let preferred = ((APP_IP - FIRST) / 4) as usize;
+    (preferred..available.len())
+        .chain(0..preferred)
+        .find(|&slot| available[slot])
+        .map(|slot| FIRST + slot as u32 * 4)
+        .ok_or_else(|| {
+            "no unused link-local /30 for shared attachment in endpoint namespace".into()
+        })
 }
 
 async fn attachment(
@@ -842,13 +853,14 @@ async fn attachment(
                 LOCAL_EDGE_GROUP_BASE | id,
             ),
             None => {
-                check_shared_subnet(&namespace.handle).await?;
-                (APP_NAME.into(), APP_IP, 30, GATEWAY_IP, GROUP)
+                let base = shared_subnet(&namespace.handle).await?;
+                (APP_NAME.into(), base + 2, 30, base + 1, GROUP)
             }
         };
         let (outer, inner, mac) =
             attachment_pair(handle, &namespace, &name, &inner_name, serial, group).await?;
         let link = Attachment {
+            gateway: dedicated.is_none().then_some(neighbor),
             app_ip,
             namespace: namespace.clone(),
             outer,
@@ -907,6 +919,7 @@ async fn attachment(
 
 async fn root_delivery(
     handle: &Handle,
+    app_ip: u32,
     namespace: &Arc<EndpointNamespace>,
 ) -> Result<Arc<Attachment>, String> {
     ROOT_DELIVERY
@@ -942,7 +955,8 @@ async fn root_delivery(
                     .await
                     .map_err(|e| e.to_str().to_owned())?;
                 Ok::<_, String>(Arc::new(Attachment {
-                    app_ip: APP_IP,
+                    app_ip,
+                    gateway: None,
                     namespace: namespace.clone(),
                     outer,
                     inner,
@@ -1149,7 +1163,7 @@ async fn install_group(
         && message.docker_container.is_none()
         && !transport.peer_container
     {
-        match root_delivery(&engine.handle, &output.namespace).await {
+        match root_delivery(&engine.handle, output.app_ip, &output.namespace).await {
             Ok(value) => Some(value),
             Err(value) => {
                 let cleanup = output
@@ -1534,6 +1548,7 @@ mod tests {
     #[ignore = "requires an isolated network namespace"]
     async fn failed_peer_route_reports_operation_and_kernel_error() {
         let endpoint = Attachment {
+            gateway: Some(types::GATEWAY_IP),
             app_ip: APP_IP,
             namespace: EndpointNamespace::root().await.unwrap(),
             inner: u32::MAX,
@@ -2063,8 +2078,35 @@ mod tests {
         assert_ne!(transport, 0);
         assert_ne!(transport, other_transport);
         let cache = BridgeIpCache::new();
+        let link_local_route = RouteMessageBuilder::<Ipv4Addr>::new()
+            .destination_prefix(Ipv4Addr::new(169, 254, 0, 0), 16)
+            .output_interface(1)
+            .table_id(10001)
+            .build();
+        handle
+            .handle
+            .route()
+            .add(link_local_route.clone())
+            .execute()
+            .await
+            .unwrap();
+        assert!(
+            attachment(&handle.handle, &cache, None, &engine, None)
+                .await
+                .err()
+                .expect("link-local space is occupied")
+                .contains("no unused link-local /30")
+        );
+        assert!(get_link_by_name(&handle.handle, APP_NAME).await.is_err());
+        handle
+            .handle
+            .route()
+            .del(link_local_route)
+            .execute()
+            .await
+            .unwrap();
         let conflict = RouteMessageBuilder::<Ipv4Addr>::new()
-            .destination_prefix(Ipv4Addr::from(GATEWAY_IP), 32)
+            .destination_prefix(Ipv4Addr::from(types::GATEWAY_IP), 32)
             .output_interface(1)
             .table_id(10001)
             .build();
@@ -2075,16 +2117,12 @@ mod tests {
             .execute()
             .await
             .unwrap();
-        let failure = attachment(&handle.handle, &cache, None, &engine, None)
-            .await
-            .err()
-            .expect("overlap must reject the attachment");
-        assert!(failure.contains("169.254.240.0/30 overlaps existing route"));
-        assert!(get_link_by_name(&handle.handle, APP_NAME).await.is_err());
-        handle.handle.route().del(conflict).execute().await.unwrap();
         let first = attachment(&handle.handle, &cache, None, &engine, None)
             .await
             .unwrap();
+        assert_eq!(first.app_ip, APP_IP + 4);
+        assert_eq!(first.gateway, Some(types::GATEWAY_IP + 4));
+        handle.handle.route().del(conflict).execute().await.unwrap();
         let second = attachment(&handle.handle, &cache, None, &engine, None)
             .await
             .unwrap();
