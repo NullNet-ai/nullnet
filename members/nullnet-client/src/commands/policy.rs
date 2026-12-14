@@ -1299,14 +1299,6 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
     let Some(engine) = engine else {
         return Ok(false);
     };
-    let page = {
-        let edges = engine.edges.lock().unwrap();
-        let Some(edge) = edges.get(name) else {
-            return Ok(false);
-        };
-        types::shard(edge.rule.local)
-    };
-    let mut users = engine.pages.lock(page).await;
     let (local, dedicated, carrier_id, vni, removed, map_error) = {
         let mut edges = engine.edges.lock().unwrap();
         let Some(edge) = edges.get(name) else {
@@ -1365,15 +1357,6 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
     if let Some(value) = map_error {
         cleanup_errors.push(value);
     }
-    *users -= removed.len();
-    if *users == 0 {
-        engine.forget_page(page);
-        if let Err(e) = engine.pages.change(page, users, false).await {
-            cleanup_errors.push(e);
-        }
-    } else {
-        drop(users);
-    }
     for (_, edge) in &removed {
         if dedicated.is_none()
             && let Err(value) = edge.attachment.release_route(edge.key.peer).await
@@ -1401,6 +1384,20 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
         && let Err(value) = engine.release_local_carrier(vni).await
     {
         cleanup_errors.push(value);
+    }
+    // Keep page ownership until every retryable cleanup step succeeds.
+    if cleanup_errors.is_empty() {
+        let page = types::shard(removed[0].1.rule.local);
+        let mut users = engine.pages.lock(page).await;
+        if *users == removed.len() {
+            engine.forget_page(page);
+            match engine.pages.change(page, users, false).await {
+                Ok(mut users) => *users = 0,
+                Err(error) => cleanup_errors.push(error),
+            }
+        } else {
+            *users -= removed.len();
+        }
     }
     let result = if cleanup_errors.is_empty() {
         Ok(true)
@@ -1880,7 +1877,26 @@ mod tests {
         let client_701 = Ipv4Addr::from(u32::from(server_ip(701)) + 2);
         assert_eq!(cache.get(server_ip(701)).as_deref(), Some("nnps1"));
         assert_eq!(cache.get(client_701).as_deref(), Some("nnpc1"));
+        // A failed route deletion must leave a retryable edge and its neighbor's shard intact.
+        for (side, task) in [("c", "nnpc2"), ("s", "nnps2")] {
+            setup(&same_host_message(702, side, task, 14), &handle, &cache)
+                .await
+                .unwrap();
+        }
+        ready(702).await.unwrap();
+        let (attachment, peer) = {
+            let edges = active.edges.lock().unwrap();
+            let edge = &edges["ns_701_c"];
+            (edge.attachment.clone(), edge.key.peer)
+        };
+        let routes = attachment.namespace.handle.route();
+        routes.del(attachment.route(peer)).execute().await.unwrap();
+        assert!(retire("ns_701_c", &cache).await.is_err());
+        routes.add(attachment.route(peer)).execute().await.unwrap();
         assert!(retire("ns_701_c", &cache).await.unwrap());
+        heartbeat(&[1; 16], &cache).await.unwrap();
+        assert!(ping("nnpc2", server_ip(702)).await);
+        assert!(retire("ns_702_s", &cache).await.unwrap());
         assert!(cache.get(server_ip(701)).is_none());
         assert!(cache.get(client_701).is_none());
         assert!(!ping("nnpc1", server_ip(701)).await);
@@ -1889,7 +1905,7 @@ mod tests {
             Some("normal0")
         );
         heartbeat(&[1; 16], &cache).await.unwrap();
-        // Reuse this slot with a new group key on only one side. MACsec
+        // Reuse this slot with a new group key on only one side. edge authentication
         // must reject the traffic even though the policy and route are ready.
         let client = same_host_message(701, "c", "nnpc1", 13);
         let mut server = same_host_message(701, "s", "nnps1", 13);
