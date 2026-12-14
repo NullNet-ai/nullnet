@@ -106,3 +106,20 @@ jobs:
         env:
           NULLNET_BIN_PATH: ${{ github.workspace }}/target/bpfel-unknown-none/release/nullnet
         run: cargo clippy -p nullnet-client --all-features --release -- -D warnings
+
+      - name: Verify the release crypto object against libsodium and over HTTPS
+        env:
+          NULLNET_BIN_PATH: ${{ github.workspace }}/target/bpfel-unknown-none/release/nullnet
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libsodium-dev linux-tools-common "linux-tools-$(uname -r)" iproute2 iputils-ping
+          cargo build --locked --release -p nullnet-client --example edge_crypto_probe
+          sudo members/nullnet-client/check-kernel.sh target/release/nullnet-client
+          sudo unshare --mount --net --propagation private -- bash -ec '
+            mkdir -p /run/netns
+            mount -t tmpfs tmpfs /run/netns
+            mount -t bpf bpf /sys/fs/bpf
+            for test in edge_crypto edge_crypto_wire; do
+              python3 "ebpf/tests/$test.py" target/release/examples/edge_crypto_probe "${1}-edge-crypto"
+            done
+          ' _ "$NULLNET_BIN_PATH"

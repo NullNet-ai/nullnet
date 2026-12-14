@@ -54,7 +54,7 @@ def check(pin, work):
         command(*inside("client", "ping", "-c", 1, "-W", 2, "192.0.2.2"))
         pem = work / "cert.pem"
         secret = work / "key.pem"
-        command("openssl", "req", "-quiet", "-x509", "-nodes", "-newkey", "rsa:2048",
+        command("openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048",
                 "-subj", "/CN=server", "-addext", "subjectAltName=IP:192.0.2.2",
                 "-keyout", secret, "-out", pem, "-days", 1)
         payload = os.urandom(256 * 1024)

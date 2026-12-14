@@ -1,4 +1,4 @@
-//! Load detached packet programs for the edge crypto experiment. No interface is attached.
+//! Load detached packet programs for the edge encryption regression tests.
 use aya::{Ebpf, programs::SchedClassifier};
 use std::path::PathBuf;
 
