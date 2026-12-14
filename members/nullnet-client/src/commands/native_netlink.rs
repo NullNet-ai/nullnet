@@ -1,4 +1,4 @@
-//! Acknowledged generic-Netlink and XFRM requests on bounded blocking workers.
+//! Acknowledged Netlink requests on bounded blocking workers.
 use netlink_sys::{Socket, SocketAddr};
 use std::io;
 use std::os::fd::AsRawFd;

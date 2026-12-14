@@ -17,7 +17,20 @@ NullNet architecture is made of three components that coordinate over a gRPC con
 
 An external request opens one direct ingress edge from the proxy to its target service. <br>
 When a service sends traffic to a declared backend, the first packet opens that direct backend edge; the backend's own outgoing edges remain closed until it sends traffic itself. <br>
-Each link is isolated and only stays open while it is being used. Encrypted ingress groups have independent keys and policy state while standard and multiplexed groups share the same reusable VXLAN carrier implementation; backend and egress links retain dedicated VXLAN interfaces.
+Each edge receives a fresh master key through the TLS control channel. The endpoints derive separate directional keys for eBPF ChaCha20-Poly1305 and track authenticated receive sequences independently. Cross-host traffic uses VXLAN. Same-host traffic uses local interfaces. Multiplexed ingress can share a carrier while keeping separate forwarding rules, keys and replay windows for each client edge.
+
+### Verified ingress throughput
+
+On two Debian 13 hosts running Linux `6.12.121+deb13-amd64`, the individual 120-second HTTPS lab cases split their offered load equally across same-host and cross-host traffic. The highest passing combined offers on Nullnet `45a2f12` were:
+
+| Case | Highest passing offer | Next tested failure |
+|---|---:|---:|
+| Cold dedicated | 100/s | 150/s |
+| Forced multiplexed | 950/s | 1,000/s |
+| Warm | 1,500/s | 1,600/s |
+| Direct HTTPS with Nullnet stopped | 1,700/s | 1,800/s |
+
+The [earlier throughput report](Nullnet-Ingress-Throughput.pdf) and [multiplexed timings](Nullnet-Multiplexed-Ingress-Timings.pdf) describe the pre-eBPF implementation.
 
 The result: there is no broad "internal network" for an attacker to roam around inside if they break in somewhere.<br>
 The only paths that exist are the narrow, temporary ones carrying legitimate traffic as determined by the current network activity and defined topology. <br>

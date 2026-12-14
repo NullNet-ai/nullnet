@@ -194,12 +194,11 @@ message VxlanSetup {
   // Set on the gateway's edge: forward tunnelled external-bound packets to the
   // internet (kernel ip_forward + MASQUERADE); the Cilium egress-gateway model.
   optional bool egress_intercept = 13;
-  // AES-256 key sent identically to both endpoints. Group ingress carries its
+  // Per-edge master key distributed to both endpoints over the control channel. Group ingress carries its
   // independently keyed transport in `group_transport`; other VXLAN edges
   // use this field directly.
   bytes encryption_key = 14;
   // VXLAN UDP destination port (replaces the IANA-standard 4789 default).
-  // XFRM policies select by outer host pair, destination port, and mark.
   uint32 dstport = 15;
   reserved 16;
   GroupTransport group_transport = 17;
@@ -213,8 +212,6 @@ message VxlanTeardown {
   string ns_name = 2;
   string br_name = 3;
   optional string docker_container = 4;
-  // local_ip/remote_ip/dstport: needed to remove this tunnel's XFRM SA +
-  // policy pair (same values used to install them in VxlanSetup).
   string local_ip = 5;
   string remote_ip = 6;
   uint32 dstport = 7;

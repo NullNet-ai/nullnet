@@ -767,7 +767,7 @@ async fn handle_vxlan_teardown(
     );
 
     // Acked last: the server frees the net id on this, so every kernel object
-    // named after it — bridge, veth/macsec pair, XFRM SA, DNAT — must already
+    // named after it — links, crypto maps and DNAT — must already
     // be gone.
     if local_cleanup_ok && teardown_result.is_ok() {
         ack_control(&outbound, ack_id, &grpc, "vxlan_teardown").await;

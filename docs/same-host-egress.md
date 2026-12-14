@@ -1,10 +1,8 @@
 # Same-host egress
 
-Encrypted VXLAN now attaches the initiator endpoint to the registered task. Its OUTPUT
-queue holds the first external TCP or UDP packet until both ends are ready, then a marked
-route sends it over MACsec. Task-side masquerading gives the gateway an overlay address
-for the reply. The gateway applies the existing policy and tracks the decrypted flow.
-The direct-routing design below documents the unencrypted path and its original motivation.
+The initiator endpoint attaches to the registered task. Its OUTPUT queue holds the first external TCP or UDP packet while the controller sets up the edge. A marked route sends admitted traffic through the local eBPF encryption classifier. Task-side masquerading gives the gateway an overlay address for the reply. The gateway authenticates the frame before forwarding it. If discovery temporarily loses a registered task’s namespace, the client retains the pinned namespace and blocks external TCP/UDP until ownership is resolved.
+
+The sections below record earlier implementations and their verification. Current installation and operating requirements are in [SETUP.md](../SETUP.md).
 
 ## Gateway-local egress verification for PR #250
 

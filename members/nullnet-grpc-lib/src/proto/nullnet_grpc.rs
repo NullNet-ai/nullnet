@@ -145,13 +145,12 @@ pub struct VxlanSetup {
     /// internet (kernel ip_forward + MASQUERADE); the Cilium egress-gateway model.
     #[prost(bool, optional, tag = "13")]
     pub egress_intercept: ::core::option::Option<bool>,
-    /// AES-256 key sent identically to both endpoints. Group ingress carries its
+    /// Per-edge master key distributed to both endpoints over the control channel. Group ingress carries its
     /// independently keyed transport in `group_transport`; other VXLAN edges
     /// use this field directly.
     #[prost(bytes = "vec", tag = "14")]
     pub encryption_key: ::prost::alloc::vec::Vec<u8>,
     /// VXLAN UDP destination port (replaces the IANA-standard 4789 default).
-    /// XFRM policies select by outer host pair, destination port, and mark.
     #[prost(uint32, tag = "15")]
     pub dstport: u32,
     #[prost(message, optional, tag = "17")]
@@ -171,8 +170,6 @@ pub struct VxlanTeardown {
     pub br_name: ::prost::alloc::string::String,
     #[prost(string, optional, tag = "4")]
     pub docker_container: ::core::option::Option<::prost::alloc::string::String>,
-    /// local_ip/remote_ip/dstport: needed to remove this tunnel's XFRM SA +
-    /// policy pair (same values used to install them in VxlanSetup).
     #[prost(string, tag = "5")]
     pub local_ip: ::prost::alloc::string::String,
     #[prost(string, tag = "6")]

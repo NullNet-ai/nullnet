@@ -29,9 +29,15 @@ plus the shared gRPC interface.
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   ```
 
-Encrypted VXLAN ingress requires Linux VXLAN VNI filtering (`vnifilter`, available in mainline
-Linux since 5.18). Nullnet uses it to run several metadata VXLAN carriers on UDP 4791 and assign
-each live client group to exactly one carrier.
+The verified client platform is Debian 13 amd64 with Linux `6.12.121+deb13-amd64`. Client kernels must load the supplied TC classifiers, including bounded BPF loops, BTF-typed spin locks and hash-of-maps policy shards. Cross-host ingress needs metadata VXLAN with VNI filtering and GBP. Gateway-local task interception needs cgroup v2, the iptables cgroup path matcher and NFQUEUE. The client also uses the iptables u32 matcher. Kernel version alone does not establish compatibility.
+
+Run this as root to check a candidate client before activation:
+
+```sh
+members/nullnet-client/check-kernel.sh target/release/nullnet-client
+```
+
+The check loads the embedded programs, publishes and releases one page of all four policy maps, then tests the network features in a temporary namespace. It exits nonzero on failure. Initial client setup and upgrade preparation run this check automatically.
 
 The repository should be cloned under `/root` so the provided `setup-*.sh` scripts and
 `.service` units work without changes.
@@ -47,7 +53,7 @@ component without restarting it:
 ./prepare.sh
 ```
 
-Only after preparation succeeds everywhere, run `deploy.sh` on all nodes together. It only
+When upgrading from a revision that predates the kernel check, run the newly fetched `./prepare.sh` a second time on each client host to verify the candidate before activation. Only after preparation succeeds everywhere, run `deploy.sh` on all nodes together. It only
 restarts the components recorded during preparation, with the client last:
 
 ```
@@ -62,8 +68,8 @@ Runtime `.env` files, certificates, service definitions, and the database are le
 place. `prepare.sh` saves the current commit and binaries under `/opt/nullnet/previous`. When server
 migrations changed, it also creates a verified online SQLite backup there. Run `./rollback.sh` to
 restore the commit and binaries, plus the database when it was backed up. Database writes made
-after that backup are discarded by rollback. Repeating a successful prepare, deploy, or rollback
-is a no-op; retrying a failed preparation reuses its original pre-deployment backup. All three
+after that backup are discarded by rollback. Repeated preparation rechecks client compatibility and reuses the built binaries. Repeating a completed deploy or rollback
+leaves the running services in place; retrying a failed preparation reuses its original pre-deployment backup. All three
 scripts take no arguments.
 
 The VXLAN-only release changes the control protocol. Schedule a maintenance window, stop the
@@ -490,9 +496,9 @@ details. Stop observation to restore the saved config and review added/unused
 backends. Applying updates only backend lists. Completed observations remain
 available; results cannot overwrite a configuration edited since activation.
 
-Backend and egress VXLAN edges create dedicated interfaces on UDP 47890.
-Encrypted ingress uses VNI-filtered group carriers on UDP 4791. Each carrier can host multiple
-independently keyed client groups. Both ports are separate from Docker Swarm’s UDP 4789.
+Cross-host backend and egress edges use dedicated VXLAN interfaces on UDP 47890.
+Cross-host ingress uses VNI-filtered VXLAN carriers on UDP 4791. Each ingress carrier can host multiple
+independently keyed client groups. Same-host edges use local interfaces. Both ports are separate from Docker Swarm’s UDP 4789.
 Allow UDP 47890 and 4791 between peers. On startup the agent loads the mandatory eBPF
 classifiers for ChaCha20-Poly1305 encryption, authentication, and replay protection.
 A kernel that rejects these programs or their required maps prevents agent startup.
