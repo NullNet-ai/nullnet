@@ -5,7 +5,7 @@ use super::{RtNetLinkHandle, endpoint_namespace::EndpointNamespace, native_vxlan
 use crate::nfqueue::BridgeIpCache;
 use aya::{
     Ebpf,
-    maps::{Array, HashMap as BpfMap, MapData},
+    maps::{Array, MapData},
     programs::SchedClassifier,
 };
 use futures::TryStreamExt;
@@ -62,17 +62,21 @@ type AttachmentCell = Arc<OnceCell<Arc<Attachment>>>;
 static ATTACHMENTS: LazyLock<Mutex<HashMap<AttachmentKey, AttachmentCell>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+mod shards;
+use shards::Sharded;
+
 struct Maps {
-    outgoing: BpfMap<MapData, OutKey, Rule>,
-    incoming: BpfMap<MapData, u32, Rule>,
+    outgoing: Sharded<OutKey, Rule>,
+    incoming: Sharded<u32, Rule>,
     deadline: Array<MapData, u64>,
-    tx: BpfMap<MapData, u64, [u64; 6]>,
-    rx: BpfMap<MapData, u64, [u64; 262]>,
+    tx: Sharded<u64, [u64; 6]>,
+    rx: Sharded<u64, [u64; 262]>,
 }
 struct Engine {
     _programs: Ebpf,
     handle: Handle,
     blocks: PolicyBlocks,
+    pages: shards::Pages,
     maps: Mutex<Maps>,
     carriers: Mutex<HashMap<u64, Arc<Carrier>>>,
     local_carriers: Mutex<LocalCarriers>,
@@ -284,25 +288,24 @@ async fn engine(handle: &Handle) -> Result<Arc<Engine>, String> {
         deadline
             .set(0, &HEARTBEAT.load(Ordering::Acquire), 0)
             .map_err(error)?;
+        let factory = shards::Factory::new(&bpf)?;
         let maps = Maps {
-            tx: BpfMap::try_from(bpf.take_map("TX").ok_or("Missing TX map")?).map_err(error)?,
-            rx: BpfMap::try_from(bpf.take_map("RX").ok_or("Missing RX map")?).map_err(error)?,
-            outgoing: BpfMap::try_from(
-                bpf.take_map("POLICY_OUT")
-                    .ok_or("Policy sender map missing")?,
-            )
-            .map_err(error)?,
-            incoming: BpfMap::try_from(
-                bpf.take_map("POLICY_IN")
-                    .ok_or("Policy receiver map missing")?,
-            )
-            .map_err(error)?,
+            tx: factory.table(&mut bpf, "POLICY_TX")?,
+            rx: factory.table(&mut bpf, "POLICY_RX")?,
+            outgoing: factory.table(&mut bpf, "POLICY_OUT")?,
+            incoming: factory.table(&mut bpf, "POLICY_IN")?,
             deadline,
         };
         Ok::<_, String>(Arc::new(Engine {
             _programs: bpf,
             handle,
             blocks: PolicyBlocks::new(outgoing.as_raw_fd(), incoming).map_err(error)?,
+            pages: shards::Pages::new([
+                maps.tx.directory.clone(),
+                maps.rx.directory.clone(),
+                maps.incoming.directory.clone(),
+                maps.outgoing.directory.clone(),
+            ]),
             maps: Mutex::new(maps),
             carriers: Mutex::new(HashMap::new()),
             local_carriers: Mutex::default(),
@@ -316,6 +319,14 @@ async fn engine(handle: &Handle) -> Result<Arc<Engine>, String> {
 }
 
 impl Engine {
+    fn forget_page(&self, page: u32) {
+        let mut maps = self.maps.lock().unwrap();
+        maps.tx.forget(page);
+        maps.rx.forget(page);
+        maps.incoming.forget(page);
+        maps.outgoing.forget(page);
+    }
+
     async fn create_local_pair(
         &self,
         handle: &Handle,
@@ -1111,53 +1122,68 @@ async fn install_group(
     } else {
         None
     };
-    let map_result = {
-        let mut edges = engine.edges.lock().unwrap();
-        let mut maps = engine.maps.lock().unwrap();
-        (|| -> Result<(), String> {
-            let mut rule = rule;
-            if local_transport {
-                let target = delivery.as_ref().unwrap_or(&output);
-                rule.output = target.outer;
-                rule.mac = target.mac;
-            }
-            let tx = types::wire_id(rule.generation, peer_ip);
-            let rx = types::wire_id(rule.generation, local_ip);
-            maps.tx
-                .insert(&tx, &super::edge_crypto::key(&master, tx), 1)
-                .map_err(error)?;
-            if let Err(e) = maps
-                .rx
-                .insert(&rx, &super::edge_crypto::key(&master, rx), 1)
-            {
-                maps.tx.remove(&tx).map_err(error)?;
-                return Err(error(e));
-            }
-            let install = maps.outgoing.insert(&key, &rule, 1).and_then(|_| {
-                maps.incoming.insert(&local_ip, &rule, 1).inspect_err(|_| {
-                    let _ = maps.outgoing.remove(&key);
-                })
-            });
-            if let Err(e) = install {
-                maps.rx.remove(&rx).map_err(error)?;
-                maps.tx.remove(&tx).map_err(error)?;
-                return Err(error(e));
-            }
-            edges.insert(
-                message.ns_name.clone(),
-                GroupEdge {
-                    dedicated_wire,
-                    key,
-                    rule,
-                    attachment: output.clone(),
-                    local: local_transport,
-                    carrier_id,
-                    vni: message.vxlan_id,
-                },
-            );
-            Ok(())
-        })()
-    };
+    let page = types::shard(local_ip);
+    let map_result = async {
+        let mut users = engine.pages.lock(page).await;
+        if *users == 0 {
+            users = engine.pages.change(page, users, true).await?;
+        }
+        let result = {
+            let mut edges = engine.edges.lock().unwrap();
+            let mut maps = engine.maps.lock().unwrap();
+            (|| -> Result<(), String> {
+                let mut rule = rule;
+                if local_transport {
+                    let target = delivery.as_ref().unwrap_or(&output);
+                    rule.output = target.outer;
+                    rule.mac = target.mac;
+                }
+                let tx = types::wire_id(rule.generation, peer_ip);
+                let rx = types::wire_id(rule.generation, local_ip);
+                maps.tx
+                    .insert(&tx, &super::edge_crypto::key(&master, tx), 1)
+                    .map_err(error)?;
+                if let Err(e) = maps
+                    .rx
+                    .insert(&rx, &super::edge_crypto::key(&master, rx), 1)
+                {
+                    maps.tx.remove(&tx).map_err(error)?;
+                    return Err(error(e));
+                }
+                let install = maps.outgoing.insert(&key, &rule, 1).and_then(|_| {
+                    maps.incoming.insert(&local_ip, &rule, 1).inspect_err(|_| {
+                        let _ = maps.outgoing.remove(&key);
+                    })
+                });
+                if let Err(e) = install {
+                    maps.rx.remove(&rx).map_err(error)?;
+                    maps.tx.remove(&tx).map_err(error)?;
+                    return Err(error(e));
+                }
+                edges.insert(
+                    message.ns_name.clone(),
+                    GroupEdge {
+                        dedicated_wire,
+                        key,
+                        rule,
+                        attachment: output.clone(),
+                        local: local_transport,
+                        carrier_id,
+                        vni: message.vxlan_id,
+                    },
+                );
+                Ok(())
+            })()
+        };
+        if result.is_ok() {
+            *users += 1;
+        } else if *users == 0 {
+            engine.forget_page(page);
+            drop(engine.pages.change(page, users, false).await?);
+        }
+        result
+    }
+    .await;
     if let Err(map_error) = map_result {
         let mut cleanup = output
             .release_route(peer_ip)
@@ -1258,10 +1284,10 @@ pub(crate) async fn ready(id: u32) -> Result<bool, String> {
             edge.rule.enabled = 1;
         }
         maps.outgoing
-            .insert(&edge.key, &edge.rule, 0)
+            .insert(&edge.key, &edge.rule, 2)
             .map_err(error)?;
         maps.incoming
-            .insert(&edge.rule.local, &edge.rule, 0)
+            .insert(&edge.rule.local, &edge.rule, 2)
             .map_err(error)?;
         found = true;
     }
@@ -1273,6 +1299,14 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
     let Some(engine) = engine else {
         return Ok(false);
     };
+    let page = {
+        let edges = engine.edges.lock().unwrap();
+        let Some(edge) = edges.get(name) else {
+            return Ok(false);
+        };
+        types::shard(edge.rule.local)
+    };
+    let mut users = engine.pages.lock(page).await;
     let (local, dedicated, carrier_id, vni, removed, map_error) = {
         let mut edges = engine.edges.lock().unwrap();
         let Some(edge) = edges.get(name) else {
@@ -1317,6 +1351,7 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
             );
             for result in results {
                 if let Err(error) = result
+                    && !matches!(error, aya::maps::MapError::KeyNotFound)
                     && !matches!(&error, aya::maps::MapError::SyscallError(e) if e.io_error.raw_os_error() == Some(libc::ENOENT))
                 {
                     map_error.get_or_insert_with(|| error.to_string());
@@ -1329,6 +1364,15 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
     let mut cleanup_errors = Vec::new();
     if let Some(value) = map_error {
         cleanup_errors.push(value);
+    }
+    *users -= removed.len();
+    if *users == 0 {
+        engine.forget_page(page);
+        if let Err(e) = engine.pages.change(page, users, false).await {
+            cleanup_errors.push(e);
+        }
+    } else {
+        drop(users);
     }
     for (_, edge) in &removed {
         if dedicated.is_none()
@@ -1796,13 +1840,13 @@ mod tests {
         for message in [
             same_host_message(701, "c", "nnpc1", 11),
             same_host_message(701, "s", "nnps1", 11),
-            same_host_message(702, "c", "nnpc2", 12),
-            same_host_message(702, "s", "nnps2", 12),
+            same_host_message(768, "c", "nnpc2", 12),
+            same_host_message(768, "s", "nnps2", 12),
         ] {
             setup(&message, &handle, &cache).await.unwrap();
         }
         ready(701).await.unwrap();
-        ready(702).await.unwrap();
+        ready(768).await.unwrap();
 
         assert_eq!(
             route_device("nnpc1", private_service).await.as_deref(),
@@ -1813,15 +1857,15 @@ mod tests {
             Some(APP_NAME)
         );
         assert!(ping("nnpc1", server_ip(701)).await);
-        assert!(ping("nnpc2", server_ip(702)).await);
-        assert!(!ping("nnpc1", server_ip(702)).await);
-        let tcp = tcp_listener(Some("nnps2"), 24702).await;
-        assert!(tcp_echo(Some("nnpc2"), server_ip(702), 24702).await);
+        assert!(ping("nnpc2", server_ip(768)).await);
+        assert!(!ping("nnpc1", server_ip(768)).await);
+        let tcp = tcp_listener(Some("nnps2"), 24768).await;
+        assert!(tcp_echo(Some("nnpc2"), server_ip(768), 24768).await);
         finish_tcp_listener(tcp).await;
         let active = engine(&handle.handle).await.unwrap();
         {
             let maps = active.maps.lock().unwrap();
-            for (id, generation) in [(701, 11), (702, 12)] {
+            for (id, generation) in [(701, 11), (768, 12)] {
                 let server = u32::from(server_ip(id));
                 for direction in [
                     types::wire_id(generation, server + 2),
@@ -1854,15 +1898,15 @@ mod tests {
         setup(&server, &handle, &cache).await.unwrap();
         assert!(ready(701).await.unwrap());
         assert!(!ping("nnpc1", server_ip(701)).await);
-        assert!(ping("nnpc2", server_ip(702)).await);
+        assert!(ping("nnpc2", server_ip(768)).await);
         assert!(get_link_by_name(&handle.handle, "nnp_m1s").await.is_ok());
         assert!(retire("ns_701_s", &cache).await.unwrap());
-        let client_702 = Ipv4Addr::from(u32::from(server_ip(702)) + 2);
+        let client_768 = Ipv4Addr::from(u32::from(server_ip(768)) + 2);
         heartbeat(&[2; 16], &cache).await.unwrap();
-        assert!(cache.get(server_ip(702)).is_none());
-        assert!(cache.get(client_702).is_none());
-        assert!(!ping("nnpc2", server_ip(702)).await);
-        assert!(!retire("ns_702_s", &cache).await.unwrap());
+        assert!(cache.get(server_ip(768)).is_none());
+        assert!(cache.get(client_768).is_none());
+        assert!(!ping("nnpc2", server_ip(768)).await);
+        assert!(!retire("ns_768_s", &cache).await.unwrap());
         assert!(get_link_by_name(&handle.handle, "nnp_m1s").await.is_err());
         destroy_all(&handle).await.unwrap();
         for name in ["nnpc1", "nnps1", "nnpc2", "nnps2"] {
@@ -1977,6 +2021,9 @@ mod tests {
             local: 0x0a00_0604,
             ..Default::default()
         };
+        let page = types::shard(rule.local);
+        let users = engine.pages.lock(page).await;
+        *engine.pages.change(page, users, true).await.unwrap() = 1;
         engine.edges.lock().unwrap().insert(
             "ns_192_c".into(),
             GroupEdge {
@@ -1994,7 +2041,7 @@ mod tests {
             .lock()
             .unwrap()
             .incoming
-            .insert(&rule.local, &rule, 0)
+            .insert(&rule.local, &rule, 1)
             .unwrap();
         assert!(retire("ns_192_c", &cache).await.unwrap());
         assert!(!retire("ns_192_c", &cache).await.unwrap());

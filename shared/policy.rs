@@ -8,6 +8,13 @@ pub const GROUP_PORT: u16 = 4791;
 pub const GROUP: u32 = 0x4e70_0000;
 pub const MAX_GENERATION: u64 = (1 << 40) - 1;
 
+// Each /29 has two endpoints. A page covers 128 consecutive network IDs.
+pub const SHARD_ENTRIES: usize = 256;
+pub const SHARDS: usize = (1 << 21) / (SHARD_ENTRIES / 2);
+pub const fn shard(address: u32) -> u32 {
+    (address & 0x00ff_ffff) / (8 * (SHARD_ENTRIES as u32 / 2))
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct OutKey {

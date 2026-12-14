@@ -63,6 +63,11 @@ static TX: HashMap<u64, Tx, 65536, 1> = HashMap::new();
 #[btf_map]
 static RX: HashMap<u64, Rx, 65536, 1> = HashMap::new();
 
+#[btf_map]
+static POLICY_TX: policy::Shards<u64, Tx> = policy::Shards::new();
+#[btf_map]
+static POLICY_RX: policy::Shards<u64, Rx> = policy::Shards::new();
+
 // A workload cannot select a different edge by writing an ID in its packet.
 #[btf_map]
 static TX_BINDINGS: HashMap<u32, u64, 65536, 1> = HashMap::new();
@@ -238,7 +243,7 @@ fn process(ctx: &TcContext, seal: bool) -> Option<i32> {
             })?
         }
     };
-    transform(ctx, seal, id)?;
+    transform::<false>(ctx, seal, id)?;
     Some(if seal {
         TC_ACT_OK
     } else {
@@ -257,7 +262,7 @@ fn wire_id(ctx: &TcContext) -> Option<u64> {
 }
 
 #[inline(always)]
-fn transform(ctx: &TcContext, seal: bool, id: u64) -> Option<()> {
+fn transform<const POLICY: bool>(ctx: &TcContext, seal: bool, id: u64) -> Option<()> {
     let (mut header, offset, len) = if seal {
         let proto = u16::from_be(ctx.load::<u16>(12).ok()?);
         if !matches!(proto, 0x0800 | 0x0806)
@@ -287,7 +292,11 @@ fn transform(ctx: &TcContext, seal: bool, id: u64) -> Option<()> {
         return None;
     }
     if seal {
-        let entry = TX.get_ptr_mut(&id)?;
+        let entry = if POLICY {
+            unsafe { POLICY_TX.get_value_ptr_mut(&policy::shard(id as u32), &id) }
+        } else {
+            TX.get_ptr_mut(&id)
+        }?;
         let seq = unsafe {
             let lock = addr_of_mut!((*entry).lock);
             bpf_spin_lock(lock);
@@ -309,7 +318,11 @@ fn transform(ctx: &TcContext, seal: bool, id: u64) -> Option<()> {
         ctx.store(ETHERNET, &header, 0).ok()?;
         ctx.store(BODY + len, &expected, 0).ok()?;
     } else {
-        let entry = RX.get_ptr_mut(&id)?;
+        let entry = if POLICY {
+            unsafe { POLICY_RX.get_value_ptr_mut(&policy::shard(id as u32), &id) }
+        } else {
+            RX.get_ptr_mut(&id)
+        }?;
         let received: [u8; TAG] = ctx.load(BODY + len).ok()?;
         init_stream(work, unsafe { &(*entry).key }, &header);
         keystream(work);

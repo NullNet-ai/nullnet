@@ -56,12 +56,12 @@ mod triggers;
 /// eBPF firewall's `VXLAN_PORT` constant (ebpf/src/main.rs).
 pub const DEFAULT_VXLAN_DSTPORT: u16 = 47890;
 
+const EDGE_CRYPTO_OBJECT: &[u8] =
+    aya::include_bytes_aligned!(concat!(env!("NULLNET_BIN_PATH"), "-edge-crypto"));
+
 fn load_edge_crypto() -> Result<aya::Ebpf, String> {
-    let mut object = aya::Ebpf::load(aya::include_bytes_aligned!(concat!(
-        env!("NULLNET_BIN_PATH"),
-        "-edge-crypto"
-    )))
-    .map_err(|error| format!("creating crypto maps: {error:?}"))?;
+    let mut object = aya::Ebpf::load(EDGE_CRYPTO_OBJECT)
+        .map_err(|error| format!("creating crypto maps: {error:?}"))?;
     for name in [
         "edge_seal",
         "edge_open",

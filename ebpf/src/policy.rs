@@ -7,7 +7,7 @@ use aya_ebpf::{
         bpf_skb_set_tunnel_key, bpf_skb_set_tunnel_opt,
     },
     macros::{classifier, map},
-    maps::{Array, HashMap, LruHashMap},
+    maps::{Array, LruHashMap},
     programs::TcContext,
 };
 use core::mem::{size_of, zeroed};
@@ -17,10 +17,18 @@ use core::mem::{size_of, zeroed};
 pub(crate) mod types;
 use types::{FlowKey, OutKey, Rule};
 
-#[map]
-static POLICY_OUT: HashMap<OutKey, Rule> = HashMap::with_max_entries(65536, 0);
-#[map]
-static POLICY_IN: HashMap<u32, Rule> = HashMap::with_max_entries(65536, 0);
+pub(super) type Shards<K, V> = aya_ebpf::btf_maps::HashOfMaps<
+    u32,
+    aya_ebpf::btf_maps::HashMap<K, V, { types::SHARD_ENTRIES }, 1>,
+    { types::SHARDS },
+    1,
+>;
+pub(super) use types::shard;
+
+#[aya_ebpf::macros::btf_map]
+static POLICY_OUT: Shards<OutKey, Rule> = Shards::new();
+#[aya_ebpf::macros::btf_map]
+static POLICY_IN: Shards<u32, Rule> = Shards::new();
 #[map]
 static POLICY_DEADLINE: Array<u64> = Array::with_max_entries(1, 0);
 #[map]
@@ -118,7 +126,9 @@ fn outgoing(ctx: &mut TcContext) -> Result<i32, i64> {
         interface,
         peer: u32::from_be(ctx.load::<u32>(30)?),
     };
-    let rule = unsafe { POLICY_OUT.get(&key) }.copied().ok_or(-1)?;
+    let rule = unsafe { POLICY_OUT.get_value(&shard(key.peer), &key) }
+        .copied()
+        .ok_or(-1)?;
     if rule.enabled == 0 || u32::from_be(ctx.load::<u32>(26)?) != rule.app_ip {
         return Err(-1);
     }
@@ -161,7 +171,7 @@ fn send_vxlan(ctx: &TcContext, rule: &Rule) -> Result<(), i64> {
 pub fn policy_encrypt(ctx: TcContext) -> i32 {
     let id = u64::from(ctx.cb()[0]) | (u64::from(ctx.cb()[1]) << 32);
     let output = ctx.cb()[2];
-    if super::transform(&ctx, true, id).is_none() {
+    if super::transform::<true>(&ctx, true, id).is_none() {
         return TC_ACT_SHOT;
     }
     unsafe { bpf_redirect(output, 0) as i32 }
@@ -177,7 +187,8 @@ fn incoming(ctx: &TcContext) -> Result<i32, i64> {
         return Err(-1);
     }
     let id = super::wire_id(ctx).ok_or(-1)?;
-    let rule = unsafe { POLICY_IN.get(&(0x0a00_0000 | (id as u32 & 0x00ff_ffff))) }
+    let address = 0x0a00_0000 | (id as u32 & 0x00ff_ffff);
+    let rule = unsafe { POLICY_IN.get_value(&shard(address), &address) }
         .copied()
         .ok_or(-1)?;
     if rule.enabled == 0
@@ -197,7 +208,7 @@ pub fn policy_decrypt(mut ctx: TcContext) -> i32 {
     let Some(id) = super::wire_id(&ctx) else {
         return TC_ACT_SHOT;
     };
-    if super::transform(&ctx, false, id).is_none() {
+    if super::transform::<true>(&ctx, false, id).is_none() {
         return TC_ACT_SHOT;
     }
     ctx.cb_mut()[0] = id as u32;
@@ -213,7 +224,9 @@ pub fn policy_deliver(ctx: TcContext) -> i32 {
 fn deliver(ctx: &TcContext) -> Result<i32, i64> {
     let (len, proto) = header(ctx)?;
     let local = u32::from_be(ctx.load::<u32>(30)?);
-    let rule = unsafe { POLICY_IN.get(&local) }.copied().ok_or(-1)?;
+    let rule = unsafe { POLICY_IN.get_value(&shard(local), &local) }
+        .copied()
+        .ok_or(-1)?;
     let id = u64::from(ctx.cb()[0]) | (u64::from(ctx.cb()[1]) << 32);
     if rule.enabled == 0
         || types::wire_id(rule.generation, local) != id
