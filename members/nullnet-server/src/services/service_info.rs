@@ -507,8 +507,10 @@ impl RegisteredServiceInfo {
     /// These methods search across replicas and update the first (only) match.
     pub(crate) fn add_hold(&mut self, client: &Client) {
         for replica in &mut self.replicas {
-            if let Some(client_info) = replica.clients.clients_mut().get_mut(client) {
-                client_info.add_hold();
+            if replica
+                .clients
+                .update_activity(client, ClientInfo::add_hold)
+            {
                 return;
             }
         }
@@ -516,8 +518,10 @@ impl RegisteredServiceInfo {
 
     pub(crate) fn open_connection(&mut self, client: &Client, owner: &std::sync::Weak<()>) {
         for replica in &mut self.replicas {
-            if let Some(client_info) = replica.clients.clients_mut().get_mut(client) {
-                client_info.open_connection(owner);
+            if replica
+                .clients
+                .update_activity(client, |ci| ci.open_connection(owner))
+            {
                 return;
             }
         }
@@ -528,8 +532,10 @@ impl RegisteredServiceInfo {
     /// re-registered), and that must not resurrect or corrupt anything.
     pub(crate) fn close_connection(&mut self, client: &Client, owner: &std::sync::Weak<()>) {
         for replica in &mut self.replicas {
-            if let Some(client_info) = replica.clients.clients_mut().get_mut(client) {
-                client_info.close_connection(owner);
+            if replica
+                .clients
+                .update_activity(client, |ci| ci.close_connection(owner))
+            {
                 return;
             }
         }
@@ -539,16 +545,8 @@ impl RegisteredServiceInfo {
     /// If it reaches 0, the VXLAN is torn down and the entry is removed.
     pub(crate) async fn release_hold(&mut self, client: &Client, orchestrator: &Orchestrator) {
         for replica in &mut self.replicas {
-            if let Some(ci) = replica.clients.clients_mut().get_mut(client) {
-                // A reservation's single refcount belongs to the task building
-                // it; nothing else may spend it.
-                if ci.is_pending() {
-                    return;
-                }
-                ci.remove_holds(1);
-                if ci.active_holds() == 0
-                    && let Some(ci) = replica.clients.remove_client(client)
-                {
+            if let Some(last_hold) = replica.clients.release_hold(client) {
+                if last_hold && let Some(ci) = replica.clients.remove_client(client) {
                     orchestrator
                         .send_net_teardown_kind(
                             ci.client_ip(),
@@ -758,14 +756,8 @@ impl RegisteredServiceInfo {
         let now = Instant::now();
         self.replicas
             .iter()
-            .flat_map(|replica| {
-                replica
-                    .clients
-                    .clients()
-                    .iter()
-                    .filter(|(c, ci)| c.is_proxy().is_some() && ci.idle_expired(now, timeout))
-                    .map(|(c, _)| c.clone())
-            })
+            .flat_map(|replica| replica.clients.expired_proxies(now, timeout))
+            .cloned()
             .collect()
     }
 
@@ -780,19 +772,7 @@ impl RegisteredServiceInfo {
         let now = Instant::now();
         self.replicas
             .iter()
-            .flat_map(|replica| {
-                replica
-                    .clients
-                    .clients()
-                    .iter()
-                    // A client with connections open is pinned, not counting
-                    // down: its grace only starts at the last close, so it must
-                    // not pull the loop's sleep short every cycle.
-                    .filter(|(c, ci)| {
-                        c.is_proxy().is_some() && !ci.is_pending() && ci.open_connections() == 0
-                    })
-                    .map(|(_, ci)| timeout.saturating_sub(now.duration_since(ci.latest())))
-            })
+            .filter_map(|replica| replica.clients.nearest_proxy_expiry(now, timeout))
             .min()
     }
 
