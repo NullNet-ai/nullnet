@@ -477,6 +477,9 @@ filter installed by that consumer. Set `NULLNET_DEVICE_EVENT_BYPASS=false` in th
 client `.env` to disable filtering. Other subscribers and namespaces are untouched.
 
 On upgrades, deploy the server, proxy and all clients from the same revision.
+When migrating from an IPsec-based client, drain active edges before stopping the old client.
+If it stopped before tearing them down, reboot the drained node to clear residual kernel IPsec state
+before enabling the eBPF client. The eBPF client leaves host IPsec state alone.
 Client startup cleans stale Nullnet network state while preserving Docker interfaces;
 routine container restarts are unnecessary. Containers already damaged by an older
 client's cleanup need a one-time restart (Swarm: `docker service update --force SERVICE`).
