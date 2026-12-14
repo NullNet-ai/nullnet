@@ -75,6 +75,10 @@ if $already_active; then
   exit 0
 fi
 
+if $restart_client; then
+  "$REPO/members/nullnet-client/check-kernel.sh" "$REPO/target/release/nullnet-client"
+fi
+
 if ((${#first_units[@]})); then
   echo "Restarting: ${first_units[*]}"
   systemctl restart "${first_units[@]}"

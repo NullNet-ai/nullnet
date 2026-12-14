@@ -56,6 +56,9 @@ if $already_prepared && [[ " ${components[*]} " == *" server "* ]] &&
   [[ -f $BACKUP/database && -f $BACKUP/database-path ]] || already_prepared=false
 fi
 if $already_prepared; then
+  if [[ " ${components[*]} " == *" client "* ]]; then
+    "$REPO/members/nullnet-client/check-kernel.sh" "$REPO/target/release/nullnet-client"
+  fi
   echo "already prepared ${target:0:12}"
   exit 0
 fi
@@ -154,6 +157,7 @@ if ((${#packages[@]})); then
 fi
 if [[ " ${components[*]} " == *" client "* ]]; then
   (cd "$REPO" && cargo xtask build --release)
+  "$REPO/members/nullnet-client/check-kernel.sh" "$REPO/target/release/nullnet-client"
 fi
 
 for component in "${components[@]}"; do

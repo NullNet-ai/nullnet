@@ -127,8 +127,15 @@ async fn main() -> Result<(), Error> {
     // read CLI arguments
     let Args {
         device_event_bypass_only,
-        ..
+        check_kernel,
     } = Args::parse();
+    if check_kernel {
+        if let Err(error) = commands::policy::check_kernel().await {
+            eprintln!("Fatal: kernel does not support mandatory encrypted edges: {error}");
+            process::exit(1);
+        }
+        return Ok(());
+    }
     if let Err(error) = commands::edge_crypto::initialize() {
         eprintln!("Fatal: mandatory eBPF edge encryption could not be loaded: {error}");
         process::exit(1);

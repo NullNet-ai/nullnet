@@ -257,6 +257,40 @@ fn clock() -> u64 {
     now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
+fn policy_maps(bpf: &mut Ebpf) -> Result<(Maps, shards::Pages), String> {
+    let mut deadline = Array::try_from(
+        bpf.take_map("POLICY_DEADLINE")
+            .ok_or("Policy deadline map missing")?,
+    )
+    .map_err(error)?;
+    deadline
+        .set(0, &HEARTBEAT.load(Ordering::Acquire), 0)
+        .map_err(error)?;
+    let factory = shards::Factory::new(bpf)?;
+    let maps = Maps {
+        tx: factory.table(bpf, "POLICY_TX")?,
+        rx: factory.table(bpf, "POLICY_RX")?,
+        outgoing: factory.table(bpf, "POLICY_OUT")?,
+        incoming: factory.table(bpf, "POLICY_IN")?,
+        deadline,
+    };
+    let pages = shards::Pages::new([
+        maps.tx.directory.clone(),
+        maps.rx.directory.clone(),
+        maps.incoming.directory.clone(),
+        maps.outgoing.directory.clone(),
+    ]);
+    Ok((maps, pages))
+}
+
+pub(crate) async fn check_kernel() -> Result<(), String> {
+    let mut bpf = crate::load_edge_crypto()?;
+    let (_maps, pages) = policy_maps(&mut bpf)?;
+    let guard = pages.change(0, pages.lock(0).await, true).await?;
+    drop(pages.change(0, guard, false).await?);
+    Ok(())
+}
+
 async fn engine(handle: &Handle) -> Result<Arc<Engine>, String> {
     let mut current = ENGINE.lock().await;
     if let Some(engine) = &*current {
@@ -280,32 +314,12 @@ async fn engine(handle: &Handle) -> Result<Arc<Engine>, String> {
         };
         let outgoing = load("nullnet_policy_out")?;
         let incoming = load("nullnet_policy_in")?;
-        let mut deadline = Array::try_from(
-            bpf.take_map("POLICY_DEADLINE")
-                .ok_or("Policy deadline map missing")?,
-        )
-        .map_err(error)?;
-        deadline
-            .set(0, &HEARTBEAT.load(Ordering::Acquire), 0)
-            .map_err(error)?;
-        let factory = shards::Factory::new(&bpf)?;
-        let maps = Maps {
-            tx: factory.table(&mut bpf, "POLICY_TX")?,
-            rx: factory.table(&mut bpf, "POLICY_RX")?,
-            outgoing: factory.table(&mut bpf, "POLICY_OUT")?,
-            incoming: factory.table(&mut bpf, "POLICY_IN")?,
-            deadline,
-        };
+        let (maps, pages) = policy_maps(&mut bpf)?;
         Ok::<_, String>(Arc::new(Engine {
             _programs: bpf,
             handle,
             blocks: PolicyBlocks::new(outgoing.as_raw_fd(), incoming).map_err(error)?,
-            pages: shards::Pages::new([
-                maps.tx.directory.clone(),
-                maps.rx.directory.clone(),
-                maps.incoming.directory.clone(),
-                maps.outgoing.directory.clone(),
-            ]),
+            pages,
             maps: Mutex::new(maps),
             carriers: Mutex::new(HashMap::new()),
             local_carriers: Mutex::default(),
