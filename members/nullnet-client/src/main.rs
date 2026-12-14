@@ -538,11 +538,14 @@ async fn declare_services(
         };
         // One Listener per distinct listening process, keyed by exe path.
         // Enumeration errors remain fatal so the supervisor recovers the client.
-        let mut paths: Vec<String> = listeners::get_all()
-            .handle_err(location!())?
-            .into_iter()
-            .map(|listener| listener.process.path)
-            .collect();
+        let mut paths: Vec<_> =
+            tokio::task::spawn_blocking(|| listeners::get_all().map_err(|e| e.to_string()))
+                .await
+                .handle_err(location!())?
+                .handle_err(location!())?
+                .into_iter()
+                .map(|listener| listener.process.path)
+                .collect();
         paths.sort_unstable();
         paths.dedup();
         if bridge_cache.conflict_revision() != conflict_revision {
