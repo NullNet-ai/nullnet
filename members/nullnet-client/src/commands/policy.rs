@@ -1369,8 +1369,8 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
             edges.entry(name).or_insert(edge);
         }
     } else {
-        for (name, _) in removed {
-            cache.remove_overlay(&name);
+        for (name, edge) in removed {
+            cache.remove_policy_overlay(&name, Ipv4Addr::from(edge.rule.local));
         }
     }
     result
