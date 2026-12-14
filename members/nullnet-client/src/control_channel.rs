@@ -193,8 +193,11 @@ pub(crate) async fn control_channel(
                             return;
                         }
                     };
-                    if !policy && let Err(error) = crate::commands::vxlan::ready(ready.net_id).await
-                    {
+                    if policy {
+                        ack_control(&outbound, ready.msg_id, &server, "net_ready").await;
+                        return;
+                    }
+                    if let Err(error) = crate::commands::vxlan::ready(ready.net_id).await {
                         eprintln!("Endpoint readiness for {} failed: {error:?}", ready.net_id);
                         fire_event(
                             &server,
@@ -230,7 +233,7 @@ pub(crate) async fn control_channel(
                     if !published {
                         return;
                     }
-                    if policy || triggers_state.mark_ready(ready.net_id) {
+                    if triggers_state.mark_ready(ready.net_id) {
                         ack_control(&outbound, ready.msg_id, &server, "net_ready").await;
                     } else {
                         fire_event(

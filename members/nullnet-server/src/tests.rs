@@ -577,6 +577,14 @@ async fn same_host_ingress_dedicates_links_only_for_standard_admission() {
             })
             .collect();
         assert_eq!(endpoints.len(), 2);
+        let ready_ids: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match &message.message {
+                Some(net_message::Message::NetReady(ready)) => Some(ready.net_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ready_ids, vec![endpoints[0].vxlan_id]);
         for endpoint in endpoints {
             assert_eq!(
                 endpoint.group_transport.as_ref().unwrap().dedicated_local,

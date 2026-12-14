@@ -2478,8 +2478,10 @@ async fn setup_edge(
     let ready = if server_ok.is_none() || client_ok.is_none() {
         false
     } else if group {
+        // Each agent activates all of its endpoints for this network ID.
         orchestrator.send_net_ready(server_ethernet, net_id).await
-            && orchestrator.send_net_ready(client_ethernet, net_id).await
+            && (server_ethernet == client_ethernet
+                || orchestrator.send_net_ready(client_ethernet, net_id).await)
     } else {
         !activate || orchestrator.send_net_ready(client_ethernet, net_id).await
     };
