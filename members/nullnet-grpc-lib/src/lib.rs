@@ -32,7 +32,7 @@ use crate::nullnet_grpc::nullnet_grpc_client::NullnetGrpcClient;
 use crate::nullnet_grpc::{
     AgentEvent, BackendLivenessReport, BackendTriggerRequest, CertBundle, EgressDestinationEntry,
     EgressDestinationReport, EgressLivenessReport, EgressPolicyCheck, EgressTriggerRequest, Empty,
-    HttpRouteBundle, IngressPolicyCheck, MsgId, NetMessage, NetType, PortMappingBundle,
+    FirewallPolicy, HttpRouteBundle, IngressPolicyCheck, MsgId, NetMessage, PortMappingBundle,
     ProxyConnectionEnd, ProxyRequest, ServiceReport, ServicesListResponse, Upstream,
 };
 pub use proto::*;
@@ -211,11 +211,15 @@ impl NullnetGrpcInterface {
     }
 
     #[allow(clippy::missing_errors_doc)]
-    pub async fn network_type(&self) -> Result<NetType, String> {
-        self.unary(self.client.clone().network_type(Request::new(Empty {})))
-            .await
-            .map(tonic::Response::into_inner)
-            .map_err(|e| e.to_string())
+    pub async fn get_firewall_policy(&self) -> Result<FirewallPolicy, String> {
+        self.unary(
+            self.client
+                .clone()
+                .get_firewall_policy(Request::new(Empty {})),
+        )
+        .await
+        .map(tonic::Response::into_inner)
+        .map_err(|e| e.to_string())
     }
 
     #[allow(clippy::missing_errors_doc)]
@@ -223,22 +227,7 @@ impl NullnetGrpcInterface {
         &self,
         receiver: mpsc::Receiver<MsgId>,
     ) -> Result<Streaming<NetMessage>, String> {
-        self.control_channel_with_inner_esp(receiver, false).await
-    }
-
-    #[allow(clippy::missing_errors_doc)]
-    pub async fn control_channel_with_inner_esp(
-        &self,
-        receiver: mpsc::Receiver<MsgId>,
-        inner_esp: bool,
-    ) -> Result<Streaming<NetMessage>, String> {
-        let mut request = Request::new(ReceiverStream::new(receiver));
-        if inner_esp {
-            request
-                .metadata_mut()
-                .insert("nullnet-inner-esp", "1".parse().unwrap());
-        }
-
+        let request = Request::new(ReceiverStream::new(receiver));
         Ok(self
             .client
             .clone()
@@ -519,12 +508,11 @@ mod admission_tests {
     use super::*;
 
     #[test]
-    fn older_encrypted_steer_message_uses_host_routing() {
+    fn older_steer_message_lacks_required_task_egress_marker() {
         use prost::Message;
         // An older server sets egress_steer (12) and encrypted (16).
         let setup = nullnet_grpc::VxlanSetup::decode(&[0x60, 1, 0x80, 1, 1][..]).unwrap();
         assert_eq!(setup.egress_steer, Some(true));
-        assert!(setup.encrypted);
         assert!(!setup.task_egress);
     }
 

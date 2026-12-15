@@ -198,13 +198,6 @@ async fn enqueue(
                     retry_retiring_group = deletion.is_err();
                     match deletion {
                         Ok(()) => {
-                            for cleanup in &cleanups {
-                                if let Some(id) = cleanup.crypto_id
-                                    && let Err(error) = super::native_xfrm::remove(id).await
-                                {
-                                    result = Err(error.to_string());
-                                }
-                            }
                             flow_cleanups.extend(cleanups);
                         }
                         Err(error) => result = Err(error),

@@ -64,6 +64,32 @@ fn owned_transport(link: &LinkMessage, links: &[LinkMessage]) -> bool {
         matches!(a, LinkAttribute::Link(parent) if links.iter().any(|p| p.header.index == *parent && (marked(p) || attached_to_owned_bridge(p))))))
 }
 
+fn delivery_interface(link: &LinkMessage) -> bool {
+    let Some(suffix) = link_name(link).and_then(|name| name.strip_prefix("nnv_d")) else {
+        return false;
+    };
+    let (number, client) = if let Some(number) = suffix.strip_suffix('c') {
+        (number, true)
+    } else if let Some(number) = suffix.strip_suffix('s') {
+        (number, false)
+    } else {
+        return false;
+    };
+    let Ok(id) = number.parse::<u32>() else {
+        return false;
+    };
+    let group = super::vxlan::link_group(id, client);
+    id < (1 << 21)
+        && link
+            .attributes
+            .iter()
+            .any(|a| matches!(a, LinkAttribute::Group(g) if *g == group))
+        && link.attributes.iter().any(|a| {
+            matches!(a, LinkAttribute::LinkInfo(info)
+            if info.iter().any(|i| matches!(i, LinkInfo::Kind(InfoKind::Dummy))))
+        })
+}
+
 fn classifier_holder(link: &LinkMessage) -> bool {
     link_name(link).is_some_and(super::endpoint_tc::holder_name)
         && link.attributes.iter().any(|a| {
@@ -111,7 +137,12 @@ pub(super) async fn recover(handle: &Handle) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let owned: Vec<_> = links
         .iter()
-        .filter(|link| owned(link) || owned_transport(link, &links) || classifier_holder(link))
+        .filter(|link| {
+            owned(link)
+                || owned_transport(link, &links)
+                || classifier_holder(link)
+                || delivery_interface(link)
+        })
         .collect();
     for link in &owned {
         handle
@@ -141,6 +172,16 @@ pub(super) async fn recover(handle: &Handle) -> Result<(), String> {
 mod tests {
     use super::*;
     use rtnetlink::{LinkBridge, LinkVeth, LinkVxlan};
+
+    #[test]
+    fn recovery_matches_only_owned_delivery_interfaces() {
+        let group = super::super::vxlan::link_group(460, true);
+        let make = |name, group| rtnetlink::LinkDummy::new(name).link_group(group).build();
+        assert!(delivery_interface(&make("nnv_d460c", group)));
+        assert!(!delivery_interface(&make("nnv_d460s", group)));
+        assert!(!delivery_interface(&make("nnv_d460c", 0)));
+        assert!(!delivery_interface(&make("other", group)));
+    }
 
     #[test]
     fn conflict_snapshot_recognizes_group_marked_inner_endpoint() {

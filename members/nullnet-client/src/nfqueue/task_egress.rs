@@ -300,10 +300,12 @@ impl TaskQueues {
         let root = std::fs::metadata("/proc/self/ns/net")?.ino();
         let mut errors = Vec::new();
         let mut desired = HashMap::new();
+        let mut unresolved = HashSet::new();
         for name in names {
             let ns = match cache.namespace(name).await {
                 Ok(ns) => ns,
                 Err(e) => {
+                    unresolved.insert(name.as_str());
                     errors.push(format!("{name}: {e}"));
                     continue;
                 }
@@ -322,6 +324,18 @@ impl TaskQueues {
                 .entry(inode)
                 .and_modify(|(_, a)| *a = Admission::Ambiguous)
                 .or_insert((ns, Admission::Owner(name.clone(), ports)));
+        }
+        // A missing discovery result does not revoke a registered namespace.
+        if !unresolved.is_empty() {
+            for (&inode, task) in &self.tasks {
+                if task
+                    .admission
+                    .owner()
+                    .is_none_or(|owner| unresolved.contains(owner))
+                {
+                    desired.insert(inode, (task.ns.clone(), Admission::Ambiguous));
+                }
+            }
         }
         let mut live = HashSet::new();
         for ns in cache.live_docker_namespaces() {
@@ -376,7 +390,7 @@ impl TaskQueues {
                         errors.push(format!("block namespace {inode}: {e}"));
                     }
                 }
-            } else if ambiguous {
+            } else if ambiguous && unresolved.is_empty() {
                 errors.push(format!(
                     "network namespace {inode} is shared; external TCP/UDP egress is blocked"
                 ));
@@ -661,6 +675,12 @@ for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
             .unwrap();
         check_traffic(&ns, "198.51.100.55", owner, true).await;
         check_traffic(&ns, "198.51.100.55", None, false).await;
+        // Discovery can temporarily omit a registered task while its pinned namespace is live.
+        let missing = BridgeIpCache::default();
+        assert!(queues.reconcile(&missing, &names, &triggers).await.is_err());
+        check_traffic(&ns, "198.51.100.55", owner, false).await;
+        queues.reconcile(&cache, &names, &triggers).await.unwrap();
+        check_traffic(&ns, "198.51.100.55", owner, true).await;
         cache.test_namespace(
             "sidecar".into(),
             EndpointNamespace::named(&name).await.unwrap(),

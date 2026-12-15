@@ -18,8 +18,8 @@ Nullnet inverts that.<br>
 By default **nothing can talk to anything**.<br>
 When a service is requested from the outside, Nullnet opens one ingress edge. When that service
 connects to a declared backend, the first packet opens the direct backend edge on demand.<br>
-Each link is a private Linux VXLAN tunnel between exactly two machines, encrypted,
-and alive only while traffic is flowing through it.
+Each edge has independent encryption and replay protection. Cross-host traffic uses VXLAN,
+and same-host traffic uses local interfaces. Idle edges are retired.
 
 There is no standing internal network for an intruder to move around in, because there is no
 standing internal network at all — only the narrow, temporary paths that current legitimate

@@ -1,11 +1,11 @@
 //! Persistent attachments and permission groups for encrypted IPv4 ingress.
 use super::endpoint_tc::PolicyBlocks;
 use super::netlink::{add_link_echo, get_link_by_name};
-use super::{RtNetLinkHandle, endpoint_namespace::EndpointNamespace, native_vxlan, native_xfrm};
+use super::{RtNetLinkHandle, endpoint_namespace::EndpointNamespace, native_vxlan};
 use crate::nfqueue::BridgeIpCache;
 use aya::{
     Ebpf,
-    maps::{Array, HashMap as BpfMap, MapData},
+    maps::{Array, MapData},
     programs::SchedClassifier,
 };
 use futures::TryStreamExt;
@@ -34,7 +34,7 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell, Semaphore};
 #[path = "../../../../shared/policy.rs"]
 #[allow(dead_code)]
 pub(crate) mod types;
-use types::{APP_IP, GATEWAY_IP, GROUP, GROUP_PORT, MAX_GENERATION, OutKey, Rule};
+use types::{APP_IP, GROUP, GROUP_PORT, MAX_GENERATION, OutKey, Rule};
 unsafe impl aya::Pod for OutKey {}
 unsafe impl aya::Pod for Rule {}
 
@@ -62,33 +62,35 @@ type AttachmentCell = Arc<OnceCell<Arc<Attachment>>>;
 static ATTACHMENTS: LazyLock<Mutex<HashMap<AttachmentKey, AttachmentCell>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+mod shards;
+use shards::Sharded;
+
 struct Maps {
-    outgoing: BpfMap<MapData, OutKey, Rule>,
-    incoming: BpfMap<MapData, u32, Rule>,
+    outgoing: Sharded<OutKey, Rule>,
+    incoming: Sharded<u32, Rule>,
     deadline: Array<MapData, u64>,
+    tx: Sharded<u64, [u64; 6]>,
+    rx: Sharded<u64, [u64; 262]>,
 }
 struct Engine {
+    _programs: Ebpf,
     handle: Handle,
     blocks: PolicyBlocks,
-    crypto: [AsyncMutex<std::sync::Weak<super::inner_xfrm::CryptoNamespace>>; 2],
+    pages: shards::Pages,
     maps: Mutex<Maps>,
     carriers: Mutex<HashMap<u64, Arc<Carrier>>>,
     local_carriers: Mutex<LocalCarriers>,
-    peers: AsyncMutex<HashMap<u32, Arc<OnceCell<()>>>>,
     edges: Mutex<HashMap<String, GroupEdge>>,
 }
 const EDGES_PER_LOCAL_CARRIER: usize = 64;
 
 struct CarrierPair {
     links: [u32; 2],
-    classifier: u32,
-    holder: u32,
 }
 
 #[derive(Clone, Copy)]
 struct LocalParent {
     index: u32,
-    classifier: u32,
 }
 
 #[derive(Default)]
@@ -134,6 +136,7 @@ struct CarrierState {
     operations: AtomicUsize,
 }
 struct Attachment {
+    gateway: Option<u32>,
     app_ip: u32,
     namespace: Arc<EndpointNamespace>,
     outer: u32,
@@ -147,7 +150,6 @@ struct GroupEdge {
     rule: Rule,
     attachment: Arc<Attachment>,
     local: bool,
-    transport_id: u32,
     carrier_id: u64,
     vni: u32,
 }
@@ -184,43 +186,13 @@ impl Attachment {
             .map_err(|e| format!("install gateway neighbor · {e}"))
     }
 
-    async fn host_macsec(
-        index: u32,
-        id: u32,
-        client: bool,
-        peer: u32,
-    ) -> Result<Arc<Self>, String> {
-        let namespace = ROOT_NAMESPACE
-            .get_or_try_init(EndpointNamespace::root)
-            .await
-            .map_err(error)?
-            .clone();
-        let link = Self {
-            app_ip: Self::dedicated_app_ip(peer, client),
-            namespace,
-            inner: index,
-            outer: index,
-            mac: super::vxlan::veth_mac(id, if client { 2 } else { 1 })
-                .try_into()
-                .unwrap(),
-            routes: AsyncMutex::new(HashMap::new()),
-        };
-        link.assign_address(32).await?;
-        link.add_neighbor(
-            peer,
-            &super::vxlan::veth_mac(id, if client { 1 } else { 2 }),
-        )
-        .await?;
-        Ok(Arc::new(link))
-    }
-
     fn route(&self, peer: u32) -> rtnetlink::packet_route::route::RouteMessage {
         let route = RouteMessageBuilder::<Ipv4Addr>::new()
             .destination_prefix(Ipv4Addr::from(peer), 32)
             .output_interface(self.inner)
             .pref_source(Ipv4Addr::from(self.app_ip));
-        if self.app_ip == APP_IP {
-            route.gateway(Ipv4Addr::from(GATEWAY_IP)).build()
+        if let Some(gateway) = self.gateway {
+            route.gateway(Ipv4Addr::from(gateway)).build()
         } else {
             route
                 .scope(rtnetlink::packet_route::route::RouteScope::Link)
@@ -286,6 +258,40 @@ fn clock() -> u64 {
     now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
+fn policy_maps(bpf: &mut Ebpf) -> Result<(Maps, shards::Pages), String> {
+    let mut deadline = Array::try_from(
+        bpf.take_map("POLICY_DEADLINE")
+            .ok_or("Policy deadline map missing")?,
+    )
+    .map_err(error)?;
+    deadline
+        .set(0, &HEARTBEAT.load(Ordering::Acquire), 0)
+        .map_err(error)?;
+    let factory = shards::Factory::new(bpf)?;
+    let maps = Maps {
+        tx: factory.table(bpf, "POLICY_TX")?,
+        rx: factory.table(bpf, "POLICY_RX")?,
+        outgoing: factory.table(bpf, "POLICY_OUT")?,
+        incoming: factory.table(bpf, "POLICY_IN")?,
+        deadline,
+    };
+    let pages = shards::Pages::new([
+        maps.tx.directory.clone(),
+        maps.rx.directory.clone(),
+        maps.incoming.directory.clone(),
+        maps.outgoing.directory.clone(),
+    ]);
+    Ok((maps, pages))
+}
+
+pub(crate) async fn check_kernel() -> Result<(), String> {
+    let mut bpf = crate::load_edge_crypto()?;
+    let (_maps, pages) = policy_maps(&mut bpf)?;
+    let guard = pages.change(0, pages.lock(0).await, true).await?;
+    drop(pages.change(0, guard, false).await?);
+    Ok(())
+}
+
 async fn engine(handle: &Handle) -> Result<Arc<Engine>, String> {
     let mut current = ENGINE.lock().await;
     if let Some(engine) = &*current {
@@ -293,15 +299,13 @@ async fn engine(handle: &Handle) -> Result<Arc<Engine>, String> {
     }
     let handle = handle.clone();
     let value = tokio::task::spawn_blocking(move || {
-        let mut bpf =
-            Ebpf::load(aya::include_bytes_aligned!(env!("NULLNET_BIN_PATH"))).map_err(error)?;
-        let mut load = |name| -> Result<OwnedFd, String> {
-            let program: &mut SchedClassifier = bpf
-                .program_mut(name)
-                .ok_or("Policy program missing")?
+        let mut bpf = crate::load_edge_crypto()?;
+        let load = |name| -> Result<OwnedFd, String> {
+            let program: &SchedClassifier = bpf
+                .program(name)
+                .ok_or("Missing policy classifier")?
                 .try_into()
                 .map_err(error)?;
-            program.load().map_err(error)?;
             program
                 .fd()
                 .map_err(error)?
@@ -311,35 +315,15 @@ async fn engine(handle: &Handle) -> Result<Arc<Engine>, String> {
         };
         let outgoing = load("nullnet_policy_out")?;
         let incoming = load("nullnet_policy_in")?;
-        let mut deadline = Array::try_from(
-            bpf.take_map("POLICY_DEADLINE")
-                .ok_or("Policy deadline map missing")?,
-        )
-        .map_err(error)?;
-        deadline
-            .set(0, &HEARTBEAT.load(Ordering::Acquire), 0)
-            .map_err(error)?;
-        let maps = Maps {
-            outgoing: BpfMap::try_from(
-                bpf.take_map("POLICY_OUT")
-                    .ok_or("Policy sender map missing")?,
-            )
-            .map_err(error)?,
-            incoming: BpfMap::try_from(
-                bpf.take_map("POLICY_IN")
-                    .ok_or("Policy receiver map missing")?,
-            )
-            .map_err(error)?,
-            deadline,
-        };
+        let (maps, pages) = policy_maps(&mut bpf)?;
         Ok::<_, String>(Arc::new(Engine {
+            _programs: bpf,
             handle,
             blocks: PolicyBlocks::new(outgoing.as_raw_fd(), incoming).map_err(error)?,
+            pages,
             maps: Mutex::new(maps),
-            crypto: Default::default(),
             carriers: Mutex::new(HashMap::new()),
             local_carriers: Mutex::default(),
-            peers: AsyncMutex::new(HashMap::new()),
             edges: Mutex::new(HashMap::new()),
         }))
     })
@@ -350,33 +334,16 @@ async fn engine(handle: &Handle) -> Result<Arc<Engine>, String> {
 }
 
 impl Engine {
-    async fn crypto(
-        &self,
-        client: bool,
-    ) -> Result<Arc<super::inner_xfrm::CryptoNamespace>, String> {
-        let mut current = self.crypto[usize::from(client)].lock().await;
-        if let Some(active) = current.upgrade() {
-            return Ok(active);
-        }
-        let ns = super::inner_xfrm::CryptoNamespace::create(client)
-            .await
-            .map_err(error)?;
-        for index in [ns.clear, ns.cipher] {
-            PolicyBlocks::bind(index, self.blocks.incoming, None)
-                .await
-                .map_err(error)?;
-            self.handle
-                .link()
-                .set(LinkUnspec::new_with_index(index).up().build())
-                .execute()
-                .await
-                .map_err(error)?;
-        }
-        *current = Arc::downgrade(&ns);
-        Ok(ns)
+    fn forget_page(&self, page: u32) {
+        let mut maps = self.maps.lock().unwrap();
+        maps.tx.forget(page);
+        maps.rx.forget(page);
+        maps.incoming.forget(page);
+        maps.outgoing.forget(page);
     }
 
     async fn create_local_pair(
+        &self,
         handle: &Handle,
         s: &str,
         c: &str,
@@ -405,6 +372,9 @@ impl Engine {
                 .header
                 .index;
             for i in [index, other] {
+                PolicyBlocks::bind(i, self.blocks.incoming, None)
+                    .await
+                    .map_err(error)?;
                 handle
                     .link()
                     .set(LinkUnspec::new_with_index(i).up().build())
@@ -422,24 +392,15 @@ impl Engine {
     }
 
     async fn shared_local_pair(&self, id: u32) -> Result<CarrierPair, String> {
-        let links = Self::create_local_pair(
-            &self.handle,
-            &format!("nnp_m{id:x}s"),
-            &format!("nnp_m{id:x}c"),
-            GROUP,
-        )
-        .await?;
-        match self.blocks.carrier_receiver(id).await {
-            Ok((classifier, holder)) => Ok(CarrierPair {
-                links,
-                classifier,
-                holder,
-            }),
-            Err(primary) => {
-                let cleanup = native_vxlan::remove_link(links[0]).await.err().map(error);
-                Err(cleanup_error(error(primary), cleanup.into_iter().collect()))
-            }
-        }
+        let links = self
+            .create_local_pair(
+                &self.handle,
+                &format!("nnp_m{id:x}s"),
+                &format!("nnp_m{id:x}c"),
+                GROUP,
+            )
+            .await?;
+        Ok(CarrierPair { links })
     }
 
     async fn release_local_carrier(&self, edge: u32) -> Result<(), String> {
@@ -455,14 +416,13 @@ impl Engine {
                 carriers.assignments.remove(&edge);
                 return Ok(());
             }
-            let index = pair.links.get().map(|pair| (pair.links[0], pair.holder));
+            let index = pair.links.get().map(|pair| pair.links[0]);
             // Closing the last user's pair excludes it from concurrent reservations.
             carriers.available.remove(&id);
             (id, index)
         };
-        if let Some((index, holder)) = index {
+        if let Some(index) = index {
             native_vxlan::remove_link(index).await.map_err(error)?;
-            native_vxlan::remove_link(holder).await.map_err(error)?;
         }
         let mut carriers = self.local_carriers.lock().unwrap();
         carriers.assignments.remove(&edge);
@@ -475,11 +435,8 @@ impl Engine {
         handle: &Handle,
         id: u32,
         client: bool,
-        key: &[u8],
         shared_parent: Option<LocalParent>,
-        host_attachment: bool,
     ) -> Result<(u32, Option<u32>), String> {
-        let key: [u8; 32] = key.try_into().map_err(|_| "Invalid MACsec group key")?;
         let group = LOCAL_EDGE_GROUP_BASE | id;
         let parent = if let Some(parent) = shared_parent {
             parent.index
@@ -499,50 +456,10 @@ impl Engine {
                     .header
                     .index
             } else {
-                Self::create_local_pair(handle, &s, &c, group).await?[usize::from(client)]
+                self.create_local_pair(handle, &s, &c, group).await?[usize::from(client)]
             }
         };
-        let side = if client { "c" } else { "s" };
-        let own = super::vxlan::veth_mac(id, if client { 2 } else { 1 });
-        let peer = super::vxlan::veth_mac(id, if client { 1 } else { 2 });
-        let name = format!("macsec-{id}{side}");
-        let index = super::native_macsec::prepare_endpoint(
-            name.clone(),
-            parent,
-            Some(own),
-            peer.clone(),
-            group,
-        )
-        .await
-        .map_err(error)?;
-        let setup = async {
-            super::native_macsec::associations(index, peer, key)
-                .await
-                .map_err(error)?;
-            PolicyBlocks::bind(
-                index,
-                shared_parent.map_or(self.blocks.incoming, |parent| parent.classifier),
-                host_attachment.then_some(self.blocks.outgoing),
-            )
-            .await
-            .map_err(error)?;
-            let mut link = LinkUnspec::new_with_index(index).up();
-            if host_attachment {
-                link = link.mtu(1080);
-            }
-            handle
-                .link()
-                .set(link.build())
-                .execute()
-                .await
-                .map_err(error)?;
-            Ok((index, shared_parent.is_none().then_some(parent)))
-        }
-        .await;
-        if setup.is_err() {
-            native_vxlan::remove_link(index).await.map_err(error)?;
-        }
-        setup
+        Ok((parent, shared_parent.is_none().then_some(parent)))
     }
 
     async fn carrier(&self, handle: &Handle, id: u64, vni: u32) -> Result<u32, String> {
@@ -570,7 +487,7 @@ impl Engine {
                     .gbp()
                     .learning(false)
                     .port(GROUP_PORT)
-                    .mtu(1080)
+                    .mtu(1126)
                     .link_group(GROUP)
                     .build();
                 let index = add_link_echo(handle, link)
@@ -704,65 +621,6 @@ impl Engine {
         }
         Ok(())
     }
-    async fn peer(
-        &self,
-        transport: &GroupTransport,
-        local: Ipv4Addr,
-        remote: Ipv4Addr,
-        inner: Option<(Arc<super::inner_xfrm::CryptoNamespace>, Ipv4Addr, Ipv4Addr)>,
-    ) -> Result<(), String> {
-        if !(0x20_0000..0x40_0000).contains(&transport.id) {
-            return Err("Invalid group transport identity".into());
-        }
-        let key: [u8; 32] = transport
-            .encryption_key
-            .as_slice()
-            .try_into()
-            .map_err(error)?;
-        let cell = self
-            .peers
-            .lock()
-            .await
-            .entry(transport.id)
-            .or_default()
-            .clone();
-        cell.get_or_try_init(|| async {
-            let result = if let Some((ns, source, destination)) = inner {
-                native_xfrm::install_inner(
-                    transport.id,
-                    transport.generation as u32,
-                    ns,
-                    (source, destination),
-                    key,
-                )
-                .await
-            } else {
-                native_xfrm::install_port(
-                    transport.id,
-                    transport.id,
-                    transport.generation as u32,
-                    (local, remote),
-                    key,
-                    GROUP_PORT,
-                )
-                .await
-            };
-            match result {
-                Ok(()) => Ok(()),
-                Err(install_error) => {
-                    let cleanup = native_xfrm::remove(transport.id)
-                        .await
-                        .err()
-                        .map(error)
-                        .into_iter()
-                        .collect();
-                    Err(cleanup_error(error(install_error), cleanup))
-                }
-            }
-        })
-        .await?;
-        Ok(())
-    }
 }
 
 async fn namespace_program(
@@ -818,6 +676,10 @@ async fn attachment_pair(
     .header
     .index;
     let result = async {
+        namespace
+            .software_checksums(inner_name)
+            .await
+            .map_err(error)?;
         let inner = get_link_by_name(&namespace.handle, inner_name)
             .await
             .map_err(|e| format!("look up attachment peer · {}", e.to_str()))?;
@@ -913,6 +775,44 @@ pub(crate) async fn prune_exited_attachments(
     }
 }
 
+async fn shared_subnet(handle: &Handle) -> Result<u32, String> {
+    use ipnetwork::Ipv4Network;
+    use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteHeader};
+
+    // Exclude the reserved first and last /24 of IPv4 link-local space.
+    const FIRST: u32 = u32::from_be_bytes([169, 254, 1, 0]);
+    const LAST: u32 = u32::from_be_bytes([169, 254, 254, 255]);
+    let mut available = vec![true; ((LAST - FIRST + 1) / 4) as usize];
+    let mut request = RouteMessageBuilder::<Ipv4Addr>::new().build();
+    request.header.table = RouteHeader::RT_TABLE_UNSPEC;
+    let mut routes = handle.route().get(request).execute();
+    while let Some(route) = routes.try_next().await.map_err(error)? {
+        let prefix = route.header.destination_prefix_length;
+        if prefix == 0 {
+            continue;
+        }
+        for attr in &route.attributes {
+            if let RouteAttribute::Destination(RouteAddress::Inet(ip)) = attr {
+                let existing = Ipv4Network::new(*ip, prefix).map_err(error)?;
+                let start = u32::from(existing.network()).max(FIRST);
+                let end = u32::from(existing.broadcast()).min(LAST);
+                if start <= end {
+                    available[((start - FIRST) / 4) as usize..=((end - FIRST) / 4) as usize]
+                        .fill(false);
+                }
+            }
+        }
+    }
+    let preferred = ((APP_IP - FIRST) / 4) as usize;
+    (preferred..available.len())
+        .chain(0..preferred)
+        .find(|&slot| available[slot])
+        .map(|slot| FIRST + slot as u32 * 4)
+        .ok_or_else(|| {
+            "no unused link-local /30 for shared attachment in endpoint namespace".into()
+        })
+}
+
 async fn attachment(
     handle: &Handle,
     cache: &BridgeIpCache,
@@ -952,11 +852,15 @@ async fn attachment(
                 peer,
                 LOCAL_EDGE_GROUP_BASE | id,
             ),
-            None => (APP_NAME.into(), APP_IP, 30, GATEWAY_IP, GROUP),
+            None => {
+                let base = shared_subnet(&namespace.handle).await?;
+                (APP_NAME.into(), base + 2, 30, base + 1, GROUP)
+            }
         };
         let (outer, inner, mac) =
             attachment_pair(handle, &namespace, &name, &inner_name, serial, group).await?;
         let link = Attachment {
+            gateway: dedicated.is_none().then_some(neighbor),
             app_ip,
             namespace: namespace.clone(),
             outer,
@@ -1015,6 +919,7 @@ async fn attachment(
 
 async fn root_delivery(
     handle: &Handle,
+    app_ip: u32,
     namespace: &Arc<EndpointNamespace>,
 ) -> Result<Arc<Attachment>, String> {
     ROOT_DELIVERY
@@ -1050,7 +955,8 @@ async fn root_delivery(
                     .await
                     .map_err(|e| e.to_str().to_owned())?;
                 Ok::<_, String>(Arc::new(Attachment {
-                    app_ip: APP_IP,
+                    app_ip,
+                    gateway: None,
                     namespace: namespace.clone(),
                     outer,
                     inner,
@@ -1106,8 +1012,7 @@ pub(crate) async fn setup(
         .remote_ip
         .parse()
         .map_err(|e| format!("parse remote address · {e}"))?;
-    if !message.encrypted
-        || message.egress_steer.unwrap_or(false)
+    if message.egress_steer.unwrap_or(false)
         || message.egress_intercept.unwrap_or(false)
         || message.dnat_port.is_some()
     {
@@ -1135,7 +1040,6 @@ pub(crate) async fn setup(
                 .await?;
             Some(LocalParent {
                 index: indices.links[usize::from(message.ns_name.ends_with("_c"))],
-                classifier: indices.classifier,
             })
         } else {
             None
@@ -1188,58 +1092,29 @@ async fn install_group(
     let local_ip =
         block + if client { 3 } else { 1 } + u32::from(message.docker_container.is_none());
     let peer_ip = block + if client { 1 } else { 3 } + u32::from(!transport.peer_container);
-    let crypto = if transport.inner_esp && local != remote {
-        Some(engine.crypto(client).await?)
-    } else {
-        None
-    };
+    let master: [u8; 32] = transport
+        .encryption_key
+        .as_slice()
+        .try_into()
+        .map_err(error)?;
     let carrier_id = transport.carrier_id;
-    let host_endpoint = if dedicated && message.docker_container.is_none() {
-        Some(
-            engine
-                .local_endpoint(
-                    &engine.handle,
-                    message.vxlan_id,
-                    client,
-                    &transport.encryption_key,
-                    None,
-                    true,
-                )
-                .await?,
-        )
-    } else {
-        None
-    };
-    let output = if let Some((index, _)) = host_endpoint {
-        Attachment::host_macsec(index, message.vxlan_id, client, peer_ip).await?
-    } else {
-        attachment(
-            &engine.handle,
-            cache,
-            message.docker_container.as_deref(),
-            engine,
-            dedicated.then_some((message.vxlan_id, client, peer_ip)),
-        )
-        .await?
-    };
+    let output = attachment(
+        &engine.handle,
+        cache,
+        message.docker_container.as_deref(),
+        engine,
+        dedicated.then_some((message.vxlan_id, client, peer_ip)),
+    )
+    .await?;
     output
         .namespace
         .validate()
         .map_err(|e| format!("validate endpoint namespace · {e}"))?;
     output.acquire_route(peer_ip).await?;
     let local_transport = local == remote;
-    let (vxlan, dedicated_wire) = if let Some(endpoint) = host_endpoint {
-        endpoint
-    } else if local_transport {
+    let (vxlan, dedicated_wire) = if local_transport {
         match engine
-            .local_endpoint(
-                &engine.handle,
-                message.vxlan_id,
-                client,
-                &transport.encryption_key,
-                shared_parent,
-                false,
-            )
+            .local_endpoint(&engine.handle, message.vxlan_id, client, shared_parent)
             .await
         {
             Ok(result) => result,
@@ -1264,29 +1139,6 @@ async fn install_group(
                 return Err(cleanup_error(value, cleanup));
             }
         };
-        if let Err(peer_error) = engine
-            .peer(
-                transport,
-                local,
-                remote,
-                crypto
-                    .as_ref()
-                    .map(|ns| (ns.clone(), local_ip.into(), peer_ip.into())),
-            )
-            .await
-        {
-            let mut cleanup: Vec<_> = engine
-                .release_carrier(carrier_id, message.vxlan_id)
-                .await
-                .err()
-                .into_iter()
-                .collect();
-            cleanup.extend(output.release_route(peer_ip).await.err());
-            return Err(cleanup_error(
-                format!("install encrypted peer · {peer_error}"),
-                cleanup,
-            ));
-        }
         (vxlan, None)
     };
     let key = OutKey {
@@ -1302,9 +1154,6 @@ async fn install_group(
         underlay_local: local.into(),
         underlay_remote: remote.into(),
         transport: vxlan,
-        crypto_clear: crypto.as_ref().map_or(0, |ns| ns.clear),
-        crypto_cipher: crypto.as_ref().map_or(0, |ns| ns.cipher),
-        mark: 0x4e80_0000 | transport.id,
         output: if local_transport { 0 } else { output.outer },
         mac: if local_transport { [0; 6] } else { output.mac },
         ..Default::default()
@@ -1314,10 +1163,9 @@ async fn install_group(
         && message.docker_container.is_none()
         && !transport.peer_container
     {
-        match root_delivery(&engine.handle, &output.namespace).await {
+        match root_delivery(&engine.handle, output.app_ip, &output.namespace).await {
             Ok(value) => Some(value),
             Err(value) => {
-                native_vxlan::remove_link(vxlan).await.map_err(error)?;
                 let cleanup = output
                     .release_route(peer_ip)
                     .await
@@ -1333,39 +1181,68 @@ async fn install_group(
     } else {
         None
     };
-    let map_result = {
-        let mut edges = engine.edges.lock().unwrap();
-        let mut maps = engine.maps.lock().unwrap();
-        (|| -> Result<(), String> {
-            let mut rule = rule;
-            if local_transport {
-                let target = delivery.as_ref().unwrap_or(&output);
-                rule.output = target.outer;
-                rule.mac = target.mac;
-            }
-            maps.outgoing
-                .insert(&key, &rule, 0)
-                .map_err(|e| format!("install outgoing policy · {e}"))?;
-            if let Err(map_error) = maps.incoming.insert(&local_ip, &rule, 0) {
-                let _ = maps.outgoing.remove(&key);
-                return Err(format!("install incoming policy · {map_error}"));
-            }
-            edges.insert(
-                message.ns_name.clone(),
-                GroupEdge {
-                    dedicated_wire,
-                    key,
-                    rule,
-                    attachment: output.clone(),
-                    local: local_transport,
-                    transport_id: transport.id,
-                    carrier_id,
-                    vni: message.vxlan_id,
-                },
-            );
-            Ok(())
-        })()
-    };
+    let page = types::shard(local_ip);
+    let map_result = async {
+        let mut users = engine.pages.lock(page).await;
+        if *users == 0 {
+            users = engine.pages.change(page, users, true).await?;
+        }
+        let result = {
+            let mut edges = engine.edges.lock().unwrap();
+            let mut maps = engine.maps.lock().unwrap();
+            (|| -> Result<(), String> {
+                let mut rule = rule;
+                if local_transport {
+                    let target = delivery.as_ref().unwrap_or(&output);
+                    rule.output = target.outer;
+                    rule.mac = target.mac;
+                }
+                let tx = types::wire_id(rule.generation, peer_ip);
+                let rx = types::wire_id(rule.generation, local_ip);
+                maps.tx
+                    .insert(&tx, &super::edge_crypto::key(&master, tx), 1)
+                    .map_err(error)?;
+                if let Err(e) = maps
+                    .rx
+                    .insert(&rx, &super::edge_crypto::key(&master, rx), 1)
+                {
+                    maps.tx.remove(&tx).map_err(error)?;
+                    return Err(error(e));
+                }
+                let install = maps.outgoing.insert(&key, &rule, 1).and_then(|_| {
+                    maps.incoming.insert(&local_ip, &rule, 1).inspect_err(|_| {
+                        let _ = maps.outgoing.remove(&key);
+                    })
+                });
+                if let Err(e) = install {
+                    maps.rx.remove(&rx).map_err(error)?;
+                    maps.tx.remove(&tx).map_err(error)?;
+                    return Err(error(e));
+                }
+                edges.insert(
+                    message.ns_name.clone(),
+                    GroupEdge {
+                        dedicated_wire,
+                        key,
+                        rule,
+                        attachment: output.clone(),
+                        local: local_transport,
+                        carrier_id,
+                        vni: message.vxlan_id,
+                    },
+                );
+                Ok(())
+            })()
+        };
+        if result.is_ok() {
+            *users += 1;
+        } else if *users == 0 {
+            engine.forget_page(page);
+            drop(engine.pages.change(page, users, false).await?);
+        }
+        result
+    }
+    .await;
     if let Err(map_error) = map_result {
         let mut cleanup = output
             .release_route(peer_ip)
@@ -1374,18 +1251,12 @@ async fn install_group(
             .into_iter()
             .collect::<Vec<_>>();
         if !local_transport {
-            engine.peers.lock().await.remove(&transport.id);
-            if let Err(value) = native_xfrm::remove(transport.id).await {
-                cleanup.push(error(value));
-            }
             if let Err(value) = engine.release_carrier(carrier_id, message.vxlan_id).await {
                 cleanup.push(value);
             }
             return Err(cleanup_error(map_error, cleanup));
         }
-        if let Err(e) = native_vxlan::remove_link(vxlan).await {
-            cleanup.push(error(e));
-        }
+
         return Err(cleanup_error(map_error, cleanup));
     }
     if let Some(container) = &message.docker_container {
@@ -1421,19 +1292,6 @@ pub(crate) async fn heartbeat(server_epoch: &[u8], cache: &BridgeIpCache) -> Res
         for name in names {
             if let Err(error) = retire(&name, cache).await {
                 first_error.get_or_insert(error);
-            }
-        }
-        if let Some(engine) = &*ENGINE.lock().await {
-            let peers: Vec<_> = engine.peers.lock().await.keys().copied().collect();
-            for id in peers {
-                match native_xfrm::remove(id).await.map_err(error) {
-                    Ok(()) => {
-                        engine.peers.lock().await.remove(&id);
-                    }
-                    Err(error) => {
-                        first_error.get_or_insert(error);
-                    }
-                }
             }
         }
         if let Some(error) = first_error {
@@ -1485,13 +1343,11 @@ pub(crate) async fn ready(id: u32) -> Result<bool, String> {
             edge.rule.enabled = 1;
         }
         maps.outgoing
-            .insert(&edge.key, &edge.rule, 0)
+            .insert(&edge.key, &edge.rule, 2)
             .map_err(error)?;
-        if edge.local || edge.rule.crypto_clear != 0 {
-            maps.incoming
-                .insert(&edge.rule.local, &edge.rule, 0)
-                .map_err(error)?;
-        }
+        maps.incoming
+            .insert(&edge.rule.local, &edge.rule, 2)
+            .map_err(error)?;
         found = true;
     }
     Ok(found)
@@ -1502,14 +1358,13 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
     let Some(engine) = engine else {
         return Ok(false);
     };
-    let (local, dedicated, transport_id, carrier_id, vni, removed, map_error) = {
+    let (local, dedicated, carrier_id, vni, removed, map_error) = {
         let mut edges = engine.edges.lock().unwrap();
         let Some(edge) = edges.get(name) else {
             return Ok(false);
         };
         let local = edge.local;
         let dedicated = edge.dedicated_wire;
-        let transport_id = edge.transport_id;
         let carrier_id = edge.carrier_id;
         let vni = edge.vni;
         let id = name
@@ -1537,8 +1392,17 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
             };
             let mut results = vec![maps.outgoing.remove(&edge.key)];
             results.push(maps.incoming.remove(&edge.rule.local));
+            results.push(
+                maps.tx
+                    .remove(&types::wire_id(edge.rule.generation, edge.rule.peer)),
+            );
+            results.push(
+                maps.rx
+                    .remove(&types::wire_id(edge.rule.generation, edge.rule.local)),
+            );
             for result in results {
                 if let Err(error) = result
+                    && !matches!(error, aya::maps::MapError::KeyNotFound)
                     && !matches!(&error, aya::maps::MapError::SyscallError(e) if e.io_error.raw_os_error() == Some(libc::ENOENT))
                 {
                     map_error.get_or_insert_with(|| error.to_string());
@@ -1546,15 +1410,7 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
             }
             removed.push((name, edge));
         }
-        (
-            local,
-            dedicated,
-            transport_id,
-            carrier_id,
-            vni,
-            removed,
-            map_error,
-        )
+        (local, dedicated, carrier_id, vni, removed, map_error)
     };
     let mut cleanup_errors = Vec::new();
     if let Some(value) = map_error {
@@ -1567,36 +1423,19 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
             cleanup_errors.push(value);
         }
     }
-    if local {
-        // Queue the MACsec children with their lower veth to avoid nested unregister passes.
-        let links = if let Some(wire) = dedicated {
-            std::iter::once(wire)
-                .chain(
-                    removed
-                        .iter()
-                        .flat_map(|(_, edge)| [edge.rule.transport, edge.attachment.outer]),
-                )
-                .collect()
-        } else {
-            removed
-                .iter()
-                .map(|(_, edge)| edge.rule.transport)
-                .collect()
-        };
-        let group = LOCAL_EDGE_GROUP_BASE | vni;
-        if let Err(value) = super::vxlan_cleanup::remove_policy(&engine.handle, group, links).await
+    if let Some(wire) = dedicated {
+        let links = std::iter::once(wire)
+            .chain(removed.iter().map(|(_, edge)| edge.attachment.outer))
+            .collect();
+        if let Err(value) =
+            super::vxlan_cleanup::remove_policy(&engine.handle, LOCAL_EDGE_GROUP_BASE | vni, links)
+                .await
         {
             cleanup_errors.push(value);
         }
     }
-    if !local {
-        engine.peers.lock().await.remove(&transport_id);
-        if let Err(value) = native_xfrm::remove(transport_id).await {
-            cleanup_errors.push(error(value));
-        }
-        if let Err(value) = engine.release_carrier(carrier_id, vni).await {
-            cleanup_errors.push(value);
-        }
+    if !local && let Err(value) = engine.release_carrier(carrier_id, vni).await {
+        cleanup_errors.push(value);
     }
     if local
         && dedicated.is_none()
@@ -1604,6 +1443,20 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
         && let Err(value) = engine.release_local_carrier(vni).await
     {
         cleanup_errors.push(value);
+    }
+    // Keep page ownership until every retryable cleanup step succeeds.
+    if cleanup_errors.is_empty() {
+        let page = types::shard(removed[0].1.rule.local);
+        let mut users = engine.pages.lock(page).await;
+        if *users == removed.len() {
+            engine.forget_page(page);
+            match engine.pages.change(page, users, false).await {
+                Ok(mut users) => *users = 0,
+                Err(error) => cleanup_errors.push(error),
+            }
+        } else {
+            *users -= removed.len();
+        }
     }
     let result = if cleanup_errors.is_empty() {
         Ok(true)
@@ -1616,8 +1469,8 @@ pub(crate) async fn retire(name: &str, cache: &BridgeIpCache) -> Result<bool, St
             edges.entry(name).or_insert(edge);
         }
     } else {
-        for (name, _) in removed {
-            cache.remove_overlay(&name);
+        for (name, edge) in removed {
+            cache.remove_policy_overlay(&name, Ipv4Addr::from(edge.rule.local));
         }
     }
     result
@@ -1682,12 +1535,6 @@ pub(crate) async fn destroy_all(rtnetlink: &RtNetLinkHandle) -> Result<(), Strin
     disable().await?;
     recover(&rtnetlink.handle).await?;
     let mut current = ENGINE.lock().await;
-    if let Some(engine) = current.as_ref() {
-        let peers: Vec<_> = engine.peers.lock().await.keys().copied().collect();
-        for id in peers {
-            native_xfrm::remove(id).await.map_err(error)?;
-        }
-    }
     *current = None;
     ATTACHMENTS.lock().unwrap().clear();
     Ok(())
@@ -1701,6 +1548,7 @@ mod tests {
     #[ignore = "requires an isolated network namespace"]
     async fn failed_peer_route_reports_operation_and_kernel_error() {
         let endpoint = Attachment {
+            gateway: Some(types::GATEWAY_IP),
             app_ip: APP_IP,
             namespace: EndpointNamespace::root().await.unwrap(),
             inner: u32::MAX,
@@ -1736,13 +1584,7 @@ mod tests {
         assert!(!legacy_xfrm_rule(&rule(12_000, 0x4e80_0000, 0xffc0_0000)));
     }
 
-    fn same_host_message(
-        net_id: u32,
-        side: &str,
-        container: &str,
-        transport_id: u32,
-        generation: u64,
-    ) -> VxlanSetup {
+    fn same_host_message(net_id: u32, side: &str, container: &str, generation: u64) -> VxlanSetup {
         VxlanSetup {
             vxlan_id: net_id,
             ns_name: format!("ns_{net_id}_{side}"),
@@ -1754,11 +1596,8 @@ mod tests {
             docker_container: Some(container.into()),
             encryption_key: net_id.to_be_bytes().repeat(8),
             dstport: u32::from(GROUP_PORT),
-            encrypted: true,
             group_transport: Some(GroupTransport {
                 dedicated_local: false,
-                inner_esp: false,
-                id: transport_id,
                 encryption_key: net_id.to_be_bytes().repeat(8),
                 peer_container: true,
                 generation,
@@ -1904,7 +1743,6 @@ mod tests {
             net_id,
             side,
             &format!("ns_{net_id}_{side}"),
-            0x20_0000 + net_id,
             (1 << 24) + u64::from(net_id),
         );
         message.local_ip = local.to_string();
@@ -1947,7 +1785,6 @@ mod tests {
         heartbeat(&[1; 16], &cache).await.unwrap();
         let handle = RtNetLinkHandle::new().unwrap();
         recover(&handle.handle).await.unwrap();
-        native_xfrm::purge().await.unwrap();
         let probe = std::net::UdpSocket::bind((local, 0)).unwrap();
         let blocked = probe
             .send_to(b"plaintext", (remote, GROUP_PORT))
@@ -1965,9 +1802,7 @@ mod tests {
                 .await
                 .unwrap();
             cache.test_namespace(name, namespace);
-            let mut message = cross_host_message(net_id, &side, local, remote, key);
-            message.group_transport.as_mut().unwrap().inner_esp =
-                net_id != 711 && super::super::vxlan_environment::inner_esp();
+            let message = cross_host_message(net_id, &side, local, remote, key);
             setup(&message, &handle, &cache).await.unwrap();
             messages.push(message);
         }
@@ -2060,15 +1895,15 @@ mod tests {
             Some("normal0")
         );
         for message in [
-            same_host_message(701, "c", "nnpc1", 0x20_02bd, 11),
-            same_host_message(701, "s", "nnps1", 0x20_02bd, 11),
-            same_host_message(702, "c", "nnpc2", 0x20_02be, 12),
-            same_host_message(702, "s", "nnps2", 0x20_02be, 12),
+            same_host_message(701, "c", "nnpc1", 11),
+            same_host_message(701, "s", "nnps1", 11),
+            same_host_message(768, "c", "nnpc2", 12),
+            same_host_message(768, "s", "nnps2", 12),
         ] {
             setup(&message, &handle, &cache).await.unwrap();
         }
         ready(701).await.unwrap();
-        ready(702).await.unwrap();
+        ready(768).await.unwrap();
 
         assert_eq!(
             route_device("nnpc1", private_service).await.as_deref(),
@@ -2078,37 +1913,50 @@ mod tests {
             route_device("nnpc1", server_ip(701)).await.as_deref(),
             Some(APP_NAME)
         );
-        let mut endpoints = Vec::new();
-        for name in ["macsec-701c", "macsec-701s", "macsec-702c", "macsec-702s"] {
-            endpoints.push(
-                get_link_by_name(&handle.handle, name)
-                    .await
-                    .unwrap()
-                    .header
-                    .index,
-            );
-        }
-        let before = super::super::native_macsec::snapshots(endpoints.clone())
-            .await
-            .unwrap();
         assert!(ping("nnpc1", server_ip(701)).await);
-        assert!(ping("nnpc2", server_ip(702)).await);
-        assert!(!ping("nnpc1", server_ip(702)).await);
-        let tcp = tcp_listener(Some("nnps2"), 24702).await;
-        assert!(tcp_echo(Some("nnpc2"), server_ip(702), 24702).await);
+        assert!(ping("nnpc2", server_ip(768)).await);
+        assert!(!ping("nnpc1", server_ip(768)).await);
+        let tcp = tcp_listener(Some("nnps2"), 24768).await;
+        assert!(tcp_echo(Some("nnpc2"), server_ip(768), 24768).await);
         finish_tcp_listener(tcp).await;
-        let after = super::super::native_macsec::snapshots(endpoints.clone())
-            .await
-            .unwrap();
-        for index in endpoints {
-            assert!(after[&index].tx_encrypted > before[&index].tx_encrypted);
-            assert!(after[&index].rx_ok > before[&index].rx_ok);
+        let active = engine(&handle.handle).await.unwrap();
+        {
+            let maps = active.maps.lock().unwrap();
+            for (id, generation) in [(701, 11), (768, 12)] {
+                let server = u32::from(server_ip(id));
+                for direction in [
+                    types::wire_id(generation, server + 2),
+                    types::wire_id(generation, server),
+                ] {
+                    assert!(maps.tx.get(&direction, 4).unwrap()[5] > 0);
+                    assert!(maps.rx.get(&direction, 4).unwrap()[5] > 0);
+                }
+            }
         }
 
         let client_701 = Ipv4Addr::from(u32::from(server_ip(701)) + 2);
         assert_eq!(cache.get(server_ip(701)).as_deref(), Some("nnps1"));
         assert_eq!(cache.get(client_701).as_deref(), Some("nnpc1"));
+        // A failed route deletion must leave a retryable edge and its neighbor's shard intact.
+        for (side, task) in [("c", "nnpc2"), ("s", "nnps2")] {
+            setup(&same_host_message(702, side, task, 14), &handle, &cache)
+                .await
+                .unwrap();
+        }
+        ready(702).await.unwrap();
+        let (attachment, peer) = {
+            let edges = active.edges.lock().unwrap();
+            let edge = &edges["ns_701_c"];
+            (edge.attachment.clone(), edge.key.peer)
+        };
+        let routes = attachment.namespace.handle.route();
+        routes.del(attachment.route(peer)).execute().await.unwrap();
+        assert!(retire("ns_701_c", &cache).await.is_err());
+        routes.add(attachment.route(peer)).execute().await.unwrap();
         assert!(retire("ns_701_c", &cache).await.unwrap());
+        heartbeat(&[1; 16], &cache).await.unwrap();
+        assert!(ping("nnpc2", server_ip(702)).await);
+        assert!(retire("ns_702_s", &cache).await.unwrap());
         assert!(cache.get(server_ip(701)).is_none());
         assert!(cache.get(client_701).is_none());
         assert!(!ping("nnpc1", server_ip(701)).await);
@@ -2117,25 +1965,25 @@ mod tests {
             Some("normal0")
         );
         heartbeat(&[1; 16], &cache).await.unwrap();
-        // Reuse this slot with a new group key on only one side. MACsec
+        // Reuse this slot with a new group key on only one side. edge authentication
         // must reject the traffic even though the policy and route are ready.
-        let client = same_host_message(701, "c", "nnpc1", 0x20_02bd, 13);
-        let mut server = same_host_message(701, "s", "nnps1", 0x20_02bd, 13);
+        let client = same_host_message(701, "c", "nnpc1", 13);
+        let mut server = same_host_message(701, "s", "nnps1", 13);
         server.group_transport.as_mut().unwrap().encryption_key[0] ^= 1;
         setup(&client, &handle, &cache).await.unwrap();
         setup(&server, &handle, &cache).await.unwrap();
         assert!(ready(701).await.unwrap());
         assert!(!ping("nnpc1", server_ip(701)).await);
-        assert!(ping("nnpc2", server_ip(702)).await);
-        assert!(get_link_by_name(&handle.handle, "nnp_t1").await.is_ok());
+        assert!(ping("nnpc2", server_ip(768)).await);
+        assert!(get_link_by_name(&handle.handle, "nnp_m1s").await.is_ok());
         assert!(retire("ns_701_s", &cache).await.unwrap());
-        let client_702 = Ipv4Addr::from(u32::from(server_ip(702)) + 2);
+        let client_768 = Ipv4Addr::from(u32::from(server_ip(768)) + 2);
         heartbeat(&[2; 16], &cache).await.unwrap();
-        assert!(cache.get(server_ip(702)).is_none());
-        assert!(cache.get(client_702).is_none());
-        assert!(!ping("nnpc2", server_ip(702)).await);
-        assert!(!retire("ns_702_s", &cache).await.unwrap());
-        assert!(get_link_by_name(&handle.handle, "nnp_t1").await.is_err());
+        assert!(cache.get(server_ip(768)).is_none());
+        assert!(cache.get(client_768).is_none());
+        assert!(!ping("nnpc2", server_ip(768)).await);
+        assert!(!retire("ns_768_s", &cache).await.unwrap());
+        assert!(get_link_by_name(&handle.handle, "nnp_m1s").await.is_err());
         destroy_all(&handle).await.unwrap();
         for name in ["nnpc1", "nnps1", "nnpc2", "nnps2"] {
             super::super::endpoint_namespace::remove(name)
@@ -2153,8 +2001,8 @@ mod tests {
         let cache = BridgeIpCache::new();
         heartbeat(&[1; 16], &cache).await.unwrap();
         let handle = RtNetLinkHandle::new().unwrap();
-        let mut client = same_host_message(703, "c", "unused", 0x20_02bf, 13);
-        let mut server = same_host_message(703, "s", "unused", 0x20_02bf, 13);
+        let mut client = same_host_message(703, "c", "unused", 13);
+        let mut server = same_host_message(703, "s", "unused", 13);
         client.docker_container = None;
         server.docker_container = None;
         client.group_transport.as_mut().unwrap().peer_container = false;
@@ -2205,7 +2053,7 @@ mod tests {
             .unwrap();
         let rules = String::from_utf8(rules.stdout).unwrap();
         assert!(rules.lines().any(|line| {
-            line.contains("nullnet-policy-ciphertext") && line.contains("--dport 4791 ")
+            line.contains("nullnet-edge-ciphertext") && line.contains("--dport 4791 ")
         }));
         let handle = RtNetLinkHandle::new().unwrap();
         handle
@@ -2223,19 +2071,58 @@ mod tests {
         let occupied = GROUP + 2;
         PolicyBlocks::bind(external, occupied, None).await.unwrap();
         let engine = engine(&handle.handle).await.unwrap();
-        let (first_block, _) = engine.blocks.carrier_receiver(10).await.unwrap();
-        let (second_block, _) = engine.blocks.carrier_receiver(11).await.unwrap();
-        assert_ne!(first_block, occupied);
-        assert_ne!(second_block, occupied);
-        assert_ne!(first_block, second_block);
+        assert_ne!(engine.blocks.outgoing, occupied);
+        assert_ne!(engine.blocks.incoming, occupied);
         let transport = engine.carrier(&handle.handle, 1, 192).await.unwrap();
         let other_transport = engine.carrier(&handle.handle, 2, 193).await.unwrap();
         assert_ne!(transport, 0);
         assert_ne!(transport, other_transport);
         let cache = BridgeIpCache::new();
+        let link_local_route = RouteMessageBuilder::<Ipv4Addr>::new()
+            .destination_prefix(Ipv4Addr::new(169, 254, 0, 0), 16)
+            .output_interface(1)
+            .table_id(10001)
+            .build();
+        handle
+            .handle
+            .route()
+            .add(link_local_route.clone())
+            .execute()
+            .await
+            .unwrap();
+        assert!(
+            attachment(&handle.handle, &cache, None, &engine, None)
+                .await
+                .err()
+                .expect("link-local space is occupied")
+                .contains("no unused link-local /30")
+        );
+        assert!(get_link_by_name(&handle.handle, APP_NAME).await.is_err());
+        handle
+            .handle
+            .route()
+            .del(link_local_route)
+            .execute()
+            .await
+            .unwrap();
+        let conflict = RouteMessageBuilder::<Ipv4Addr>::new()
+            .destination_prefix(Ipv4Addr::from(types::GATEWAY_IP), 32)
+            .output_interface(1)
+            .table_id(10001)
+            .build();
+        handle
+            .handle
+            .route()
+            .add(conflict.clone())
+            .execute()
+            .await
+            .unwrap();
         let first = attachment(&handle.handle, &cache, None, &engine, None)
             .await
             .unwrap();
+        assert_eq!(first.app_ip, APP_IP + 4);
+        assert_eq!(first.gateway, Some(types::GATEWAY_IP + 4));
+        handle.handle.route().del(conflict).execute().await.unwrap();
         let second = attachment(&handle.handle, &cache, None, &engine, None)
             .await
             .unwrap();
@@ -2252,6 +2139,9 @@ mod tests {
             local: 0x0a00_0604,
             ..Default::default()
         };
+        let page = types::shard(rule.local);
+        let users = engine.pages.lock(page).await;
+        *engine.pages.change(page, users, true).await.unwrap() = 1;
         engine.edges.lock().unwrap().insert(
             "ns_192_c".into(),
             GroupEdge {
@@ -2260,7 +2150,6 @@ mod tests {
                 rule,
                 attachment: first,
                 local: false,
-                transport_id: 0x20_0000,
                 carrier_id: 1,
                 vni: 192,
             },
@@ -2270,7 +2159,7 @@ mod tests {
             .lock()
             .unwrap()
             .incoming
-            .insert(&rule.local, &rule, 0)
+            .insert(&rule.local, &rule, 1)
             .unwrap();
         assert!(retire("ns_192_c", &cache).await.unwrap());
         assert!(!retire("ns_192_c", &cache).await.unwrap());

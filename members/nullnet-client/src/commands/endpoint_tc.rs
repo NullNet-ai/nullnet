@@ -104,12 +104,28 @@ fn holder(route: &mut NativeSocket, name: &str, group: u32) -> io::Result<u32> {
 }
 
 fn filter(route: &mut NativeSocket, block: u32, fd: i32, name: &[u8]) -> io::Result<()> {
-    // Shared filters use TCM_IFINDEX_MAGIC_BLOCK and tcm_block_index.
+    direct_filter(route, u32::MAX, block, fd, name)
+}
+
+pub(super) fn attach_crypto(carrier: u32, open: i32, seal: i32) -> io::Result<()> {
+    aya::programs::tc::qdisc_add_clsact(carrier).map_err(io::Error::other)?;
+    let mut route = NativeSocket::new(libc::NETLINK_ROUTE as _)?;
+    direct_filter(&mut route, carrier, 0xfffffff2, open, b"edge-open\0")?;
+    direct_filter(&mut route, carrier, 0xfffffff3, seal, b"edge-seal\0")
+}
+
+fn direct_filter(
+    route: &mut NativeSocket,
+    index: u32,
+    parent: u32,
+    fd: i32,
+    name: &[u8],
+) -> io::Result<()> {
     route.request(
         44,
         CREATE,
         &[
-            message(u32::MAX, block, 1, 3, 1),
+            message(index, parent, 1, 3, 1),
             attr(1, b"bpf\0"),
             attr(
                 2 | NESTED,
@@ -129,9 +145,6 @@ fn filter(route: &mut NativeSocket, block: u32, fd: i32, name: &[u8]) -> io::Res
 pub(super) struct PolicyBlocks {
     pub outgoing: u32,
     pub incoming: u32,
-    receiver: Arc<OwnedFd>,
-    existing: HashSet<u32>,
-    available: Mutex<std::ops::RangeInclusive<u32>>,
 }
 
 impl PolicyBlocks {
@@ -162,49 +175,12 @@ impl PolicyBlocks {
                 incoming_fd.as_raw_fd(),
                 b"nullnet-policy-in\0",
             )?;
-            Ok(Self {
-                outgoing,
-                incoming,
-                receiver: Arc::new(incoming_fd),
-                existing: used,
-                available: Mutex::new(incoming + 1..=u32::MAX),
-            })
+            Ok(Self { outgoing, incoming })
         })();
         if result.is_err() {
             route.request(17, REQUEST, &super::endpoint_io::info(index, false))?;
         }
         result
-    }
-
-    pub(super) async fn carrier_receiver(&self, carrier: u32) -> io::Result<(u32, u32)> {
-        let block = self
-            .available
-            .lock()
-            .unwrap()
-            .find(|id| !self.existing.contains(id))
-            .ok_or_else(|| io::Error::other("No available classifier block index"))?;
-        let receiver = self.receiver.clone();
-        blocking(move || {
-            let mut route = NativeSocket::new(libc::NETLINK_ROUTE as _)?;
-            let index = holder(
-                &mut route,
-                &format!("nnp_t{carrier:x}"),
-                super::policy::types::GROUP,
-            )?;
-            if let Err(e) = qdisc(&mut route, index, block, None).and_then(|_| {
-                filter(
-                    &mut route,
-                    block,
-                    receiver.as_raw_fd(),
-                    b"nullnet-policy-in\0",
-                )
-            }) {
-                route.request(17, REQUEST, &super::endpoint_io::info(index, false))?;
-                return Err(e);
-            }
-            Ok((block, index))
-        })
-        .await
     }
 
     pub(super) async fn bind(index: u32, ingress: u32, egress: Option<u32>) -> io::Result<()> {
@@ -299,7 +275,7 @@ pub(super) async fn install(
     transport: u32,
     outer: Option<u32>,
     ip: Ipv4Addr,
-    encrypted_id: Option<u32>,
+    carrier: Option<u32>,
 ) -> io::Result<Arc<Ownership>> {
     initialize().await?;
     blocking(move || {
@@ -308,9 +284,9 @@ pub(super) async fn install(
             active: Mutex::new(true),
         };
         let mut route = NativeSocket::new(libc::NETLINK_ROUTE as _)?;
-        let mark = encrypted_id.map(super::native_xfrm::mark).unwrap_or(0);
-        for (index, output, mark) in [
-            (Some(transport), outer.unwrap_or(0), mark),
+
+        for (index, output, carrier) in [
+            (Some(transport), outer.unwrap_or(0), carrier.unwrap_or(0)),
             (outer, transport, 0),
         ] {
             let Some(index) = index else { continue };
@@ -327,8 +303,7 @@ pub(super) async fn install(
                     &EndpointConfig {
                         gateway: u32::from_ne_bytes(ip.octets()),
                         output,
-                        mark,
-                        padding: 0,
+                        carrier,
                     },
                     1,
                 )
@@ -374,7 +349,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires root and an isolated root network namespace"]
-    async fn shared_classifier_enforces_marks_and_revokes_failed_and_retired_owners() {
+    async fn shared_classifier_redirects_and_revokes_failed_and_retired_owners() {
         let root = super::super::RtNetLinkHandle::new().unwrap();
         let mut indices = Vec::new();
         for name in ["nnct_transport", "nnct_outer"] {
@@ -396,7 +371,6 @@ mod tests {
         let ownership = install(indices[0], Some(indices[1]), gateway, Some(42))
             .await
             .unwrap();
-        let mark = super::super::native_xfrm::mark(42);
         for (protocol, offset) in [([8, 0], 30), ([8, 6], 38)] {
             let mut packet = [0u8; 60];
             packet[12..14].copy_from_slice(&protocol);
@@ -404,15 +378,9 @@ mod tests {
                 packet[offset..offset + 4].copy_from_slice(&destination.octets());
                 let expected = if destination == gateway { 0 } else { 7 };
                 assert_eq!(
-                    run("nullnet_endpoint_ingress", indices[0], &packet, mark).0,
+                    run("nullnet_endpoint_ingress", indices[0], &packet, 0).0,
                     expected
                 );
-                for bad_mark in [0, mark + 1] {
-                    assert_eq!(
-                        run("nullnet_endpoint_ingress", indices[0], &packet, bad_mark).0,
-                        2
-                    );
-                }
                 assert_eq!(
                     run("nullnet_endpoint_ingress", indices[1], &packet, 0).0,
                     expected
@@ -420,7 +388,7 @@ mod tests {
             }
             assert_eq!(
                 run("nullnet_endpoint_egress", indices[0], &packet, 0),
-                (0, mark)
+                (7, 0)
             );
             assert_eq!(
                 run("nullnet_endpoint_egress", indices[1], &packet, 123),
@@ -431,20 +399,18 @@ mod tests {
         ownership.revoke().unwrap();
         for index in &indices {
             for program in ["nullnet_endpoint_ingress", "nullnet_endpoint_egress"] {
-                assert_eq!(run(program, *index, &packet, mark).0, 2);
+                assert_eq!(run(program, *index, &packet, 0).0, 2);
             }
         }
         // An old lease must never delete a replacement interface's configuration.
         let mut map = STATE.get().unwrap().map.lock().unwrap();
-        for (index, output, crypto) in [(indices[0], indices[1], mark), (indices[1], indices[0], 0)]
-        {
+        for (index, output) in [(indices[0], indices[1]), (indices[1], indices[0])] {
             map.insert(
                 &index,
                 &EndpointConfig {
                     gateway: u32::from_ne_bytes(gateway.octets()),
                     output,
-                    mark: crypto,
-                    padding: 0,
+                    carrier: 0,
                 },
                 1,
             )

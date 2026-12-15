@@ -44,7 +44,6 @@ export const EVENT_KIND_GROUPS = defineEventKindGroups([
       'node_connected',
       'node_disconnected',
       'replica_unregistered',
-      'service_declaration_skipped',
       'service_name_conflict',
       'service_reachability_toggled',
       'service_registered',
@@ -134,9 +133,6 @@ export const EVENT_KIND_GROUPS = defineEventKindGroups([
     kinds: [
       'device_event_bypass_changed',
       'edge_data_plane_status',
-      'vlan_setup_completed',
-      'vlan_setup_failed',
-      'vlan_teardown_failed',
       'vxlan_environment_failed',
       'vxlan_setup_completed',
       'vxlan_setup_failed',

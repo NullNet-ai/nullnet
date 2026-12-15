@@ -1,7 +1,6 @@
-use crate::env::{ENCRYPTION_ENABLED, NET_TYPE};
 use crate::events::{Event, EventStore};
 use crate::geo::{GeoCache, GeoInfo};
-use crate::net::{EgressRole, NetExt};
+use crate::net::{self, EgressRole};
 use crate::net_id_pool::{ConflictSet, NetIdAllocationError, NetIdPool, generate_key};
 use crate::nullnet_grpc_impl::{EDGE_CLAIM_TIMEOUT, RoutingFailure};
 use crate::services::changes::{apply_changes, detect_node_disconnect_changes};
@@ -9,13 +8,13 @@ use crate::services::input::StackMap;
 use crate::services::service_info::ServiceInfo;
 use crate::sessions::SessionStore;
 use nullnet_grpc_lib::nullnet_grpc::{
-    ContainerResume, ContainerSuspend, EgressPolicyChanged, GroupTransport, MsgId, Net, NetMessage,
+    ContainerResume, ContainerSuspend, EgressPolicyChanged, GroupTransport, MsgId, NetMessage,
     NetReady, PolicyHeartbeat, net_message,
 };
 use nullnet_liberror::{Error, ErrorHandler, Location, location};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
@@ -24,9 +23,6 @@ use uuid::Uuid;
 
 type OutboundStream = mpsc::Sender<Result<NetMessage, Status>>;
 type WeakOutboundStream = mpsc::WeakSender<Result<NetMessage, Status>>;
-type XfrmTransportMap = HashMap<(IpAddr, IpAddr), (u32, [u8; 32])>;
-const SHARED_XFRM_ID_START: u32 = 0x10_0000;
-const POLICY_XFRM_ID_START: u32 = 0x20_0000;
 
 #[derive(Debug, Default)]
 struct NodeRouteConflicts {
@@ -167,7 +163,6 @@ pub(crate) struct EgressEdgeInfo {
 #[derive(Debug, Clone)]
 pub struct Orchestrator {
     clients: Arc<RwLock<HashMap<IpAddr, OutboundStream>>>,
-    inner_esp_clients: Arc<StdMutex<std::collections::HashSet<IpAddr>>>,
     /// Keeps replacement registration behind cleanup for the same node only.
     client_lifecycles: Arc<Mutex<HashMap<IpAddr, Arc<Mutex<()>>>>>,
     /// Live certificate streams own the ingress connection counts on their gRPC transport.
@@ -192,8 +187,6 @@ pub struct Orchestrator {
     /// their acks are still outstanding. Lets tests wait for the pool to reach
     /// steady state instead of racing the detached free task.
     inflight_teardowns: Arc<AtomicUsize>,
-    xfrm_transports: Arc<StdMutex<XfrmTransportMap>>,
-    xfrm_transport_id: Arc<AtomicU32>,
     policy_generation: Arc<AtomicU64>,
     policy_epoch: Arc<[u8; 16]>,
     pub(crate) events: EventStore,
@@ -205,7 +198,6 @@ impl Orchestrator {
         let events = EventStore::new();
         Self {
             clients: Arc::new(RwLock::new(HashMap::new())),
-            inner_esp_clients: Default::default(),
             client_lifecycles: Arc::new(Mutex::new(HashMap::new())),
             proxies: Arc::new(RwLock::new(HashMap::new())),
             pending: Arc::new(Mutex::new(HashMap::new())),
@@ -215,8 +207,6 @@ impl Orchestrator {
             backend_sessions: Arc::new(RwLock::new(HashMap::new())),
             geo: GeoCache::from_env(),
             inflight_teardowns: Arc::new(AtomicUsize::new(0)),
-            xfrm_transports: Arc::new(StdMutex::new(HashMap::new())),
-            xfrm_transport_id: Arc::new(AtomicU32::new(SHARED_XFRM_ID_START)),
             policy_generation: Arc::new(AtomicU64::new(1)),
             policy_epoch: Arc::new(*Uuid::new_v4().as_bytes()),
             sessions: SessionStore::with_events(events.clone()),
@@ -240,15 +230,7 @@ impl Orchestrator {
             .send(Ok(self.policy_heartbeat()))
             .await
             .handle_err(location!())?;
-        self.replace_client(
-            client_ip,
-            outbound.clone(),
-            request
-                .metadata()
-                .get("nullnet-inner-esp")
-                .is_some_and(|v| v.as_bytes() == b"1"),
-        )
-        .await;
+        self.replace_client(client_ip, outbound.clone()).await;
         let closing_outbound = outbound.downgrade();
         self.policy_heartbeats(client_ip, outbound);
         if crate::routine_diagnostics() {
@@ -290,16 +272,10 @@ impl Orchestrator {
             .clone()
     }
 
-    async fn replace_client(&self, client_ip: IpAddr, outbound: OutboundStream, inner_esp: bool) {
+    async fn replace_client(&self, client_ip: IpAddr, outbound: OutboundStream) {
         let lifecycle = self.client_lifecycle(client_ip).await;
         let _guard = lifecycle.lock().await;
         let mut clients = self.clients.write().await;
-        let mut capable = self.inner_esp_clients.lock().unwrap();
-        if inner_esp {
-            capable.insert(client_ip);
-        } else {
-            capable.remove(&client_ip);
-        }
         clients.insert(client_ip, outbound);
     }
 
@@ -330,7 +306,6 @@ impl Orchestrator {
             return;
         }
         clients.remove(&client_ip);
-        self.inner_esp_clients.lock().unwrap().remove(&client_ip);
         drop(clients);
 
         eprintln!("Control channel from '{client_ip}' closed");
@@ -474,13 +449,7 @@ impl Orchestrator {
             }
         };
 
-        let encrypted = *ENCRYPTION_ENABLED;
-        let xfrm_transport = (encrypted && *NET_TYPE == Net::Vxlan && initiator_ip != proxy_ip)
-            .then(|| self.xfrm_transport(initiator_ip, proxy_ip));
-        let encryption_key = xfrm_transport
-            .map(|(_, key)| key)
-            .unwrap_or_else(|| if encrypted { generate_key() } else { [0u8; 32] });
-        let xfrm_transport_id = xfrm_transport.map(|(id, _)| id);
+        let encryption_key = generate_key();
         let dstport = None;
 
         // Gateway is the server side (Intercept -> forward/MASQUERADE); initiator
@@ -494,9 +463,7 @@ impl Orchestrator {
             dockers.clone(),
             None,
             encryption_key,
-            xfrm_transport_id,
             dstport,
-            encrypted,
             EgressRole::Intercept,
             None,
         );
@@ -508,9 +475,7 @@ impl Orchestrator {
             dockers,
             None,
             encryption_key,
-            xfrm_transport_id,
             dstport,
-            encrypted,
             EgressRole::Steer,
             None,
         );
@@ -1127,14 +1092,12 @@ impl Orchestrator {
         docker_containers: (Option<String>, Option<String>),
         dnat_port: Option<u32>,
         encryption_key: [u8; 32],
-        xfrm_transport_id: Option<u32>,
         dstport: Option<u32>,
-        encrypted: bool,
         egress: EgressRole,
         group_transport: Option<GroupTransport>,
     ) -> Option<Ipv4Addr> {
         self.send_control(dest, |msg_id| {
-            NET_TYPE.setup(
+            net::vxlan_setup(
                 msg_id.id,
                 dest,
                 remote_server_name,
@@ -1143,9 +1106,7 @@ impl Orchestrator {
                 docker_containers,
                 dnat_port,
                 encryption_key,
-                xfrm_transport_id,
-                dstport,
-                encrypted,
+                dstport.unwrap_or(u32::from(crate::net_id_pool::DEFAULT_VXLAN_DSTPORT)),
                 egress,
                 group_transport,
             )
@@ -1302,40 +1263,14 @@ impl Orchestrator {
         })
     }
 
-    pub(crate) fn xfrm_transport(&self, first: IpAddr, second: IpAddr) -> (u32, [u8; 32]) {
-        let hosts = if first < second {
-            (first, second)
-        } else {
-            (second, first)
-        };
-        *self
-            .xfrm_transports
-            .lock()
-            .unwrap()
-            .entry(hosts)
-            .or_insert_with(|| {
-                (
-                    self.xfrm_transport_id.fetch_add(1, Ordering::Relaxed),
-                    generate_key(),
-                )
-            })
-    }
-
-    pub(crate) fn inner_esp_pair(&self, a: IpAddr, b: IpAddr) -> bool {
-        let clients = self.inner_esp_clients.lock().unwrap();
-        clients.contains(&a) && clients.contains(&b)
-    }
-
-    pub(crate) fn group_transport(&self, net_id: u32, carrier: Option<u64>) -> GroupTransport {
+    pub(crate) fn group_transport(&self, carrier: Option<u64>) -> GroupTransport {
         let generation = self.policy_generation.fetch_add(1, Ordering::Relaxed);
         GroupTransport {
-            id: POLICY_XFRM_ID_START + net_id,
             encryption_key: generate_key().to_vec(),
             peer_container: false,
             generation,
             carrier_id: carrier.unwrap_or(generation),
             dedicated_local: false,
-            inner_esp: false,
         }
     }
 
@@ -1474,7 +1409,7 @@ impl Orchestrator {
                 let msg_id = Uuid::new_v4().to_string();
                 self.pending.lock().await.insert(msg_id.clone(), tx);
 
-                let message = NET_TYPE.teardown(
+                let message = net::teardown(
                     net_id,
                     side,
                     docker,
@@ -1638,19 +1573,13 @@ impl Orchestrator {
         tokio::spawn(async move {
             while let Some(Ok(msg)) = rx.recv().await {
                 let ack_id = match &msg.message {
-                    Some(net_message::Message::VlanSetup(
-                        nullnet_grpc_lib::nullnet_grpc::VlanSetup { msg_id, .. },
-                    ))
-                    | Some(net_message::Message::VxlanSetup(
+                    Some(net_message::Message::VxlanSetup(
                         nullnet_grpc_lib::nullnet_grpc::VxlanSetup { msg_id, .. },
                     ))
                     | Some(net_message::Message::NetReady(NetReady { msg_id, .. }))
                     | Some(net_message::Message::ContainerResume(ContainerResume {
                         msg_id, ..
                     }))
-                    | Some(net_message::Message::VlanTeardown(
-                        nullnet_grpc_lib::nullnet_grpc::VlanTeardown { msg_id, .. },
-                    ))
                     | Some(net_message::Message::VxlanTeardown(
                         nullnet_grpc_lib::nullnet_grpc::VxlanTeardown { msg_id, .. },
                     )) => msg_id.clone(),
@@ -1692,10 +1621,7 @@ impl Orchestrator {
                 // Record before acking so a caller blocked on the ack (resume)
                 // is guaranteed to observe the message once it unblocks.
                 let ack_id = match &msg.message {
-                    Some(net_message::Message::VlanSetup(
-                        nullnet_grpc_lib::nullnet_grpc::VlanSetup { msg_id, .. },
-                    ))
-                    | Some(net_message::Message::VxlanSetup(
+                    Some(net_message::Message::VxlanSetup(
                         nullnet_grpc_lib::nullnet_grpc::VxlanSetup { msg_id, .. },
                     ))
                     | Some(net_message::Message::NetReady(NetReady { msg_id, .. }))
@@ -1704,10 +1630,7 @@ impl Orchestrator {
                     })) => msg_id.clone(),
                     // Teardowns are ack'd too, mirroring the real client: the
                     // server holds the net id out of the pool until this lands.
-                    Some(net_message::Message::VlanTeardown(
-                        nullnet_grpc_lib::nullnet_grpc::VlanTeardown { msg_id, .. },
-                    ))
-                    | Some(net_message::Message::VxlanTeardown(
+                    Some(net_message::Message::VxlanTeardown(
                         nullnet_grpc_lib::nullnet_grpc::VxlanTeardown { msg_id, .. },
                     )) => msg_id.clone(),
                     _ => None,
@@ -1736,10 +1659,7 @@ mod route_conflict_tests {
     }
 
     fn net_id_cidr(net_id: u32) -> String {
-        let (block_size, prefix) = match *NET_TYPE {
-            Net::Vlan => (4, 30),
-            Net::Vxlan => (8, 29),
-        };
+        let (block_size, prefix) = (8, 29);
         let address = u32::from(Ipv4Addr::new(10, 0, 0, 0)) + net_id * block_size;
         format!("{}/{prefix}", Ipv4Addr::from(address))
     }
@@ -1930,8 +1850,7 @@ mod control_channel_tests {
         .expect("close did not remove the old channel");
 
         let (replacement, _replacement_rx) = mpsc::channel(1);
-        let replacement_install =
-            orchestrator.replace_client(client_ip, replacement.clone(), false);
+        let replacement_install = orchestrator.replace_client(client_ip, replacement.clone());
         tokio::pin!(replacement_install);
         tokio::select! {
             biased;
@@ -2022,7 +1941,6 @@ mod teardown_ack_tests {
         orch.send_net_teardown(a, None, b, None, id).await;
         let message = rx.recv().await.unwrap().unwrap();
         let msg_id = match message.message.unwrap() {
-            net_message::Message::VlanTeardown(m) => m.msg_id.unwrap(),
             net_message::Message::VxlanTeardown(m) => m.msg_id.unwrap(),
             _ => panic!("expected teardown"),
         };
@@ -2076,31 +1994,19 @@ mod teardown_ack_tests {
 mod policy_group_tests {
     use super::*;
 
-    fn ip(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
-        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
-    }
-
     #[test]
     fn overflow_edges_get_distinct_transports_keys_and_generations() {
         let orchestrator = Orchestrator::new();
-        let host_a = ip(192, 0, 2, 1);
-        let host_b = ip(192, 0, 2, 2);
-        let first = orchestrator.group_transport(101, None);
-        let second = orchestrator.group_transport(102, Some(first.carrier_id));
-        let recycled = orchestrator.group_transport(101, None);
-        let dedicated = orchestrator.xfrm_transport(host_a, host_b);
+        let first = orchestrator.group_transport(None);
+        let second = orchestrator.group_transport(Some(first.carrier_id));
+        let recycled = orchestrator.group_transport(None);
 
-        assert_eq!(first.id, POLICY_XFRM_ID_START + 101);
-        assert_eq!(second.id, POLICY_XFRM_ID_START + 102);
-        assert_ne!(first.id, second.id);
         assert_ne!(first.encryption_key, second.encryption_key);
         assert_ne!(first.generation, second.generation);
         assert_eq!(first.carrier_id, first.generation);
         assert_eq!(second.carrier_id, first.carrier_id);
-        assert_eq!(first.id, recycled.id);
         assert_ne!(first.encryption_key, recycled.encryption_key);
         assert_ne!(first.generation, recycled.generation);
-        assert_ne!(first.id, dedicated.0);
     }
 }
 

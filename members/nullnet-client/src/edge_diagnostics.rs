@@ -1,7 +1,5 @@
 use crate::commands::RtNetLinkHandle;
 use crate::commands::endpoint_namespace::{LinkSnapshot, NamespaceSnapshot, NeighbourSignal};
-use crate::commands::native_macsec::MacsecSnapshot;
-use crate::commands::native_xfrm::{XfrmSnapshot, XfrmStateSnapshot};
 use crate::commands::vxlan::{EdgeTransportSnapshot, TransportEndpointSnapshot};
 use crate::nfqueue::{BridgeIpCache, EdgeDiagnosticContext, EdgeReachabilityChange};
 use nullnet_grpc_lib::NullnetGrpcInterface;
@@ -278,70 +276,18 @@ fn creation_baseline(snapshot: &EdgeSnapshot) -> EdgeSnapshot {
                         .transport
                         .as_ref()
                         .map(|transport| transport.as_ref().map(zero_link).map_err(Clone::clone)),
-                    macsec: endpoint.macsec.as_ref().map(|macsec| {
-                        macsec
-                            .as_ref()
-                            .map(|macsec| MacsecSnapshot {
-                                tx_sci: macsec.tx_sci,
-                                tx_pn: macsec.tx_pn.map(|_| 1),
-                                rx_sci: macsec.rx_sci,
-                                rx_pn: macsec.rx_pn.map(|_| 1),
-                                ..MacsecSnapshot::default()
-                            })
-                            .map_err(Clone::clone)
-                    }),
+                    sequences: endpoint
+                        .sequences
+                        .as_ref()
+                        .map(|_| (0, 0))
+                        .map_err(Clone::clone),
                 })
                 .collect(),
             underlay: None,
-            xfrm: snapshot
-                .transport
-                .xfrm
-                .as_ref()
-                .and_then(creation_xfrm_baseline),
         },
         interface_index: snapshot.interface_index,
         neighbor_mac: snapshot.neighbor_mac.clone(),
         neighbor_probes: snapshot.neighbor_probes,
-    }
-}
-
-fn creation_xfrm_baseline(
-    snapshot: &Result<XfrmSnapshot, String>,
-) -> Option<Result<XfrmSnapshot, String>> {
-    match snapshot {
-        Ok(snapshot) if snapshot.owner_count > 1 => None,
-        Ok(snapshot) => Some(Ok(XfrmSnapshot {
-            transport_id: snapshot.transport_id,
-            scope: snapshot.scope,
-            owner_count: snapshot.owner_count,
-            outbound_policy: true,
-            inbound_policy: true,
-            outbound: snapshot
-                .outbound
-                .as_ref()
-                .map(zero_xfrm)
-                .map_err(Clone::clone),
-            inbound: snapshot
-                .inbound
-                .as_ref()
-                .map(zero_xfrm)
-                .map_err(Clone::clone),
-        })),
-        Err(error) => Some(Err(error.clone())),
-    }
-}
-
-fn zero_xfrm(state: &XfrmStateSnapshot) -> XfrmStateSnapshot {
-    XfrmStateSnapshot {
-        spi: state.spi,
-        source: state.source,
-        destination: state.destination,
-        bytes: 0,
-        packets: 0,
-        sequence: state.sequence.map(|_| 0),
-        replay_window_errors: 0,
-        replay_errors: 0,
-        integrity_failed: 0,
     }
 }
 
@@ -411,13 +357,6 @@ fn log_snapshot(
         before.and_then(|snapshot| snapshot.transport.underlay.as_ref()),
         after_snapshot.transport.underlay.as_ref(),
     );
-    log_xfrm(
-        phase,
-        net_id,
-        baseline_name,
-        before.and_then(|snapshot| snapshot.transport.xfrm.as_ref()),
-        after_snapshot.transport.xfrm.as_ref(),
-    );
 }
 
 fn log_underlay(
@@ -452,88 +391,6 @@ fn log_underlay(
             .unwrap_or_else(|| "none".to_string()),
         option(after.neighbor_probes),
         link_delta(before.map(|snapshot| &snapshot.link), &after.link),
-    );
-}
-
-fn log_xfrm(
-    phase: &str,
-    net_id: u32,
-    baseline_name: &str,
-    before: Option<&Result<XfrmSnapshot, String>>,
-    after: Option<&Result<XfrmSnapshot, String>>,
-) {
-    let Some(after) = after else { return };
-    let Ok(after) = after else {
-        eprintln!(
-            "[edge] {phase} snapshot xfrm: net_id={net_id} snapshot_error={}",
-            after.as_ref().unwrap_err()
-        );
-        return;
-    };
-    let before = before.and_then(|snapshot| snapshot.as_ref().ok());
-    eprintln!(
-        "[edge] {phase} snapshot xfrm: net_id={net_id} baseline={} transport_id={} scope={} owner_count={} outbound_policy={} inbound_policy={}",
-        baseline(before.is_some(), baseline_name),
-        after.transport_id,
-        after.scope,
-        after.owner_count,
-        after.outbound_policy,
-        after.inbound_policy,
-    );
-    log_xfrm_state(
-        phase,
-        net_id,
-        "outbound",
-        baseline_name,
-        before.and_then(|snapshot| snapshot.outbound.as_ref().ok()),
-        &after.outbound,
-    );
-    log_xfrm_state(
-        phase,
-        net_id,
-        "inbound",
-        baseline_name,
-        before.and_then(|snapshot| snapshot.inbound.as_ref().ok()),
-        &after.inbound,
-    );
-}
-
-fn log_xfrm_state(
-    phase: &str,
-    net_id: u32,
-    direction: &str,
-    baseline_name: &str,
-    before: Option<&XfrmStateSnapshot>,
-    after: &Result<XfrmStateSnapshot, String>,
-) {
-    let Ok(after) = after else {
-        eprintln!(
-            "[edge] {phase} snapshot xfrm: net_id={net_id} direction={direction} state_error={}",
-            after.as_ref().unwrap_err()
-        );
-        return;
-    };
-    eprintln!(
-        "[edge] {phase} snapshot xfrm: net_id={net_id} direction={direction} baseline={} spi={:#010x} source={} destination={} bytes={} packets={} sequence={} replay_window_errors={} replay_errors={} integrity_failed={}",
-        baseline(before.is_some(), baseline_name),
-        after.spi,
-        after.source,
-        after.destination,
-        counter(before.map(|state| state.bytes), after.bytes),
-        counter(before.map(|state| state.packets), after.packets),
-        optional_counter(before.and_then(|state| state.sequence), after.sequence),
-        counter(
-            before.map(|state| u64::from(state.replay_window_errors)),
-            u64::from(after.replay_window_errors)
-        ),
-        counter(
-            before.map(|state| u64::from(state.replay_errors)),
-            u64::from(after.replay_errors)
-        ),
-        counter(
-            before.map(|state| u64::from(state.integrity_failed)),
-            u64::from(after.integrity_failed)
-        ),
     );
 }
 
@@ -582,54 +439,21 @@ fn log_transport_endpoint(
         baseline(before_link.is_some(), baseline_name),
         link_delta(before_link, link),
     );
-    if let Some(macsec) = &after.macsec {
-        match macsec {
-            Ok(macsec) => log_macsec(
-                phase,
-                net_id,
+    match &after.sequences {
+        Ok((tx, rx)) => {
+            let previous = before.and_then(|snapshot| snapshot.sequences.as_ref().ok());
+            eprintln!(
+                "[edge] {phase} net_id={net_id} side={} tx_sequence={} rx_highest={}",
                 after.side,
-                baseline_name,
-                before.and_then(|snapshot| snapshot.macsec.as_ref()?.as_ref().ok()),
-                macsec,
-            ),
-            Err(error) => eprintln!(
-                "[edge] {phase} snapshot macsec: net_id={net_id} side={} snapshot_error={error}",
-                after.side
-            ),
+                counter(previous.map(|v| v.0), *tx),
+                counter(previous.map(|v| v.1), *rx)
+            );
         }
+        Err(error) => eprintln!(
+            "[edge] {phase} net_id={net_id} side={} crypto_snapshot_error={error}",
+            after.side
+        ),
     }
-}
-
-fn log_macsec(
-    phase: &str,
-    net_id: u32,
-    side: &str,
-    baseline_name: &str,
-    before: Option<&MacsecSnapshot>,
-    after: &MacsecSnapshot,
-) {
-    eprintln!(
-        "[edge] {phase} snapshot macsec: net_id={net_id} side={side} baseline={} tx_sci={} rx_sci={} tx_pn={} rx_pn={} tx_encrypted={} rx_ok={} rx_invalid={} rx_not_valid={} rx_unknown_sci={}",
-        baseline(before.is_some(), baseline_name),
-        sci(after.tx_sci),
-        sci(after.rx_sci),
-        counter(
-            before.and_then(|value| value.tx_pn),
-            after.tx_pn.unwrap_or_default()
-        ),
-        counter(
-            before.and_then(|value| value.rx_pn),
-            after.rx_pn.unwrap_or_default()
-        ),
-        counter(before.map(|value| value.tx_encrypted), after.tx_encrypted),
-        counter(before.map(|value| value.rx_ok), after.rx_ok),
-        counter(before.map(|value| value.rx_invalid), after.rx_invalid),
-        counter(before.map(|value| value.rx_not_valid), after.rx_not_valid),
-        counter(
-            before.map(|value| value.rx_unknown_sci),
-            after.rx_unknown_sci
-        ),
-    );
 }
 
 fn baseline(available: bool, name: &str) -> &str {
@@ -666,18 +490,6 @@ fn counter(before: Option<u64>, after: u64) -> String {
     }
 }
 
-fn optional_counter(before: Option<u64>, after: Option<u64>) -> String {
-    after
-        .map(|after| counter(before, after))
-        .unwrap_or_else(|| "none".to_string())
-}
-
-fn sci(value: Option<u64>) -> String {
-    value
-        .map(|value| format!("{value:016x}"))
-        .unwrap_or_else(|| "none".to_string())
-}
-
 fn format_mac(address: &[u8]) -> String {
     address
         .iter()
@@ -712,51 +524,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_xfrm_transport_has_no_edge_creation_baseline() {
-        fn snapshot(owner_count: usize) -> EdgeSnapshot {
-            let state = XfrmStateSnapshot {
-                spi: 1,
-                source: Ipv4Addr::new(192, 0, 2, 1),
-                destination: Ipv4Addr::new(192, 0, 2, 2),
-                bytes: 100,
-                packets: 1,
-                sequence: Some(1),
-                replay_window_errors: 0,
-                replay_errors: 0,
-                integrity_failed: 0,
-            };
-            EdgeSnapshot {
-                namespace: Err("test".into()),
-                transport: EdgeTransportSnapshot {
-                    placement: "cross_host",
-                    endpoints: Vec::new(),
-                    underlay: None,
-                    xfrm: Some(Ok(XfrmSnapshot {
-                        transport_id: 42,
-                        scope: if owner_count == 1 {
-                            "edge"
-                        } else {
-                            "shared_transport"
-                        },
-                        owner_count,
-                        outbound_policy: true,
-                        inbound_policy: true,
-                        outbound: Ok(state.clone()),
-                        inbound: Ok(state),
-                    })),
-                },
-                interface_index: 1,
-                neighbor_mac: None,
-                neighbor_probes: None,
-            }
-        }
-
-        assert!(creation_baseline(&snapshot(2)).transport.xfrm.is_none());
-        let dedicated = creation_baseline(&snapshot(1)).transport.xfrm.unwrap();
-        assert_eq!(dedicated.unwrap().outbound.unwrap().bytes, 0);
-    }
-
-    #[test]
     fn snapshot_limiter_bounds_a_burst_and_resets() {
         let start = Instant::now();
         let mut limiter = SnapshotLimiter::new(start);
@@ -776,7 +543,6 @@ mod tests {
                     placement: "test",
                     endpoints: Vec::new(),
                     underlay: None,
-                    xfrm: None,
                 },
                 interface_index: 1,
                 neighbor_mac: None,

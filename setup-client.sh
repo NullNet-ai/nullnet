@@ -26,7 +26,7 @@ configure_hotplug() {
 }
 
 apt-get update && \
-apt-get install -y iptables conntrack ipset openvswitch-switch unzip build-essential kmod procps udev && \
+apt-get install -y iproute2 util-linux iptables conntrack ipset unzip build-essential kmod procps udev && \
 configure_conntrack && \
 configure_network_manager && \
 configure_hotplug && \
@@ -39,6 +39,7 @@ cargo install cargo-binstall && \
 cargo binstall -y bpf-linker && \
 git pull && \
 cargo xtask build --release && \
+members/nullnet-client/check-kernel.sh target/release/nullnet-client && \
 cp members/nullnet-client/nullnet-client.service /etc/systemd/system/ && \
 systemctl enable nullnet-client && \
 systemctl restart nullnet-client

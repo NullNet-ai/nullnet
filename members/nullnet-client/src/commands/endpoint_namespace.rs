@@ -85,6 +85,7 @@ pub(crate) struct EndpointNamespace {
     pub(crate) handle: Handle,
     process: Option<OwnedFd>,
     pub(crate) task_cgroup: Option<String>,
+    config_socket: Arc<OwnedFd>,
     connection: tokio::task::AbortHandle,
     monitor: Option<tokio::task::AbortHandle>,
 }
@@ -92,6 +93,12 @@ pub(crate) struct EndpointNamespace {
 impl EndpointNamespace {
     pub(crate) async fn root() -> io::Result<Arc<Self>> {
         Self::open(File::open("/proc/self/ns/net")?, None, None, None).await
+    }
+
+    pub(super) async fn software_checksums(&self, name: &str) -> io::Result<()> {
+        let fd = self.config_socket.clone();
+        let name = name.to_owned();
+        blocking(move || software_checksums(&fd, &name)).await
     }
 
     pub(crate) fn exited(&self) -> io::Result<bool> {
@@ -185,7 +192,7 @@ impl EndpointNamespace {
     ) -> io::Result<Arc<Self>> {
         let target = file.try_clone()?;
         let watch_neighbours = observer.is_some();
-        let socket = blocking(move || {
+        let (socket, config_socket) = blocking(move || {
             std::thread::spawn(move || {
                 let original = File::open("/proc/thread-self/ns/net")?;
                 if unsafe { libc::setns(target.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
@@ -195,11 +202,12 @@ impl EndpointNamespace {
                 if watch_neighbours {
                     socket.bind(&SocketAddr::new(0, rtnetlink::constants::RTMGRP_NEIGH))?;
                 }
+                let config_socket = config_socket()?;
                 // Never return a thread to its caller in the wrong namespace.
                 if unsafe { libc::setns(original.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
                     std::process::abort();
                 }
-                Ok(socket)
+                Ok((socket, config_socket))
             })
             .join()
             .map_err(|_| io::Error::other("namespace socket thread panicked"))?
@@ -216,12 +224,39 @@ impl EndpointNamespace {
             handle,
             process,
             task_cgroup,
+            config_socket: Arc::new(config_socket),
             connection,
             monitor,
         });
         namespace.validate()?;
         Ok(namespace)
     }
+}
+
+pub(super) fn config_socket() -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+// Materialize the transport checksum before eBPF authenticates the frame.
+pub(super) fn software_checksums(fd: &OwnedFd, name: &str) -> io::Result<()> {
+    const ETHTOOL_STXCSUM: u32 = 0x17;
+    let mut option = [ETHTOOL_STXCSUM, 0];
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    if name.len() >= request.ifr_name.len() {
+        return Err(io::Error::other("Interface name too long"));
+    }
+    for (out, byte) in request.ifr_name.iter_mut().zip(name.bytes()) {
+        *out = byte as _;
+    }
+    request.ifr_ifru.ifru_data = option.as_mut_ptr().cast();
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCETHTOOL as _, &mut request) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub(crate) async fn link_snapshot(handle: &Handle, index: u32) -> Result<LinkSnapshot, String> {

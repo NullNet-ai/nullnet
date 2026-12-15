@@ -229,6 +229,7 @@ impl BridgeIpCache {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn ips(&self) -> Vec<Ipv4Addr> {
         self.inner.read().unwrap().docker.keys().copied().collect()
     }
@@ -291,6 +292,15 @@ impl BridgeIpCache {
         owners
             .diagnostic_namespaces
             .insert(namespace.to_string(), (container.to_string(), peers));
+    }
+
+    pub(crate) fn remove_policy_overlay(&self, namespace: &str, ip: Ipv4Addr) {
+        let mut owners = self.inner.write().unwrap();
+        if let std::collections::hash_map::Entry::Occupied(entry) = owners.overlays.entry(ip)
+            && entry.get().namespace == namespace
+        {
+            entry.remove();
+        }
     }
 
     pub(crate) fn remove_overlay(&self, namespace: &str) {
@@ -804,6 +814,18 @@ mod tests {
         cache.remove_overlay("ns_101_s");
         cache.add_overlay("ns_101_c", source, "replacement");
         assert_eq!(cache.get(source).as_deref(), Some("replacement"));
+    }
+
+    #[test]
+    fn policy_retirement_removes_only_the_current_address_owner() {
+        let cache = BridgeIpCache::new();
+        let ip = Ipv4Addr::new(10, 0, 3, 43);
+        cache.add_overlay("old", ip, "first");
+        cache.add_overlay("new", ip, "second");
+        cache.remove_policy_overlay("old", ip);
+        assert_eq!(cache.get(ip).as_deref(), Some("second"));
+        cache.remove_policy_overlay("new", ip);
+        assert!(cache.get(ip).is_none());
     }
 
     #[test]

@@ -74,12 +74,6 @@ pub(crate) fn event_summary(event: &Value) -> Option<String> {
         "service_registered" | "service_unregistered" => {
             format!("{} · {}", field("name"), field("stack"),)
         }
-        "service_declaration_skipped" => format!(
-            "{} · {} · {}",
-            field("service"),
-            field("node"),
-            field("reason"),
-        ),
         "setup_started" | "session_created" => format!(
             "net {} · {} ← {}",
             field("net_id"),
@@ -226,13 +220,6 @@ pub(crate) fn event_summary(event: &Value) -> Option<String> {
             field("ns_name"),
             field("error_code"),
         ),
-        "vlan_setup_failed" => format!(
-            "vlan {} · {} · {}",
-            field("vlan_id"),
-            field("local_veth"),
-            field("error_reason"),
-        ),
-        "vlan_teardown_failed" => format!("vlan {} · {}", field("vlan_id"), field("error_reason")),
         "dnat_install_failed" | "dnat_removal_failed" => {
             format!("port {} → {}", field("port"), field("overlay_ip"),)
         }
@@ -328,7 +315,6 @@ pub(crate) fn event_summary(event: &Value) -> Option<String> {
         ),
         "conntrack_flush_failed" => format!("{} · {}", field("ip"), field("error_message")),
         "vxlan_setup_completed" => format!("vxlan {} · {}", field("vxlan_id"), field("ns_name")),
-        "vlan_setup_completed" => format!("vlan {}", field("vlan_id")),
         "services_list_updated" => format!("{} services", field("num_services")),
         "upstream_lookup_failed"
         | "tcp_upstream_connect_failed"

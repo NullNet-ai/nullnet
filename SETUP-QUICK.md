@@ -10,5 +10,5 @@ For more details, see SETUP.md.
 - create ./members/nullnet-proxy/.env following SETUP.md
 - run ./setup-proxy.sh on the manager node
 - create ./members/nullnet-client/.env following SETUP.md
-- run ./setup-client.sh on each node (manager and workers)
+- run ./setup-client.sh on each node (manager and workers). It checks the candidate against the running kernel before enabling the client. See [client prerequisites](SETUP.md#prerequisites) for the verified platform.
 - after the initial deployment, use ./prepare.sh, ./deploy.sh, and ./rollback.sh for upgrades

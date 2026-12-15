@@ -4,7 +4,7 @@ use crate::services::clients::{Client, ClientInfo, Clients};
 use crate::services::firewall::FilterPolicy;
 use nullnet_grpc_lib::nullnet_grpc::{ServiceProtocol, Upstream};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -507,8 +507,10 @@ impl RegisteredServiceInfo {
     /// These methods search across replicas and update the first (only) match.
     pub(crate) fn add_hold(&mut self, client: &Client) {
         for replica in &mut self.replicas {
-            if let Some(client_info) = replica.clients.clients_mut().get_mut(client) {
-                client_info.add_hold();
+            if replica
+                .clients
+                .update_activity(client, ClientInfo::add_hold)
+            {
                 return;
             }
         }
@@ -516,8 +518,10 @@ impl RegisteredServiceInfo {
 
     pub(crate) fn open_connection(&mut self, client: &Client, owner: &std::sync::Weak<()>) {
         for replica in &mut self.replicas {
-            if let Some(client_info) = replica.clients.clients_mut().get_mut(client) {
-                client_info.open_connection(owner);
+            if replica
+                .clients
+                .update_activity(client, |ci| ci.open_connection(owner))
+            {
                 return;
             }
         }
@@ -528,8 +532,10 @@ impl RegisteredServiceInfo {
     /// re-registered), and that must not resurrect or corrupt anything.
     pub(crate) fn close_connection(&mut self, client: &Client, owner: &std::sync::Weak<()>) {
         for replica in &mut self.replicas {
-            if let Some(client_info) = replica.clients.clients_mut().get_mut(client) {
-                client_info.close_connection(owner);
+            if replica
+                .clients
+                .update_activity(client, |ci| ci.close_connection(owner))
+            {
                 return;
             }
         }
@@ -539,16 +545,8 @@ impl RegisteredServiceInfo {
     /// If it reaches 0, the VXLAN is torn down and the entry is removed.
     pub(crate) async fn release_hold(&mut self, client: &Client, orchestrator: &Orchestrator) {
         for replica in &mut self.replicas {
-            if let Some(ci) = replica.clients.clients_mut().get_mut(client) {
-                // A reservation's single refcount belongs to the task building
-                // it; nothing else may spend it.
-                if ci.is_pending() {
-                    return;
-                }
-                ci.remove_holds(1);
-                if ci.active_holds() == 0
-                    && let Some(ci) = replica.clients.remove_client(client)
-                {
+            if let Some(last_hold) = replica.clients.release_hold(client) {
+                if last_hold && let Some(ci) = replica.clients.remove_client(client) {
                     orchestrator
                         .send_net_teardown_kind(
                             ci.client_ip(),
@@ -634,15 +632,6 @@ impl RegisteredServiceInfo {
             .find_map(|r| r.clients.pending_notify(client))
     }
 
-    /// Count total proxy clients across all replicas.
-    pub(crate) fn proxy_clients_count(&self) -> usize {
-        self.replicas
-            .iter()
-            .flat_map(|r| r.clients.clients().keys())
-            .filter(|c| c.is_proxy().is_some())
-            .count()
-    }
-
     pub(crate) fn dedicated_proxy_networks_count(&self) -> usize {
         self.replicas
             .iter()
@@ -667,58 +656,6 @@ impl RegisteredServiceInfo {
             .into_iter()
             .min_by_key(|(carrier, users)| (*users, *carrier))
             .map(|(carrier, _)| carrier)
-    }
-
-    /// Find the network with the fewest clients on this proxy.
-    /// Returns its upstream, addresses and replica identity for sharing.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn find_reusable_network_on_proxy(
-        &self,
-        proxy_ip: IpAddr,
-    ) -> Option<(
-        Upstream,
-        Ipv4Addr,
-        Ipv4Addr,
-        u32,
-        IpAddr,
-        Option<String>,
-        u128,
-    )> {
-        let mut networks = HashMap::new();
-        for replica in &self.replicas {
-            for (client, info) in replica.clients.clients() {
-                if client.is_proxy() == Some(proxy_ip) && info.server_net() != Ipv4Addr::UNSPECIFIED
-                {
-                    let entry = networks
-                        .entry(info.net_id())
-                        .or_insert((0usize, info, replica));
-                    entry.0 += 1;
-                }
-            }
-        }
-        let (_, (_, info, replica)) = networks
-            .into_iter()
-            .min_by_key(|(net_id, (users, _, _))| (*users, *net_id))?;
-        let (client_net, server_net, net_id, setup_ms) = (
-            info.client_net(),
-            info.server_net(),
-            info.net_id(),
-            info.time_ms(),
-        );
-        let port = replica.port?;
-        Some((
-            Upstream {
-                ip: server_net.to_string(),
-                port: u32::from(port),
-                pool_generation: info.pool_generation(),
-            },
-            client_net,
-            server_net,
-            net_id,
-            replica.ip,
-            replica.docker_container.clone(),
-            setup_ms,
-        ))
     }
 
     /// Check if any client uses the given `net_id`.
@@ -819,14 +756,8 @@ impl RegisteredServiceInfo {
         let now = Instant::now();
         self.replicas
             .iter()
-            .flat_map(|replica| {
-                replica
-                    .clients
-                    .clients()
-                    .iter()
-                    .filter(|(c, ci)| c.is_proxy().is_some() && ci.idle_expired(now, timeout))
-                    .map(|(c, _)| c.clone())
-            })
+            .flat_map(|replica| replica.clients.expired_proxies(now, timeout))
+            .cloned()
             .collect()
     }
 
@@ -841,19 +772,7 @@ impl RegisteredServiceInfo {
         let now = Instant::now();
         self.replicas
             .iter()
-            .flat_map(|replica| {
-                replica
-                    .clients
-                    .clients()
-                    .iter()
-                    // A client with connections open is pinned, not counting
-                    // down: its grace only starts at the last close, so it must
-                    // not pull the loop's sleep short every cycle.
-                    .filter(|(c, ci)| {
-                        c.is_proxy().is_some() && !ci.is_pending() && ci.open_connections() == 0
-                    })
-                    .map(|(_, ci)| timeout.saturating_sub(now.duration_since(ci.latest())))
-            })
+            .filter_map(|replica| replica.clients.nearest_proxy_expiry(now, timeout))
             .min()
     }
 

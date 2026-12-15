@@ -4,7 +4,9 @@
 
 mod device_events;
 mod endpoint_tc;
-mod policy;
+#[path = "../../shared/policy.rs"]
+#[allow(dead_code)]
+mod policy_types;
 
 use aya_ebpf::{
     bindings::{TC_ACT_OK, TC_ACT_SHOT},
@@ -29,10 +31,7 @@ use network_types::{
 // Structural allowlist (nullnet's own plumbing, both directions — not user policy):
 //   - ARP                          (next-hop resolution)
 //   - TCP to/from SERVER_IP:PORT   (nullnet control plane / gRPC)
-//   - UDP 47890/9999 to/from a peer (nullnet data plane: VXLAN / forward)
-//   - ESP (proto 50) to/from a peer: cross-host VXLAN tunnels are wrapped in
-//     kernel IPsec/ESP (see nullnet-client's commands/vxlan.rs); ESP is
-//     portless like ICMP, so it's scoped to known peers instead of a port check
+//   - VXLAN carrying encrypted edge frames on the data-plane ports of known peers
 // Stateful additions:
 //   - any packet whose flow is already in the CT map is allowed (established
 //     return); every allowed non-ARP packet (re)inserts its canonical 5-tuple,
@@ -49,11 +48,9 @@ use network_types::{
 //   - strict node: both directions obey the configured allowlist + CT returns.
 
 const VXLAN_PORT: u16 = 47890;
-const FORWARD_PORT: u16 = 9999;
 
 const PROTO_TCP: u8 = 6;
 const PROTO_UDP: u8 = 17;
-const PROTO_ESP: u8 = 50;
 const PORTS_PER_WORD: u32 = u64::BITS;
 const WORDS_PER_CLASS: u32 = (u16::MAX as u32 + 1) / PORTS_PER_WORD;
 const ALLOW_PORT_WORDS: u32 = 4 * WORDS_PER_CLASS;
@@ -203,38 +200,23 @@ fn try_firewall(ctx: &TcContext, is_egress: bool) -> Result<i32, ()> {
                     // ICMP is portless and always allowed (echo + PMTUD/errors, both
                     // directions). Not CT-tracked. Simpler than gating it for now.
                     IpProto::Icmp => return Ok(TC_ACT_OK),
-                    // ESP (cross-host VXLAN IPsec) is portless too, but unlike ICMP
-                    // it carries real tunnel data, so it stays peer-scoped rather
-                    // than unconditionally allowed — see the PROTO_ESP check below.
-                    IpProto::Esp => (PROTO_ESP, 0u16, 0u16),
                     _ => return Ok(TC_ACT_SHOT),
                 };
 
             let key = ct_key(src, dst, src_port, dst_port, proto);
-            if proto == PROTO_UDP && dst_port == policy::types::GROUP_PORT {
+            if proto == PROTO_UDP && matches!(dst_port, VXLAN_PORT | policy_types::GROUP_PORT) {
                 let peer = if is_egress { dst } else { src };
                 let vx = transport_offset + 8;
-                let ip = vx + 8 + 14;
-                // Bare UDP on this port must carry ESP. Legacy traffic arrives on the wire as IPsec.
                 let flags = ctx.load::<u8>(vx).map_err(|_| ())?;
                 let vni = u32::from_be(ctx.load::<u32>(vx + 4).map_err(|_| ())?) >> 8;
-                let spi = u32::from_be(ctx.load::<u32>(ip + 20).map_err(|_| ())?);
-                let a = u32::from_be(ctx.load::<u32>(ip + 12).map_err(|_| ())?);
-                let b = u32::from_be(ctx.load::<u32>(ip + 16).map_err(|_| ())?);
-                if !is_peer(peer)
-                    || flags & 8 == 0
-                    || vni == 0
-                    || u16::from_be(ctx.load::<u16>(ip - 2).map_err(|_| ())?) != 0x0800
-                    || ctx.load::<u8>(ip).map_err(|_| ())? != 0x45
-                    || ctx.load::<u8>(ip + 9).map_err(|_| ())? != PROTO_ESP
-                    || (u16::from_be(ctx.load::<u16>(ip + 6).map_err(|_| ())?) & 0x3fff) != 0
-                    || a & 0xffc0_0000 != policy::types::ESP_BASE
-                    || b & 0xffc0_0000 != policy::types::ESP_BASE
-                    || spi & 0xffc0_0000 != 0x4e40_0000
-                {
-                    return Ok(TC_ACT_SHOT);
-                }
-                return Ok(TC_ACT_OK);
+                let ether = u16::from_be(ctx.load::<u16>(vx + 8 + 12).map_err(|_| ())?);
+                return Ok(
+                    if is_peer(peer) && flags & 8 != 0 && vni != 0 && ether == 0x88b5 {
+                        TC_ACT_OK
+                    } else {
+                        TC_ACT_SHOT
+                    },
+                );
             }
             if ct_hit(&key) || base_allow(is_egress, proto, src, dst, src_port, dst_port) {
                 ct_insert(&key);
@@ -260,12 +242,6 @@ fn base_allow(
     if proto == PROTO_TCP && control_plane(src, dst, src_port, dst_port) {
         return true;
     }
-    if proto == PROTO_UDP && data_plane(src, dst, src_port, dst_port) {
-        return true;
-    }
-    if proto == PROTO_ESP && (is_peer(src) || is_peer(dst)) {
-        return true;
-    }
     // Gateway outbound: it is the internet boundary — allow all, track it.
     if is_gateway() && is_egress {
         return true;
@@ -281,16 +257,6 @@ fn control_plane(src: u32, dst: u32, src_port: u16, dst_port: u16) -> bool {
     let server = unsafe { core::ptr::read_volatile(&SERVER_IP) };
     let ctrl_port = unsafe { core::ptr::read_volatile(&CONTROL_PORT) };
     (dst == server && dst_port == ctrl_port) || (src == server && src_port == ctrl_port)
-}
-
-// Shared data-plane ports are admitted only for known peers.
-#[inline]
-fn data_plane(src: u32, dst: u32, src_port: u16, dst_port: u16) -> bool {
-    let on_fixed_port = dst_port == VXLAN_PORT
-        || src_port == VXLAN_PORT
-        || dst_port == FORWARD_PORT
-        || src_port == FORWARD_PORT;
-    on_fixed_port && (is_peer(src) || is_peer(dst))
 }
 
 #[inline]

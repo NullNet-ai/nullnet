@@ -8,11 +8,18 @@ repository = "https://github.com/NullNet-ai/nullnet"
 
 [dependencies]
 aya-ebpf = "0.3.0"
+chacha20 = { version = "0.9", default-features = false }
+poly1305 = { version = "0.8", default-features = false }
+subtle = { version = "2", default-features = false }
 network-types = { git = "https://github.com/vadorovsky/network-types", rev = "695cd36" }
 
 [[bin]]
 name = "nullnet"
 path = "src/main.rs"
+
+[[bin]]
+name = "edge_crypto"
+path = "src/bin/edge_crypto.rs"
 
 [profile.dev]
 opt-level = 3

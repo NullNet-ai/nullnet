@@ -1,10 +1,6 @@
 # Net-id reuse races
 
-Status: **open**. Written 2026-08-05, after the same-host MACsec ghost-SCI bug
-(PR #145) was root-caused to net-id reuse churn.
-
-Read this before re-enabling `timeout` on any stack. instaprotek currently runs
-with all timeouts at `0` specifically to keep the reaper from driving this churn.
+Historical investigation from August 2026 of the MACsec and XFRM implementation. The examples, deployment status and audit commands below refer to that revision. See [the architecture overview](architecture.md) for the current transport.
 
 ## Why this exists
 

@@ -45,21 +45,12 @@ pub fn hosts_file_lock(docker_container: Option<&str>) -> Arc<Mutex<()>> {
 /// so we record it locally at setup time and look it up on teardown.
 #[derive(Default)]
 pub struct HostMappingsState {
-    by_vlan: Mutex<HashMap<u16, HostMapping>>,
     by_vxlan: Mutex<HashMap<u32, Arc<Mutex<Option<VxlanMapping>>>>>,
 }
 
 type VxlanMapping = (HostMapping, Option<String>);
 
 impl HostMappingsState {
-    pub fn record_vlan(&self, vlan_id: u16, hm: HostMapping) {
-        self.by_vlan.lock().unwrap().insert(vlan_id, hm);
-    }
-
-    pub fn take_vlan(&self, vlan_id: u16) -> Option<HostMapping> {
-        self.by_vlan.lock().unwrap().remove(&vlan_id)
-    }
-
     pub fn record_vxlan(&self, vxlan_id: u32, hm: HostMapping, docker_container: Option<String>) {
         self.by_vxlan
             .lock()

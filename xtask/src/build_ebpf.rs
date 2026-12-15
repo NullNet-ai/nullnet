@@ -43,13 +43,20 @@ pub struct Options {
 pub fn build_ebpf(opts: Options) -> Result<(), anyhow::Error> {
     let dir = PathBuf::from("ebpf");
     let target = format!("--target={}", opts.target);
-    let mut args = vec!["build", target.as_str(), "-Z", "build-std=core"];
+    let mut args = vec![
+        "build",
+        "--bin",
+        "nullnet",
+        target.as_str(),
+        "-Z",
+        "build-std=core",
+    ];
     if opts.release {
         args.push("--release")
     }
 
     let status = Command::new("cargo")
-        .current_dir(dir)
+        .current_dir(&dir)
         .env_remove("RUSTUP_TOOLCHAIN")
         .args(&args)
         .status()
@@ -57,5 +64,34 @@ pub fn build_ebpf(opts: Options) -> Result<(), anyhow::Error> {
     if !status.success() {
         bail!("eBPF build failed (exit {status})");
     }
+    // Crypto maps carry kernel-visible spin locks and must retain their BTF.
+    let status = Command::new("cargo")
+        .current_dir(dir)
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env("CARGO_PROFILE_RELEASE_DEBUG", "2")
+        .args([
+            "rustc",
+            target.as_str(),
+            "-Z",
+            "build-std=core",
+            "--release",
+            "--bin",
+            "edge_crypto",
+            "--",
+            "-C",
+            "link-arg=--btf",
+        ])
+        .status()
+        .context("building mandatory eBPF edge crypto")?;
+    if !status.success() {
+        bail!("eBPF edge crypto build failed (exit {status})");
+    }
+    let base = PathBuf::from("target").join(opts.target.to_string());
+    let profile = if opts.release { "release" } else { "debug" };
+    std::fs::copy(
+        base.join("release/edge_crypto"),
+        base.join(profile).join("nullnet-edge-crypto"),
+    )
+    .context("installing mandatory eBPF edge crypto build artifact")?;
     Ok(())
 }

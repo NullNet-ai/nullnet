@@ -1,16 +1,68 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Notify;
 
 #[derive(Clone, Default, Debug)]
 pub(super) struct Clients {
     /// Mapping from service client to client info.
     clients: HashMap<Client, ClientInfo>,
+    proxy_expiry: ProxyExpiry,
     dedicated_proxy_count: usize,
     network_users: HashMap<u32, usize>,
     group_carriers: HashMap<IpAddr, BTreeMap<u64, usize>>,
+}
+
+#[derive(Clone, Default, Debug)]
+struct ProxyExpiry {
+    idle: BTreeSet<(Instant, Client)>,
+    connected: BTreeSet<Client>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProxyActivity {
+    Idle(Instant),
+    Connected,
+}
+
+impl ProxyActivity {
+    fn of(client: &Client, info: &ClientInfo) -> Option<Self> {
+        if client.is_proxy().is_none() || info.is_pending() {
+            return None;
+        }
+        Some(if info.open_connections.is_empty() {
+            Self::Idle(info.latest)
+        } else {
+            Self::Connected
+        })
+    }
+}
+
+impl ProxyExpiry {
+    fn update(&mut self, client: &Client, old: Option<ProxyActivity>, new: Option<ProxyActivity>) {
+        if old == new {
+            return;
+        }
+        match old {
+            Some(ProxyActivity::Idle(t)) => {
+                self.idle.remove(&(t, client.clone()));
+            }
+            Some(ProxyActivity::Connected) => {
+                self.connected.remove(client);
+            }
+            None => (),
+        }
+        match new {
+            Some(ProxyActivity::Idle(t)) => {
+                self.idle.insert((t, client.clone()));
+            }
+            Some(ProxyActivity::Connected) => {
+                self.connected.insert(client.clone());
+            }
+            None => (),
+        }
+    }
 }
 
 impl Clients {
@@ -43,6 +95,8 @@ impl Clients {
             }
         }
         *self.network_users.entry(client_info.net_id()).or_default() += 1;
+        self.proxy_expiry
+            .update(&client, None, ProxyActivity::of(&client, &client_info));
         self.clients.insert(client, client_info);
         // The edge is live now: release anything blocked on the reservation.
         if let Some(notify) = waiters {
@@ -65,6 +119,8 @@ impl Clients {
 
     pub(super) fn remove_client(&mut self, client: &Client) -> Option<ClientInfo> {
         let info = self.clients.remove(client)?;
+        self.proxy_expiry
+            .update(client, ProxyActivity::of(client, &info), None);
         let users = self.network_users.get_mut(&info.net_id()).unwrap();
         *users -= 1;
         if *users == 0 {
@@ -127,12 +183,65 @@ impl Clients {
         &self.clients
     }
 
-    pub(super) fn clients_mut(&mut self) -> &mut HashMap<Client, ClientInfo> {
-        &mut self.clients
+    pub(super) fn release_hold(&mut self, client: &Client) -> Option<bool> {
+        let info = self.clients.get_mut(client)?;
+        // A reservation's hold belongs to the task building the edge.
+        if info.is_pending() {
+            return Some(false);
+        }
+        info.remove_holds(1);
+        Some(info.active_holds() == 0)
+    }
+
+    pub(super) fn update_activity(
+        &mut self,
+        client: &Client,
+        update: impl FnOnce(&mut ClientInfo),
+    ) -> bool {
+        let Some(info) = self.clients.get_mut(client) else {
+            return false;
+        };
+        let old = ProxyActivity::of(client, info);
+        update(info);
+        self.proxy_expiry
+            .update(client, old, ProxyActivity::of(client, info));
+        true
+    }
+
+    // A disconnected proxy stream can release a pin without a close notification.
+    fn orphaned_proxies(&self) -> impl Iterator<Item = &Client> {
+        self.proxy_expiry
+            .connected
+            .iter()
+            .filter(|client| self.clients[*client].open_connections() == 0)
+    }
+
+    pub(super) fn expired_proxies(
+        &self,
+        now: Instant,
+        timeout: Duration,
+    ) -> impl Iterator<Item = &Client> {
+        self.proxy_expiry
+            .idle
+            .iter()
+            .take_while(move |(t, _)| !timeout.is_zero() && now.duration_since(*t) >= timeout)
+            .map(|(_, client)| client)
+            .chain(self.orphaned_proxies())
+    }
+
+    pub(super) fn nearest_proxy_expiry(&self, now: Instant, timeout: Duration) -> Option<Duration> {
+        self.proxy_expiry
+            .idle
+            .first()
+            .map(|(t, _)| *t)
+            .into_iter()
+            .chain(self.orphaned_proxies().map(|c| self.clients[c].latest))
+            .min()
+            .map(|t| timeout.saturating_sub(now.duration_since(t)))
     }
 }
 
-#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub(crate) struct Client {
     name: String,
     proxy: Option<IpAddr>,
@@ -224,52 +333,12 @@ impl ClientInfo {
         time_ms: u128,
         docker_container: Option<String>,
     ) -> Self {
-        Self::with_pool_generation(
-            client_ip,
-            client_net,
-            server_net,
-            net_id,
-            time_ms,
-            docker_container,
-            uuid::Uuid::new_v4().as_u128() as u64,
-        )
-    }
-
-    pub(crate) fn sharing_network(
-        client_ip: IpAddr,
-        client_net: Ipv4Addr,
-        server_net: Ipv4Addr,
-        net_id: u32,
-        time_ms: u128,
-        docker_container: Option<String>,
-        pool_generation: u64,
-    ) -> Self {
-        Self::with_pool_generation(
-            client_ip,
-            client_net,
-            server_net,
-            net_id,
-            time_ms,
-            docker_container,
-            pool_generation,
-        )
-    }
-
-    fn with_pool_generation(
-        client_ip: IpAddr,
-        client_net: Ipv4Addr,
-        server_net: Ipv4Addr,
-        net_id: u32,
-        time_ms: u128,
-        docker_container: Option<String>,
-        pool_generation: u64,
-    ) -> Self {
         Self {
             client_ip,
             client_net,
             server_net,
             net_id,
-            pool_generation,
+            pool_generation: uuid::Uuid::new_v4().as_u128() as u64,
             time_ms,
             active_holds: 0,
             open_connections: Vec::new(),
@@ -342,10 +411,6 @@ impl ClientInfo {
 
     pub(crate) fn net_id(&self) -> u32 {
         self.net_id
-    }
-
-    pub(crate) fn pool_generation(&self) -> u64 {
-        self.pool_generation
     }
 
     pub(crate) fn time_ms(&self) -> u128 {
@@ -454,24 +519,75 @@ mod tests {
     }
 
     #[test]
-    fn fresh_edges_get_distinct_pool_generations() {
-        assert_ne!(edge().pool_generation(), edge().pool_generation());
+    fn expiry_index_matches_live_state_through_proxy_lifecycle() {
+        let proxy = IpAddr::from(Ipv4Addr::LOCALHOST);
+        let first = Client::new("first".into(), Some(proxy));
+        let second = Client::new("second".into(), Some(proxy));
+        let mut clients = Clients::default();
+        let check = |clients: &Clients| {
+            let now = Instant::now() + Duration::from_secs(2);
+            for timeout in [
+                Duration::ZERO,
+                Duration::from_secs(1),
+                Duration::from_secs(60),
+            ] {
+                let proxies = clients
+                    .clients
+                    .iter()
+                    .filter(|(c, _)| c.is_proxy().is_some());
+                let expected: BTreeSet<_> = proxies
+                    .clone()
+                    .filter(|(_, ci)| ci.idle_expired(now, timeout))
+                    .map(|(c, _)| c)
+                    .collect();
+                assert_eq!(
+                    clients
+                        .expired_proxies(now, timeout)
+                        .collect::<Vec<_>>()
+                        .len(),
+                    expected.len()
+                );
+                assert_eq!(
+                    clients
+                        .expired_proxies(now, timeout)
+                        .collect::<BTreeSet<_>>(),
+                    expected
+                );
+                let nearest = proxies
+                    .filter(|(_, ci)| !ci.is_pending() && ci.open_connections() == 0)
+                    .map(|(_, ci)| timeout.saturating_sub(now.duration_since(ci.latest)))
+                    .min();
+                assert_eq!(clients.nearest_proxy_expiry(now, timeout), nearest);
+            }
+        };
+        let info = edge();
+        clients.add_client(Client::new("service".into(), None), info.clone());
+        clients.add_client(first.clone(), reservation(proxy, 7));
+        check(&clients);
+        clients.add_client(first.clone(), info.clone());
+        clients.add_client(second.clone(), info);
+        check(&clients);
+        clients.update_activity(&second, ClientInfo::add_hold);
+        let old = Arc::new(());
+        let live = Arc::new(());
+        clients.update_activity(&first, |ci| ci.open_connection(&Arc::downgrade(&old)));
+        clients.update_activity(&first, |ci| ci.open_connection(&Arc::downgrade(&live)));
+        drop(old);
+        check(&clients);
+        clients.update_activity(&first, |ci| ci.close_connection(&Arc::downgrade(&live)));
+        check(&clients);
+        clients.update_activity(&first, |ci| ci.open_connection(&Arc::downgrade(&live)));
+        clients.add_client(first.clone(), edge());
+        drop(live);
+        check(&clients);
+        clients.remove_client(&first);
+        clients.remove_client(&second);
+        check(&clients);
     }
 
     #[test]
-    fn clients_sharing_a_network_share_its_pool_generation() {
-        let original = edge();
-        let shared = ClientInfo::sharing_network(
-            original.client_ip(),
-            original.client_net(),
-            original.server_net(),
-            original.net_id(),
-            original.time_ms(),
-            None,
-            original.pool_generation(),
-        );
-
-        assert_eq!(original.pool_generation(), shared.pool_generation());
+    fn fresh_edges_get_distinct_pool_generations() {
+        assert_ne!(edge().pool_generation, edge().pool_generation);
     }
 
     #[test]

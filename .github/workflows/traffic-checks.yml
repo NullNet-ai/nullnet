@@ -58,21 +58,21 @@ jobs:
       - name: Cross-host probes
         if: ${{ !cancelled() && steps.start.outcome == 'success' }}
         run: python3 scripts/hosted-report.py check 'remote'
-      - name: Cross-host ESP
+      - name: Cross-host edge encryption
         if: ${{ !cancelled() && steps.start.outcome == 'success' }}
         run: python3 scripts/hosted-report.py check 'encryption'
       - name: Replica selection
         if: ${{ !cancelled() && steps.start.outcome == 'success' }}
         run: python3 scripts/hosted-report.py check 'replicas'
-      - name: Backend MACsec
+      - name: Backend edge encryption
         if: ${{ !cancelled() && steps.start.outcome == 'success' }}
-        run: python3 scripts/hosted-report.py check 'macsec'
-      - name: Ingress MACsec
+        run: python3 scripts/hosted-report.py check 'crypto'
+      - name: Ingress edge encryption
         if: ${{ !cancelled() && steps.start.outcome == 'success' }}
-        run: python3 scripts/hosted-report.py check 'ingress_macsec'
-      - name: Egress MACsec
+        run: python3 scripts/hosted-report.py check 'ingress_crypto'
+      - name: Egress edge encryption
         if: ${{ !cancelled() && steps.start.outcome == 'success' }}
-        run: python3 scripts/hosted-report.py check 'egress_macsec'
+        run: python3 scripts/hosted-report.py check 'egress_crypto'
       - name: Cross-host VXLAN
         if: ${{ !cancelled() && steps.start.outcome == 'success' }}
         run: python3 scripts/hosted-report.py check 'vxlan'
