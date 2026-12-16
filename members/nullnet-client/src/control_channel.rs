@@ -450,7 +450,8 @@ async fn handle_vxlan_setup(
                         }
                     }
                 } else {
-                    egress::install_steer(vxlan_id, &br_name, gw, snat_src, cip)
+                    egress::install_steer(&rtnetlink_handle, vxlan_id, &br_name, gw, snat_src, cip)
+                        .await
                 };
                 if !local_gateway {
                     egress_state.record(
@@ -566,7 +567,7 @@ async fn handle_vxlan_setup(
             // the held packet without it would release the SYN into a missing
             // rule (→ misroute to the original dest); instead leave it Pending
             // so the listener drops at ACTIVE_TIMEOUT.
-            if dnat::install(dnat_port, overlay_ip, container_ip) {
+            if dnat::install(dnat_port, overlay_ip, container_ip).await {
                 triggers_state.mark_prepared(
                     container_key,
                     dnat_port,
@@ -673,7 +674,7 @@ async fn handle_vxlan_teardown(
                 container_ip,
             } => {
                 local_cleanup_ok =
-                    egress::remove_steer(message.vxlan_id, &br_name, snat_src, container_ip);
+                    egress::remove_steer(message.vxlan_id, &br_name, snat_src, container_ip).await;
             }
             EgressRecord::Gateway { br_name, br_net } => {
                 local_cleanup_ok = egress::remove_gateway_forward(&br_name, &br_net);
@@ -702,7 +703,7 @@ async fn handle_vxlan_teardown(
         // holds the refcount next. Must precede `dnat::remove`, which is what
         // issues the flush.
         sets.suppress_trigger(&container, port, FLUSH_SUPPRESSION);
-        if !dnat::remove(port, overlay_ip, container_ip) {
+        if !dnat::remove(port, overlay_ip, container_ip).await {
             local_cleanup_ok = false;
             fire_event(
                 &grpc,

@@ -29,7 +29,7 @@ use std::{
         atomic::{AtomicU32, AtomicUsize, Ordering},
     },
 };
-use tokio::sync::{Mutex as AsyncMutex, OnceCell, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 #[path = "../../../../shared/policy.rs"]
 #[allow(dead_code)]
@@ -56,7 +56,6 @@ static SERVER_EPOCH: AsyncMutex<Option<Vec<u8>>> = AsyncMutex::const_new(None);
 static ROOT_NAMESPACE: OnceCell<Arc<EndpointNamespace>> = OnceCell::const_new();
 static ROOT_DELIVERY: OnceCell<Arc<Attachment>> = OnceCell::const_new();
 static ATTACH_ID: AtomicU32 = AtomicU32::new(1);
-static COMMAND_SLOTS: Semaphore = Semaphore::const_new(8);
 type AttachmentKey = (u64, u64);
 type AttachmentCell = Arc<OnceCell<Arc<Attachment>>>;
 static ATTACHMENTS: LazyLock<Mutex<HashMap<AttachmentKey, AttachmentCell>>> =
@@ -623,31 +622,6 @@ impl Engine {
     }
 }
 
-async fn namespace_program(
-    namespace: &EndpointNamespace,
-    program: &str,
-    args: &[&str],
-) -> Result<(), String> {
-    let path = format!(
-        "/proc/{}/fd/{}",
-        std::process::id(),
-        namespace.file.as_raw_fd()
-    );
-    let _permit = COMMAND_SLOTS.acquire().await.map_err(error)?;
-    let output = tokio::process::Command::new("nsenter")
-        .arg(format!("--net={path}"))
-        .arg(program)
-        .args(args)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(error)?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
-    }
-    Ok(())
-}
-
 async fn attachment_pair(
     handle: &Handle,
     namespace: &EndpointNamespace,
@@ -929,12 +903,8 @@ async fn root_delivery(
             let (outer, inner, mac) =
                 attachment_pair(handle, namespace, &name, DELIVERY_NAME, serial, GROUP).await?;
             let setup = async {
-                namespace_program(
-                    namespace,
-                    "sysctl",
-                    &["-q", "-w", "net.ipv4.conf.nnp_delivery.rp_filter=0"],
-                )
-                .await?;
+                let path = format!("/proc/sys/net/ipv4/conf/{DELIVERY_NAME}/rp_filter");
+                tokio::fs::write(path, b"0\n").await.map_err(error)?;
                 namespace
                     .handle
                     .link()

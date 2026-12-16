@@ -1,6 +1,7 @@
 //! Acknowledged addressing, conntrack cleanup and endpoint readiness.
 use super::endpoint_namespace::EndpointNamespace;
 use super::native_netlink::{CREATE, NESTED, NativeSocket, REQUEST, attr, attrs};
+use crate::nfqueue::parse::Flow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
@@ -149,7 +150,7 @@ impl EndpointIo {
         let result = (|| {
             Ok(Self {
                 route: NativeSocket::new(libc::NETLINK_ROUTE as _)?,
-                conntrack: NativeSocket::new(libc::NETLINK_NETFILTER as _)?,
+                conntrack: conntrack_socket()?,
             })
         })();
         if namespace.is_some()
@@ -164,23 +165,95 @@ impl EndpointIo {
         // Filtered DELETE scans the entire host table under a global mutex.
         // Dump once, then delete exact reply tuples with their conntrack IDs.
         let ips: HashSet<[u8; 4]> = ips.iter().map(Ipv4Addr::octets).collect();
-        for entry in self.conntrack.dump(257, &[2, 0, 0, 0])? {
-            if let Some(body) = flow_deletion(&entry, &ips)? {
-                match self.conntrack.request(258, REQUEST, &body) {
-                    Ok(_) => {}
-                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        Ok(())
+        clear_matching(&mut self.conntrack, |entry| flow_deletion(entry, &ips))
     }
 }
 
-fn flow_deletion(entry: &[u8], ips: &HashSet<[u8; 4]>) -> io::Result<Option<Vec<u8>>> {
-    let body = entry
+const IPV4: [u8; 4] = [libc::AF_INET as u8, 0, 0, 0];
+const CT_GET: u16 = 257;
+const CT_DELETE: u16 = 258;
+
+fn conntrack_socket() -> io::Result<NativeSocket> {
+    NativeSocket::new(libc::NETLINK_NETFILTER as _)
+}
+
+pub(super) fn flush_conntrack() -> io::Result<()> {
+    conntrack_socket()?.request(CT_DELETE, REQUEST, &[0; 4])?;
+    Ok(())
+}
+
+pub(crate) async fn dump_flows() -> io::Result<Vec<Flow>> {
+    super::native_netlink::blocking(|| {
+        let mut flows = Vec::new();
+        conntrack_socket()?.visit(CT_GET, REQUEST | 0x300, &IPV4, |entry| {
+            if let Some(flow) = crate::conntrack::parse_orig_tuple(conntrack_body(entry)?) {
+                flows.push(flow);
+            }
+            Ok(())
+        })?;
+        Ok(flows)
+    })
+    .await
+}
+
+fn conntrack_body(entry: &[u8]) -> io::Result<&[u8]> {
+    entry
         .get(4..)
-        .ok_or_else(|| io::Error::other("Truncated conntrack entry"))?;
+        .ok_or_else(|| io::Error::other("Truncated conntrack entry"))
+}
+
+fn clear_matching(
+    socket: &mut NativeSocket,
+    select: impl Fn(&[u8]) -> io::Result<Option<Vec<u8>>>,
+) -> io::Result<()> {
+    let mut deletions = Vec::new();
+    socket.visit(CT_GET, REQUEST | 0x300, &IPV4, |entry| {
+        if let Some(body) = select(entry)? {
+            deletions.push(body);
+        }
+        Ok(())
+    })?;
+    for body in deletions {
+        match socket.request(CT_DELETE, REQUEST, &body) {
+            Ok(_) => {}
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn clear_source(source: Ipv4Addr) -> io::Result<()> {
+    super::native_netlink::blocking(move || {
+        clear_matching(&mut conntrack_socket()?, |entry| {
+            let body = conntrack_body(entry)?;
+            if crate::conntrack::original_source(body) != Some(source) {
+                return Ok(None);
+            }
+            deletion(entry, &attrs(body)?).map(Some)
+        })
+    })
+    .await
+}
+
+pub(super) fn clear_trigger(source: Ipv4Addr, port: u16) -> io::Result<()> {
+    clear_matching(&mut conntrack_socket()?, |entry| {
+        trigger_deletion(entry, source, port)
+    })
+}
+
+fn trigger_deletion(entry: &[u8], source: Ipv4Addr, port: u16) -> io::Result<Option<Vec<u8>>> {
+    let body = conntrack_body(entry)?;
+    if crate::conntrack::parse_orig_tuple(body).is_some_and(|flow| {
+        flow.dst_port == port && (source.is_unspecified() || flow.src_ip == source)
+    }) {
+        return deletion(entry, &attrs(body)?).map(Some);
+    }
+    Ok(None)
+}
+
+fn flow_deletion(entry: &[u8], ips: &HashSet<[u8; 4]>) -> io::Result<Option<Vec<u8>>> {
+    let body = conntrack_body(entry)?;
     if entry[0] != 2 {
         return Ok(None);
     }
@@ -198,6 +271,10 @@ fn flow_deletion(entry: &[u8], ips: &HashSet<[u8; 4]>) -> io::Result<Option<Vec<
     if !matches {
         return Ok(None);
     }
+    deletion(entry, &fields).map(Some)
+}
+
+fn deletion(entry: &[u8], fields: &[(u16, &[u8])]) -> io::Result<Vec<u8>> {
     let field = |kind| {
         fields
             .iter()
@@ -211,7 +288,7 @@ fn flow_deletion(entry: &[u8], ips: &HashSet<[u8; 4]>) -> io::Result<Option<Vec<
     if let Some((_, zone)) = fields.iter().find(|(kind, _)| *kind == 18) {
         deletion.extend(attr(18, zone));
     }
-    Ok(Some(deletion))
+    Ok(deletion)
 }
 
 pub(super) fn info(index: u32, up: bool) -> Vec<u8> {
@@ -371,6 +448,37 @@ mod tests {
         super::super::endpoint_namespace::remove(name)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn trigger_cleanup_matches_original_source_protocol_and_destination_port() {
+        let owner = Ipv4Addr::new(172, 17, 0, 4);
+        let other = Ipv4Addr::new(172, 17, 0, 5);
+        let tuple = |source: Ipv4Addr, protocol, port: u16| {
+            let ip = [attr(1, &source.octets()), attr(2, &other.octets())].concat();
+            let proto = [
+                attr(1, &[protocol]),
+                attr(2, &1234u16.to_be_bytes()),
+                attr(3, &port.to_be_bytes()),
+            ]
+            .concat();
+            [attr(1 | NESTED, &ip), attr(2 | NESTED, &proto)].concat()
+        };
+        for protocol in [6, 17, 1] {
+            let entry = [
+                IPV4.to_vec(),
+                attr(1 | NESTED, &tuple(owner, protocol, 8932)),
+                attr(2 | NESTED, &tuple(other, protocol, 80)),
+                attr(12, &123u32.to_be_bytes()),
+            ]
+            .concat();
+            let matches = |ip, port| trigger_deletion(&entry, ip, port).unwrap().is_some();
+            assert_eq!(matches(owner, 8932), protocol != 1);
+            assert_eq!(matches(Ipv4Addr::UNSPECIFIED, 8932), protocol != 1);
+            assert!(!matches(other, 8932));
+            assert!(!matches(owner, 80));
+            assert_eq!(crate::conntrack::original_source(&entry[4..]), Some(owner));
+        }
     }
 
     #[test]

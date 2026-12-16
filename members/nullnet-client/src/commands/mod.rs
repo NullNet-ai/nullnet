@@ -4,7 +4,9 @@ use rtnetlink::{Handle, new_connection};
 pub(crate) mod dnat;
 pub(crate) mod edge_crypto;
 pub(crate) mod egress;
+pub(crate) mod egress_routes;
 mod endpoint_io;
+pub(crate) use endpoint_io::{clear_source, dump_flows};
 pub(crate) mod endpoint_namespace;
 mod endpoint_tc;
 mod native_netlink;
@@ -116,7 +118,7 @@ pub(crate) async fn cleanup_network(
     endpoint_tc::initialize().await.handle_err(location!())?;
     crate::host_mappings::purge_stale_mappings();
     egress::purge_gateway_forwards().handle_err(location!())?;
-    egress::purge_stale_steers();
+    egress::purge_stale_steers().await;
     Ok(mss_error)
 }
 

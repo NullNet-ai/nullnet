@@ -89,6 +89,11 @@ fn be_ipv4(p: &[u8]) -> Option<Ipv4Addr> {
     ))
 }
 
+pub(crate) fn original_source(body: &[u8]) -> Option<Ipv4Addr> {
+    let ip = find(find(body, CTA_TUPLE_ORIG)?, CTA_TUPLE_IP)?;
+    be_ipv4(find(ip, CTA_IP_V4_SRC)?)
+}
+
 /// Extract the original-direction 5-tuple from a ctnetlink message body.
 ///
 /// **Original tuple, never the reply.** On the initiator host SNAT has not
@@ -96,7 +101,7 @@ fn be_ipv4(p: &[u8]) -> Option<Ipv4Addr> {
 /// the container's bridge IP — the same key the NFQUEUE `NEW` path resolves
 /// through `BridgeIpCache`. The reply tuple would give the post-NAT view and
 /// attribute the flow to the wrong container, or to none.
-fn parse_orig_tuple(body: &[u8]) -> Option<Flow> {
+pub(crate) fn parse_orig_tuple(body: &[u8]) -> Option<Flow> {
     let tuple = find(body, CTA_TUPLE_ORIG)?;
     let ip = find(tuple, CTA_TUPLE_IP)?;
     let proto = find(tuple, CTA_TUPLE_PROTO)?;
@@ -929,51 +934,10 @@ mod tests {
         panic!("no DESTROY for sport={src_port} within 180s");
     }
 
-    /// `conntrack -L` repeats src=/dst=/sport=/dport= for the reply tuple. We
-    /// must read the ORIGINAL one — the reply is post-NAT and would attribute
-    /// the flow to the wrong container, or to none.
-    #[test]
-    fn conntrack_line_parses_the_original_tuple_not_the_reply() {
-        let line = "tcp      6 431999 ESTABLISHED src=172.17.0.2 dst=1.1.1.1 sport=45678 \
-                    dport=443 src=1.1.1.1 dst=192.168.1.103 sport=443 dport=45678 [ASSURED] mark=0 use=1";
-        let f = parse_conntrack_line(line).expect("parses");
-        assert_eq!(
-            f.src_ip,
-            Ipv4Addr::new(172, 17, 0, 2),
-            "original src, not reply"
-        );
-        assert_eq!(f.dst_ip, Ipv4Addr::new(1, 1, 1, 1));
-        assert_eq!(f.src_port, 45678);
-        assert_eq!(f.dst_port, 443);
-        assert_eq!(f.proto, IPPROTO_TCP);
-    }
-
-    #[test]
-    fn conntrack_line_parses_udp_and_skips_other_protocols() {
-        let udp = "udp      17 29 src=172.17.0.2 dst=8.8.8.8 sport=51000 dport=53 \
-                   src=8.8.8.8 dst=192.168.1.103 sport=53 dport=51000 mark=0 use=1";
-        assert_eq!(
-            parse_conntrack_line(udp).expect("parses").proto,
-            IPPROTO_UDP
-        );
-
-        let icmp = "icmp     1 29 src=172.17.0.2 dst=8.8.8.8 type=8 code=0 id=1";
-        assert!(
-            parse_conntrack_line(icmp).is_none(),
-            "only TCP/UDP are tracked"
-        );
-    }
-
-    /// A dump we round-trip through `reconcile` must reproduce exactly the flows
-    /// the kernel reported — this is the repair path for dropped events.
+    /// The repair snapshot must replace the stale flow set.
     #[test]
     fn reconcile_from_a_dump_restores_the_exact_flow_set() {
-        let dump = "tcp      6 100 ESTABLISHED src=172.17.0.2 dst=1.1.1.1 sport=1 dport=443 \
-                    src=1.1.1.1 dst=9.9.9.9 sport=443 dport=1 [ASSURED] mark=0 use=1
-tcp      6 100 ESTABLISHED src=172.17.0.2 dst=2.2.2.2 sport=2 dport=80 \
-                    src=2.2.2.2 dst=9.9.9.9 sport=80 dport=2 [ASSURED] mark=0 use=1";
-        let flows: Vec<Flow> = dump.lines().filter_map(parse_conntrack_line).collect();
-        assert_eq!(flows.len(), 2);
+        let flows = vec![flow(1, [1; 4], 443), flow(2, [2; 4], 80)];
 
         let mut o: OpenFlows<&str> = OpenFlows::new();
         o.insert("c1", flow(999, [8, 8, 8, 8], 53)); // stale, dropped-event leftover
@@ -1036,8 +1000,6 @@ tcp      6 100 ESTABLISHED src=172.17.0.2 dst=2.2.2.2 sport=2 dport=80 \
         assert_eq!(sets.flow_count(&"busy"), 1);
     }
 
-    /// Live check that `dump_flows` parses real `conntrack -L` output. The unit
-    /// test above uses a hand-written line; this proves the real format matches.
     #[test]
     #[ignore = "needs root and network"]
     fn live_dump_flows_sees_a_real_connection() {
@@ -1054,13 +1016,12 @@ tcp      6 100 ESTABLISHED src=172.17.0.2 dst=2.2.2.2 sport=2 dport=80 \
         };
 
         let flows = rt
-            .block_on(dump_flows(Some(*local.ip())))
+            .block_on(crate::commands::dump_flows())
             .expect("dump succeeded");
-        println!("dump returned {} flow(s) for {}", flows.len(), local.ip());
         assert!(
-            flows
-                .iter()
-                .any(|f| f.src_port == local.port() && f.dst_port == remote.port()),
+            flows.iter().any(|f| {
+                f.src_ip == *local.ip() && f.src_port == local.port() && f.dst_port == remote.port()
+            }),
             "our live connection {}:{} -> {remote} must appear in the dump, got {flows:?}",
             local.ip(),
             local.port()
@@ -1091,48 +1052,6 @@ tcp      6 100 ESTABLISHED src=172.17.0.2 dst=2.2.2.2 sport=2 dport=80 \
 
 /// How often to re-dump conntrack and correct drift from dropped events.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
-
-/// Dump IPv4 flows once; an optional source filter serves the live parser test.
-async fn dump_flows(source: Option<Ipv4Addr>) -> Option<Vec<Flow>> {
-    let mut command = tokio::process::Command::new("conntrack");
-    command.args(["-L", "-f", "ipv4"]);
-    if let Some(source) = source {
-        command.args(["-s", &source.to_string()]);
-    }
-    let out = command.output().await.ok()?;
-    // An empty listing succeeds; exit 1 also covers failed netlink requests.
-    if !out.status.success() {
-        return None;
-    }
-    Some(
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(parse_conntrack_line)
-            .collect(),
-    )
-}
-
-/// Parse one `conntrack -L` row into its original-direction 5-tuple.
-///
-/// The original tuple is whichever `src=`/`dst=`/`sport=`/`dport=` come first on
-/// the line; the reply tuple repeats those keys afterwards and must be ignored,
-/// same reason as in `parse_orig_tuple`.
-fn parse_conntrack_line(line: &str) -> Option<Flow> {
-    let proto = match line.split_whitespace().next()? {
-        "tcp" => IPPROTO_TCP,
-        "udp" => IPPROTO_UDP,
-        _ => return None,
-    };
-    let first =
-        |key: &str| -> Option<&str> { line.split_whitespace().find_map(|t| t.strip_prefix(key)) };
-    Some(Flow {
-        src_ip: first("src=")?.parse().ok()?,
-        dst_ip: first("dst=")?.parse().ok()?,
-        src_port: first("sport=")?.parse().ok()?,
-        dst_port: first("dport=")?.parse().ok()?,
-        proto,
-    })
-}
 
 /// Reconcile one owner's union from the shared snapshot; newer events win.
 async fn reconcile_container(
@@ -1211,7 +1130,7 @@ pub fn spawn_reconcile_task(
                 revisions.insert(container.clone(), (egress, ports));
             }
             // A failed snapshot must never be interpreted as every owner idle.
-            let Some(flows) = dump_flows(None).await else {
+            let Ok(flows) = crate::commands::dump_flows().await else {
                 continue;
             };
             let mut by_container: std::collections::HashMap<String, Vec<Flow>> = containers

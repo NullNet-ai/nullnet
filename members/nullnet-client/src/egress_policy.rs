@@ -59,9 +59,6 @@ impl PolicyVerdicts {
     }
 }
 
-/// Delete the conntrack entries originating from each container bridge IP so
-/// every live flow re-enters the NFQUEUE as NEW and is re-verdicted. Exit
-/// code 1 just means "no entries matched" — only real failures are logged.
 /// How long a container's emptiness stays untrustworthy after we flush its
 /// conntrack entries. Long enough for an active connection to carry a packet
 /// and re-register through NFQUEUE; bounded so a genuinely idle container still
@@ -86,27 +83,11 @@ pub async fn flush_container_conntrack(
     }
 
     for ip in ips {
-        let out = tokio::process::Command::new("conntrack")
-            .args(["-D", "-s", &ip.to_string()])
-            .output()
-            .await;
-        // A failed flush leaves flows the new policy denies running until they
-        // close on their own, so the policy change is only partly in force.
-        let error_message = match out {
-            Ok(o) if o.status.code() == Some(0) || o.status.code() == Some(1) => continue,
-            Ok(o) => {
-                let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                eprintln!(
-                    "[egress-policy] conntrack -D -s {ip} exited {}: {stderr}",
-                    o.status
-                );
-                format!("conntrack exited {}: {stderr}", o.status)
-            }
-            Err(e) => {
-                eprintln!("[egress-policy] conntrack flush {ip}: {e} (is conntrack installed?)");
-                format!("{e} (is conntrack installed?)")
-            }
+        let Err(error) = crate::commands::clear_source(ip).await else {
+            continue;
         };
+        eprintln!("[egress-policy] conntrack flush {ip}: {error}");
+        let error_message = error.to_string();
         let grpc = grpc.clone();
         let event = AgentEvent {
             event: Some(AgentEventKind::ConntrackFlushFailed(
