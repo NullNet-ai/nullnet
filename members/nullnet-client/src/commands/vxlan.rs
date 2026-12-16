@@ -6,7 +6,7 @@ use super::netlink::{add_link_echo, get_link_by_name};
 use crate::nfqueue::BridgeIpCache;
 use ipnetwork::Ipv4Network;
 use nullnet_liberror::{Error, ErrorHandler, Location, location};
-use rtnetlink::packet_route::link::{InfoData, InfoVeth};
+use rtnetlink::packet_route::link::{InfoData, InfoVeth, LinkAttribute};
 use rtnetlink::{Handle, LinkDummy, LinkUnspec, LinkVeth, LinkVxlan};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -129,6 +129,15 @@ async fn lock(id: u32) -> OwnedMutexGuard<()> {
     entry.lock_owned().await
 }
 
+fn endpoints_for(id: u32) -> Vec<Arc<Endpoint>> {
+    let names = [format!("ns_{id}_c"), format!("ns_{id}_s")];
+    let active = ENDPOINTS.lock().unwrap_or_else(PoisonError::into_inner);
+    names
+        .iter()
+        .filter_map(|name| active.get(name).cloned())
+        .collect()
+}
+
 async fn create_endpoint(
     handle: &Handle,
     params: &VxlanSetupParams,
@@ -186,36 +195,31 @@ async fn create_endpoint(
         (None, None)
     };
     let transport = if params.local_ip == params.remote_ip {
-        let result = handle
-            .link()
-            .add(
-                LinkVeth::new(&names.transport_s, &names.transport_c)
-                    .mtu(CARRIER_MTU)
-                    .address(veth_mac(params.vxlan_id, 1))
-                    .link_group(link_group(params.vxlan_id, false))
-                    .set_info_data(InfoData::Veth(InfoVeth::Peer(
-                        LinkUnspec::new_with_name(&names.transport_c)
-                            .mtu(CARRIER_MTU)
-                            .address(veth_mac(params.vxlan_id, 2))
-                            .link_group(link_group(params.vxlan_id, true))
-                            .build(),
-                    )))
-                    .build(),
-            )
-            .execute()
-            .await;
-        if let Err(error) = result {
-            if !is_eexist(&error) {
-                return Err(error)
-                    .map_err(|e| format!("create transport veth · {e}"))
-                    .handle_err(location!());
-            }
-            let known = ENDPOINTS.lock().unwrap().values().any(|e| {
-                e.params.vxlan_id == params.vxlan_id && e.params.local_ip == e.params.remote_ip
-            });
-            if !known {
-                return Err("Refusing an unowned existing transport pair").handle_err(location!());
-            }
+        // Both sides share a transport pair and hold the same per-network lock.
+        if !endpoints_for(params.vxlan_id)
+            .iter()
+            .any(|e| e.params.local_ip == e.params.remote_ip)
+        {
+            handle
+                .link()
+                .add(
+                    LinkVeth::new(&names.transport_s, &names.transport_c)
+                        .mtu(CARRIER_MTU)
+                        .address(veth_mac(params.vxlan_id, 1))
+                        .link_group(link_group(params.vxlan_id, false))
+                        .set_info_data(InfoData::Veth(InfoVeth::Peer(
+                            LinkUnspec::new_with_name(&names.transport_c)
+                                .mtu(CARRIER_MTU)
+                                .address(veth_mac(params.vxlan_id, 2))
+                                .link_group(link_group(params.vxlan_id, true))
+                                .build(),
+                        )))
+                        .build(),
+                )
+                .execute()
+                .await
+                .map_err(|e| format!("create transport veth · {e}"))
+                .handle_err(location!())?;
         }
         let name = if client {
             &names.transport_c
@@ -459,13 +463,7 @@ async fn activate(endpoint: Arc<Endpoint>) -> Result<(), Error> {
 // Called after BOTH endpoint setups, before publishing any application readiness.
 pub(crate) async fn ready(id: u32) -> Result<(), Error> {
     let _guard = lock(id).await;
-    let endpoints: Vec<_> = ENDPOINTS
-        .lock()
-        .unwrap()
-        .values()
-        .filter(|e| e.params.vxlan_id == id)
-        .cloned()
-        .collect();
+    let endpoints = endpoints_for(id);
     if endpoints.is_empty() {
         return Err("Fresh endpoint is missing").handle_err(location!());
     }
@@ -476,27 +474,23 @@ pub(crate) async fn diagnostic_snapshot(
     rtnetlink: &RtNetLinkHandle,
     id: u32,
 ) -> EdgeTransportSnapshot {
-    let endpoints: Vec<_> = {
-        let active = ENDPOINTS.lock().unwrap_or_else(PoisonError::into_inner);
-        [format!("ns_{id}_c"), format!("ns_{id}_s")]
-            .into_iter()
-            .filter_map(|name| active.get(&name))
-            .map(|endpoint| {
-                (
-                    if endpoint.params.br_name.ends_with("_c") {
-                        "client"
-                    } else {
-                        "server"
-                    },
-                    endpoint.params.local_ip == endpoint.params.remote_ip,
-                    endpoint.forwarding,
-                    endpoint.transport,
-                    endpoint.params.remote_ip,
-                    endpoint.crypto.sequences(),
-                )
-            })
-            .collect()
-    };
+    let endpoints: Vec<_> = endpoints_for(id)
+        .into_iter()
+        .map(|endpoint| {
+            (
+                if endpoint.params.br_name.ends_with("_c") {
+                    "client"
+                } else {
+                    "server"
+                },
+                endpoint.params.local_ip == endpoint.params.remote_ip,
+                endpoint.forwarding,
+                endpoint.transport,
+                endpoint.params.remote_ip,
+                endpoint.crypto.sequences(),
+            )
+        })
+        .collect();
     let placement = if endpoints.iter().all(|endpoint| endpoint.1) {
         "same_host"
     } else {
@@ -592,19 +586,19 @@ pub(crate) async fn teardown(
         if let Some(endpoint) = endpoint {
             destroy_endpoint(&handle, endpoint, _guard.clone()).await?;
         } else {
-            // A failed creation can leave a group before endpoint ownership was recorded.
-            let peers = ENDPOINTS
-                .lock()
-                .unwrap()
-                .values()
-                .filter(|e| e.params.vxlan_id == id && e.params.local_ip == e.params.remote_ip)
-                .map(|e| e.retirement.clone())
-                .collect::<Vec<_>>();
-            let retirement = if peers.is_empty() {
-                Ok(())
-            } else {
-                endpoint_io::retire_batch(peers).await
-            };
+            // A partially created local pair shares its transport. Retire the
+            // recorded peer before sweeping the unrecorded side's group.
+            let peer = endpoints_for(id)
+                .into_iter()
+                .find(|e| e.params.local_ip == e.params.remote_ip);
+            let mut retirement = Ok(());
+            if let Some(peer) = peer {
+                let name = peer.params.ns_name.clone();
+                retirement = destroy_endpoint(&handle, peer, _guard.clone()).await;
+                if retirement.is_ok() {
+                    cache.remove_overlay(&name);
+                }
+            }
             super::vxlan_cleanup::remove(
                 &handle,
                 link_group(id, ns_name.ends_with("_c")),
@@ -612,7 +606,7 @@ pub(crate) async fn teardown(
             )
             .await
             .handle_err(location!())?;
-            retirement.handle_err(location!())?;
+            retirement?;
         }
         cache.remove_overlay(&ns_name);
         Ok(())
@@ -657,20 +651,14 @@ async fn destroy_endpoint(
 }
 
 fn retirements(params: &VxlanSetupParams) -> Vec<Arc<endpoint_io::Retirement>> {
-    ENDPOINTS
-        .lock()
-        .unwrap()
-        .values()
-        .filter(|e| {
-            e.params.ns_name == params.ns_name
-                || (params.local_ip == params.remote_ip && e.params.vxlan_id == params.vxlan_id)
-        })
+    endpoints_for(params.vxlan_id)
+        .into_iter()
+        .filter(|e| params.local_ip == params.remote_ip || e.params.ns_name == params.ns_name)
         .map(|e| e.retirement.clone())
         .collect()
 }
 
 async fn destroy_links(handle: &Handle, params: &VxlanSetupParams) -> Result<(), Error> {
-    use rtnetlink::packet_route::link::LinkAttribute;
     let retirement = endpoint_io::retire_batch(retirements(params)).await;
     let mut request = handle.link().del(0);
     request
@@ -713,16 +701,6 @@ pub(super) async fn command_output(command: &mut Command) -> std::io::Result<std
         .await
         .expect("command admission stays open");
     command.kill_on_drop(true).output().await
-}
-
-/// Whether `err` is the netlink `EEXIST` NACK — the raw rtnetlink error, not
-/// yet converted to this crate's `Error` (which loses the code).
-fn is_eexist(err: &rtnetlink::Error) -> bool {
-    matches!(
-        err,
-        rtnetlink::Error::NetlinkError(e)
-            if e.code.map(std::num::NonZeroI32::get) == Some(-libc::EEXIST)
-    )
 }
 
 /// Derives a locally-administered MAC from the net id and side (1 = `_s`, 2 =
@@ -833,6 +811,7 @@ mod endpoint_packet_tests {
         .await
         .unwrap();
         assert!(*endpoint.retirement.retired.lock().unwrap());
+        assert!(!ENDPOINTS.lock().unwrap().contains_key(&params.ns_name));
         assert!(
             get_link_by_name(&root.handle, &params.br_name)
                 .await

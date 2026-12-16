@@ -1,196 +1,193 @@
+use super::{endpoint_io, nat, privileged};
+use crate::conntrack::LivenessSets;
+use crate::egress_policy::FLUSH_SUPPRESSION;
+use crate::triggers::TriggersState;
+use std::io;
 use std::net::Ipv4Addr;
 use std::process::Command;
 
-const CHAIN: &str = "NULLNET_DNAT";
-const HOOK_CHAIN: &str = "PREROUTING";
-const PROTOS: [&str; 2] = ["tcp", "udp"];
-
-/// Resets the private DNAT chain and conntrack so a fresh process start
-/// inherits no stale state from a previous run. Idempotent.
-pub(crate) fn init() {
-    // create our chain (no-op if it already exists)
-    let _ = privileged_quiet(&["iptables", "-t", "nat", "-N", CHAIN]);
-    // flush any rules left over from a previous run
-    let _ = privileged(&["iptables", "-t", "nat", "-F", CHAIN]);
-    // hook the chain from PREROUTING (idempotent via -C check). The OUTPUT
-    // hook is gone with the NFQUEUE migration — initiators are always
-    // containers entering the host stack via PREROUTING.
-    let already = privileged_quiet(&["iptables", "-t", "nat", "-C", HOOK_CHAIN, "-j", CHAIN])
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !already {
-        let _ = privileged(&["iptables", "-t", "nat", "-A", HOOK_CHAIN, "-j", CHAIN]);
+pub(super) fn init() -> io::Result<()> {
+    // Remove the previous client's private chain on upgrade.
+    let rules = Command::new("iptables")
+        .args(["-w", "-t", "nat", "-S"])
+        .output()?;
+    if !rules.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&rules.stderr).into_owned(),
+        ));
     }
-    // drop any conntrack flows that may have been NAT'd through stale rules
-    let _ = privileged(&["conntrack", "-F"]);
+    let rules = String::from_utf8_lossy(&rules.stdout);
+    if rules.lines().any(|line| line == "-N NULLNET_DNAT") {
+        let run = |args: &[&str]| -> io::Result<()> {
+            let status = privileged(args)?;
+            if !status.success() {
+                return Err(io::Error::other(format!("remove legacy DNAT: {status}")));
+            }
+            Ok(())
+        };
+        if rules
+            .lines()
+            .any(|line| line == "-A PREROUTING -j NULLNET_DNAT")
+        {
+            run(&[
+                "iptables",
+                "-w",
+                "-t",
+                "nat",
+                "-D",
+                "PREROUTING",
+                "-j",
+                "NULLNET_DNAT",
+            ])?;
+        }
+        run(&["iptables", "-w", "-t", "nat", "-F", "NULLNET_DNAT"])?;
+        run(&["iptables", "-w", "-t", "nat", "-X", "NULLNET_DNAT"])?;
+    }
+    if let Err(e) = endpoint_io::flush_conntrack() {
+        eprintln!("[dnat] clear stale conntrack entries: {e}");
+    }
+    Ok(())
 }
 
-/// Install a DNAT for `port → overlay_ip:port`. When `container_ip` is a
-/// real address, the rule is scoped to that source via `-s` so co-located
-/// replicas hit independent chains. `Ipv4Addr::UNSPECIFIED` (0.0.0.0) means
-/// "no source filter" — used by legacy callers that don't know the source.
-/// Returns `false` if any of the per-proto `iptables` rules failed to apply.
-pub(crate) fn install(port: u16, overlay_ip: Ipv4Addr, container_ip: Ipv4Addr) -> bool {
-    let mut ok = true;
-    for proto in PROTOS {
-        ok &= run_iptables("-A", proto, port, overlay_ip, container_ip);
+pub(crate) async fn install(
+    triggers: &TriggersState,
+    sets: &LivenessSets,
+    container: &str,
+    port: u16,
+    vxlan_id: u32,
+    overlay_ip: Ipv4Addr,
+) -> bool {
+    let source = triggers.peek_container_ip(container, port);
+    if !apply(true, sets, container, port, overlay_ip, source).await {
+        return false;
     }
-    flush_conntrack(port, container_ip);
-    ok
+    // A rejected atomic update leaves the previous owner responsible for teardown.
+    triggers.mark_prepared(container, port, vxlan_id, overlay_ip, source);
+    true
 }
 
-/// Returns `false` if any of the per-proto `iptables` rules failed to delete.
-pub(crate) fn remove(port: u16, overlay_ip: Ipv4Addr, container_ip: Ipv4Addr) -> bool {
-    let mut ok = true;
-    for proto in PROTOS {
-        ok &= run_iptables("-D", proto, port, overlay_ip, container_ip);
-    }
-    flush_conntrack(port, container_ip);
-    ok
-}
-
-/// Returns `true` on success (rule applied / deleted).
-fn run_iptables(
-    action: &str,
-    proto: &str,
+pub(crate) async fn remove(
+    sets: &LivenessSets,
+    container: &str,
     port: u16,
     overlay_ip: Ipv4Addr,
-    container_ip: Ipv4Addr,
+    source: Ipv4Addr,
 ) -> bool {
-    let port_s = port.to_string();
-    let target = format!("{overlay_ip}:{port}");
-    let container_ip_s = container_ip.to_string();
-    let mut args: Vec<&str> = vec!["iptables", "-t", "nat", action, CHAIN, "-p", proto];
-    if !container_ip.is_unspecified() {
-        args.extend_from_slice(&["-s", &container_ip_s]);
-    }
-    args.extend_from_slice(&[
-        "--dport",
-        &port_s,
-        "-j",
-        "DNAT",
-        "--to-destination",
-        &target,
-    ]);
-    let status = if action == "-D" {
-        privileged_quiet(&args)
-    } else {
-        privileged(&args)
-    };
-    if action == "-D" && !status.as_ref().is_ok_and(std::process::ExitStatus::success) {
-        args[3] = "-C";
-        if privileged_quiet(&args).is_ok_and(|s| s.code() == Some(1)) {
-            return true;
-        }
-    }
-    let src = if container_ip.is_unspecified() {
-        "any".to_string()
-    } else {
-        container_ip_s.clone()
-    };
-    match status {
-        Ok(s) if s.success() => true,
-        Ok(s) => {
-            eprintln!(
-                "[dnat] iptables {action} {CHAIN} {proto}/{port} -s {src} -> {target} exited {s}"
-            );
-            false
-        }
+    apply(false, sets, container, port, overlay_ip, source).await
+}
+
+async fn apply(
+    add: bool,
+    sets: &LivenessSets,
+    container: &str,
+    port: u16,
+    overlay_ip: Ipv4Addr,
+    source: Ipv4Addr,
+) -> bool {
+    match nat::dnat(source, port, overlay_ip, add).await {
+        Ok(nat::Outcome::Stale) => return true,
+        Ok(nat::Outcome::Applied) => {}
         Err(e) => {
-            eprintln!("[dnat] iptables {action} {CHAIN} {proto}/{port} -s {src} -> {target}: {e}");
-            false
+            eprintln!("[dnat] update {source} port {port}: {e}");
+            return false;
         }
     }
-}
-
-/// Drop the conntrack entries the rule just added/removed governs, so live
-/// flows re-evaluate against it instead of keeping their old NAT binding.
-///
-/// Scoped by `-s` exactly like the rule itself (see `run_iptables`). Matching on
-/// the port alone reached every flow on the host using it, and a trigger port is
-/// typically the callee's ordinary backend port — so a single edge coming up or
-/// down evicted every co-located container's conversations with that service.
-/// They survive (the entry is rebuilt on the next packet) but each one bounces
-/// back through NFQUEUE, since losing the entry costs them the
-/// `ESTABLISHED,RELATED` bypass at the top of `mangle PREROUTING`.
-///
-/// An unspecified `container_ip` means the rule itself carries no `-s`, so the
-/// flush stays correspondingly broad.
-fn flush_conntrack(port: u16, container_ip: Ipv4Addr) {
-    for proto in PROTOS {
-        let args = flush_conntrack_args(proto, port, container_ip);
-        let _ = privileged(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    // Our flush produces DESTROY events even for live connections.
+    sets.suppress_trigger(container, port, FLUSH_SUPPRESSION);
+    if let Err(e) = endpoint_io::clear_trigger(source, port).await {
+        eprintln!("[dnat] clear conntrack for {source} port {port}: {e}");
     }
-}
-
-/// Selectors for one proto's flush. Kept separate so the invariant that matters
-/// — that they mirror `run_iptables`'s — is testable.
-fn flush_conntrack_args(proto: &str, port: u16, container_ip: Ipv4Addr) -> Vec<String> {
-    let mut args: Vec<String> = ["conntrack", "-D", "-p", proto]
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    if !container_ip.is_unspecified() {
-        args.push("-s".to_string());
-        args.push(container_ip.to_string());
-    }
-    args.push("--dport".to_string());
-    args.push(port.to_string());
-    args
+    true
 }
 
 #[cfg(test)]
 mod tests {
-    use super::flush_conntrack_args;
-    use std::net::Ipv4Addr;
+    use super::*;
+    use crate::triggers::{TriggerClaim, TriggerState};
 
-    /// The flush has to select exactly what the DNAT rule selects — same proto,
-    /// same source, same dport — or it either strands flows the rule now
-    /// governs, or evicts flows it never did.
-    #[test]
-    fn scoped_by_source_like_the_rule() {
+    #[tokio::test]
+    #[ignore = "requires root, libnftables, conntrack and an isolated network namespace"]
+    async fn rejected_replacement_and_stale_teardown_preserve_the_owner() {
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+        nat::init().await.unwrap();
+        let triggers = TriggersState::default();
+        let sets = LivenessSets::new();
+        let source = Ipv4Addr::new(172, 17, 0, 4);
+        let first = Ipv4Addr::new(10, 0, 3, 41);
+        let next = Ipv4Addr::new(10, 0, 3, 49);
+        let port = 8181;
+        let container = "task";
+        triggers.claim(container, port, source);
+        assert!(install(&triggers, &sets, container, port, 101, first).await);
+        assert!(triggers.mark_ready(101));
+        assert!(!install(&triggers, &sets, container, port, 102, next).await);
+        assert!(matches!(
+            triggers.state(container, port),
+            TriggerState::Active
+        ));
+        assert!(triggers.remove_by_vxlan(102).is_none());
+
+        // A new task reusing the source IP can release its failed claim and retry.
+        let TriggerClaim::Start(owner) = triggers.claim("replacement", port, source) else {
+            panic!("expected a fresh claim");
+        };
+        assert!(!install(&triggers, &sets, "replacement", port, 103, next).await);
+        triggers.forget_pending("replacement", port, &owner);
+        assert!(matches!(
+            triggers.state("replacement", port),
+            TriggerState::Fresh
+        ));
         assert_eq!(
-            flush_conntrack_args("tcp", 8932, Ipv4Addr::new(172, 17, 0, 4)),
-            vec![
-                "conntrack",
-                "-D",
+            triggers.remove_by_vxlan(101),
+            Some((container.into(), port, first, source))
+        );
+        assert!(remove(&sets, container, port, first, source).await);
+
+        assert!(matches!(
+            triggers.claim(container, port, source),
+            TriggerClaim::Start(_)
+        ));
+        assert!(install(&triggers, &sets, container, port, 102, next).await);
+        assert!(triggers.mark_ready(102));
+        let status = tokio::process::Command::new("conntrack")
+            .args([
+                "-I",
                 "-p",
-                "tcp",
+                "udp",
                 "-s",
-                "172.17.0.4",
-                "--dport",
-                "8932"
-            ]
-        );
+                &source.to_string(),
+                "-d",
+                "192.0.2.21",
+            ])
+            .args(["--sport", "45111", "--dport", &port.to_string()])
+            .args([
+                "--reply-src",
+                &next.to_string(),
+                "--reply-dst",
+                &source.to_string(),
+            ])
+            .args([
+                "--reply-port-src",
+                &port.to_string(),
+                "--reply-port-dst",
+                "45111",
+            ])
+            .args(["--timeout", "300"])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        let present = || async {
+            endpoint_io::dump_flows()
+                .await
+                .unwrap()
+                .iter()
+                .any(|f| f.src_ip == source && f.dst_port == port)
+        };
+        assert!(present().await);
+        assert!(remove(&sets, container, port, first, source).await);
+        assert!(present().await);
+        assert!(remove(&sets, container, port, next, source).await);
+        assert!(!present().await);
     }
-
-    /// No `-s` on the rule means no `-s` on the flush.
-    #[test]
-    fn unspecified_source_stays_unscoped() {
-        assert_eq!(
-            flush_conntrack_args("udp", 8932, Ipv4Addr::UNSPECIFIED),
-            vec!["conntrack", "-D", "-p", "udp", "--dport", "8932"]
-        );
-    }
-}
-
-fn privileged(args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
-    let mut command = Command::new(args[0]);
-    if args[0] == "iptables" {
-        command.arg("-w");
-    }
-    #[cfg(not(debug_assertions))]
-    command.stdout(std::process::Stdio::null());
-    command.args(&args[1..]).status()
-}
-
-fn privileged_quiet(args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
-    let mut command = Command::new(args[0]);
-    if args[0] == "iptables" {
-        command.arg("-w");
-    }
-    command
-        .args(&args[1..])
-        .output()
-        .map(|output| output.status)
 }

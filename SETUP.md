@@ -428,6 +428,12 @@ old clients before replacing the server, and start all clients on the matching r
 
 ### nullnet-client
 
+Install `libnftables1` before upgrading an existing client. The kernel check verifies
+support for socket-owned nftables maps in a private network namespace. The client
+owns `table ip nullnet_nat` for backend DNAT, cross-host egress SNAT and gateway
+masquerading. Keep `iptables` and `ipset` installed for shared forwarding rules,
+task namespace NAT and packet queues.
+
 - set environment variables (in `members/nullnet-client/.env`; set `CONTROL_SERVICE_ADDR` to the IP
   of `nullnet-server`). The uplink interface is auto-detected from the host's default route.
   ```

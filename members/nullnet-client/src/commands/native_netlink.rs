@@ -101,6 +101,21 @@ impl NativeSocket {
     }
 
     fn exchange(&mut self, kind: u16, flags: u16, body: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+        let mut reply = Vec::new();
+        self.visit(kind, flags, body, |payload| {
+            reply.push(payload.to_vec());
+            Ok(())
+        })?;
+        Ok(reply)
+    }
+
+    pub(super) fn visit(
+        &mut self,
+        kind: u16,
+        flags: u16,
+        body: &[u8],
+        mut receive: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.sequence = self.sequence.wrapping_add(1);
         let mut message = Vec::with_capacity(16 + body.len());
         message.extend_from_slice(&((16 + body.len()) as u32).to_ne_bytes());
@@ -110,7 +125,6 @@ impl NativeSocket {
         message.extend_from_slice(&0u32.to_ne_bytes());
         message.extend_from_slice(body);
         self.socket.send(&message, 0)?;
-        let mut reply = Vec::new();
         loop {
             let (data, sender) = self.socket.recv_from_full()?;
             if sender.port_number() != 0 {
@@ -141,7 +155,7 @@ impl NativeSocket {
                                 return Err(io::Error::from_raw_os_error(-error));
                             }
                         }
-                        return Ok(reply);
+                        return Ok(());
                     }
                     if response_kind == 2 {
                         let code = payload
@@ -152,10 +166,10 @@ impl NativeSocket {
                             return Err(io::Error::from_raw_os_error(-error));
                         }
                         if flags & 0x300 != 0x300 {
-                            return Ok(reply);
+                            return Ok(());
                         }
                     } else {
-                        reply.push(payload.to_vec());
+                        receive(payload)?;
                     }
                 }
                 offset += (len + 3) & !3;

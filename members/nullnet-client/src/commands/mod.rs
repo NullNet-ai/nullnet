@@ -4,9 +4,12 @@ use rtnetlink::{Handle, new_connection};
 pub(crate) mod dnat;
 pub(crate) mod edge_crypto;
 pub(crate) mod egress;
+pub(crate) mod egress_routes;
 mod endpoint_io;
+pub(crate) use endpoint_io::{clear_source, dump_flows};
 pub(crate) mod endpoint_namespace;
 mod endpoint_tc;
+pub(crate) mod nat;
 mod native_netlink;
 mod native_vxlan;
 mod netlink;
@@ -17,6 +20,16 @@ pub(crate) mod vxlan;
 mod vxlan_cleanup;
 pub(crate) mod vxlan_environment;
 mod vxlan_recovery;
+
+// A worker can stop when the runtime that spawned it shuts down.
+fn worker_sender<T>(
+    slot: &std::sync::Mutex<Option<tokio::sync::mpsc::Sender<T>>>,
+    start: impl FnOnce() -> tokio::sync::mpsc::Sender<T>,
+) -> tokio::sync::mpsc::Sender<T> {
+    let mut slot = slot.lock().unwrap();
+    slot.take_if(|sender| sender.is_closed());
+    slot.get_or_insert_with(start).clone()
+}
 
 pub(crate) async fn conflicting_cidrs(
     rtnetlink_handle: &RtNetLinkHandle,
@@ -100,7 +113,8 @@ impl RtNetLinkHandle {
 pub(crate) async fn cleanup_network(
     rtnetlink_handle: &RtNetLinkHandle,
 ) -> Result<Option<String>, Error> {
-    dnat::init();
+    nat::init().await.handle_err(location!())?;
+    dnat::init().handle_err(location!())?;
     nfqueue::init();
     egress::init();
     install_overlay_forwarding().handle_err(location!())?;
@@ -116,7 +130,7 @@ pub(crate) async fn cleanup_network(
     endpoint_tc::initialize().await.handle_err(location!())?;
     crate::host_mappings::purge_stale_mappings();
     egress::purge_gateway_forwards().handle_err(location!())?;
-    egress::purge_stale_steers();
+    egress::purge_stale_steers().await;
     Ok(mss_error)
 }
 

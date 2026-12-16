@@ -463,23 +463,14 @@ async fn query_docker(diagnostics: Option<Sender<NeighbourSignal>>) -> Result<Di
     let network_ids = list_network_ids().await?;
 
     let mut map = HashMap::new();
-    for net_id in network_ids {
-        match inspect_network_endpoints(&net_id).await {
-            Ok(endpoints) => {
-                for (endpoint_name, ip_cidr) in endpoints {
-                    let Some(name) = resolve_endpoint(&endpoint_name, &index) else {
-                        continue;
-                    };
-                    let Some(ip) = strip_cidr_to_ipv4(&ip_cidr) else {
-                        continue;
-                    };
-                    map.insert(ip, name);
-                }
-            }
-            Err(e) => {
-                eprintln!("[nfqueue/cache] network inspect {net_id}: {e}; skipping that network");
-            }
-        }
+    for (endpoint_name, ip_cidr) in network_endpoints(&network_ids).await {
+        let Some(name) = resolve_endpoint(&endpoint_name, &index) else {
+            continue;
+        };
+        let Some(ip) = strip_cidr_to_ipv4(&ip_cidr) else {
+            continue;
+        };
+        map.insert(ip, name);
     }
 
     if !retired.is_empty()
@@ -570,21 +561,37 @@ async fn list_network_ids() -> Result<Vec<String>, String> {
         .collect())
 }
 
-async fn inspect_network_endpoints(net_id: &str) -> Result<Vec<(String, String)>, String> {
-    // `{{"\n"}}` in the Go template emits a real newline between endpoints
-    // so the output stays parseable as one record per line even when an
-    // endpoint name contains no special chars.
-    let out = run_docker(
-        &[
-            "network",
-            "inspect",
-            net_id,
-            "--format",
-            r#"{{range $k, $v := .Containers}}{{$v.Name}}|{{$v.IPv4Address}}{{"\n"}}{{end}}"#,
-        ],
-        "docker network inspect",
-    )
-    .await?;
+async fn network_endpoints(ids: &[String]) -> Vec<(String, String)> {
+    let mut endpoints = Vec::new();
+    for batch in ids.chunks(16) {
+        if batch.len() > 1
+            && let Ok(entries) = inspect_network_endpoints(batch).await
+        {
+            endpoints.extend(entries);
+            continue;
+        }
+        // One vanished network can fail the entire batch. Retry in listing order.
+        for id in batch {
+            match inspect_network_endpoints(std::slice::from_ref(id)).await {
+                Ok(entries) => endpoints.extend(entries),
+                Err(e) => {
+                    eprintln!("[nfqueue/cache] network inspect {id}: {e}; skipping that network")
+                }
+            }
+        }
+    }
+    endpoints
+}
+
+async fn inspect_network_endpoints(ids: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut args = vec![
+        "network",
+        "inspect",
+        "--format",
+        r#"{{range $k, $v := .Containers}}{{$v.Name}}|{{$v.IPv4Address}}{{"\n"}}{{end}}"#,
+    ];
+    args.extend(ids.iter().map(String::as_str));
+    let out = run_docker(&args, "docker network inspect").await?;
     Ok(parse_network_endpoints(&String::from_utf8_lossy(
         &out.stdout,
     )))
@@ -1048,6 +1055,26 @@ mod tests {
         let idx = parse_container_index(s);
         assert_eq!(idx.names.len(), 1);
         assert!(idx.names.contains("ok"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a stable Docker daemon with at least one network endpoint"]
+    async fn network_batches_preserve_order_and_survive_a_missing_network() {
+        let ids = list_network_ids().await.unwrap();
+        let mut expected = Vec::new();
+        for id in &ids {
+            expected.extend(
+                inspect_network_endpoints(std::slice::from_ref(id))
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert!(!expected.is_empty());
+        assert_eq!(network_endpoints(&ids).await, expected);
+
+        let mut interrupted = ids.clone();
+        interrupted.insert(0, "nullnet-missing-network-for-test".into());
+        assert_eq!(network_endpoints(&interrupted).await, expected);
     }
 
     #[test]

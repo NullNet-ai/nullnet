@@ -130,6 +130,7 @@ async fn main() -> Result<(), Error> {
         check_kernel,
     } = Args::parse();
     if check_kernel {
+        commands::nat::check_kernel().handle_err(location!())?;
         if let Err(error) = commands::policy::check_kernel().await {
             eprintln!("Fatal: kernel does not support mandatory encrypted edges: {error}");
             process::exit(1);

@@ -99,6 +99,12 @@ jobs:
           NULLNET_BIN_PATH: ${{ github.workspace }}/target/bpfel-unknown-none/debug/nullnet
         run: cargo test -p nullnet-client --verbose -- --nocapture
 
+      - name: Test concurrent host routing and edge replacement in private network namespaces
+        env:
+          NULLNET_BIN_PATH: ${{ github.workspace }}/target/bpfel-unknown-none/debug/nullnet
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
+        run: cargo test -p nullnet-client commands::egress_routes -- --ignored
+
       - name: release build
         run: cargo xtask build --release
 
@@ -112,7 +118,7 @@ jobs:
           NULLNET_BIN_PATH: ${{ github.workspace }}/target/bpfel-unknown-none/release/nullnet
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libsodium-dev linux-tools-common "linux-tools-$(uname -r)" iproute2 iputils-ping
+          sudo apt-get install -y libsodium-dev libnftables1 linux-tools-common "linux-tools-$(uname -r)" iproute2 iputils-ping
           cargo build --locked --release -p nullnet-client --example edge_crypto_probe
           sudo members/nullnet-client/check-kernel.sh target/release/nullnet-client
           sudo unshare --mount --net --propagation private -- bash -ec '

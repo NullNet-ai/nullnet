@@ -15,6 +15,10 @@ All Nullnet releases with the relative changes are documented in this file.
 - Per-service egress/ingress traffic filters: arbitrary AND/OR/group combinations of Country, Organization, Src IP (ingress), and Dst IP (egress) conditions, evaluated via `rpn-predicate-interpreter` — replaces the country-only egress/ingress policy ([#171](https://github.com/NullNet-ai/nullnet/pull/171) — fixes [#143](https://github.com/NullNet-ai/nullnet/issues/143))
 - Persist ingress and egress sessions to SQLite and show the full history on the Sessions page, filterable by status, service, direction, and policy verdict, with its own retention window ([#170](https://github.com/NullNet-ai/nullnet/pull/170) — fixes [#156](https://github.com/NullNet-ai/nullnet/issues/156))
 ### Changed
+- Batch Docker network inspections during client discovery and retry individual networks if a batch fails ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).
+- Use native gateway masquerading, batch backend conntrack cleanup and remove leftover interfaces after partial same-host edge setup ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).
+- Update backend DNAT and cross-host egress SNAT through native nftables maps, removing per-edge iptables processes for these translations. Existing clients need `libnftables1` before upgrading ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).
+- Use native Linux APIs for client routing, network namespace entry, sysctls and connection tracking ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).
 - Select an unused link-local subnet for each multiplexed ingress attachment ([#253](https://github.com/NullNet-ai/nullnet/pull/253)).
 - Verify mandatory kernel features during client preparation, preserve shared ingress shards on teardown retry, and keep gateway-local task egress blocked during incomplete discovery ([#253](https://github.com/NullNet-ai/nullnet/pull/253)).
 - Allocate encrypted ingress forwarding and crypto map shards on demand and release them when their last endpoint retires ([#253](https://github.com/NullNet-ai/nullnet/pull/253)).
@@ -60,6 +64,9 @@ All Nullnet releases with the relative changes are documented in this file.
 ### Removed
 - Remove proxy dependency configuration and multi-hop ingress setup; service-to-service connectivity now uses direct `backends` exclusively([#228](https://github.com/NullNet-ai/nullnet/pull/228)).
 ### Fixed
+- Prevent concurrent egress teardown from leaving host routing rules behind or removing internal-network bypasses used by a replacement edge ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).
+- Preserve backend DNAT ownership and active connections during failed replacements and stale teardowns, and isolate individual conntrack deletion errors within a batch ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).
+- Retry interrupted container liveness checks up to three times to avoid spurious VXLAN setup failures ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).
 - Remove the policy veth after a Docker task exits and its network namespace has no remaining running containers ([#239](https://github.com/NullNet-ai/nullnet/pull/239)).
 - Release ingress connections held by a stopped proxy so its networks can expire after restart ([#238](https://github.com/NullNet-ai/nullnet/pull/238)).
 - Keep separate session history when a short egress connection uses a recycled network ID ([#238](https://github.com/NullNet-ai/nullnet/pull/238)).

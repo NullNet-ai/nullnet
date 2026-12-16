@@ -1,9 +1,9 @@
 mod lifecycle;
 
-use crate::commands::{RtNetLinkHandle, dnat, egress};
+use crate::commands::{RtNetLinkHandle, dnat, egress, nat};
 use crate::conntrack::LivenessSets;
 use crate::ebpf::{FirewallPeers, NetId};
-use crate::egress_policy::{FLUSH_SUPPRESSION, PolicyVerdicts, flush_container_conntrack};
+use crate::egress_policy::{PolicyVerdicts, flush_container_conntrack};
 use crate::egress_state::{EgressRecord, EgressState};
 use crate::host_mappings::{
     HOSTS_MARKER, HostMappingsState, edit_container_hosts, hosts_file_lock, write_hosts_file,
@@ -450,7 +450,8 @@ async fn handle_vxlan_setup(
                         }
                     }
                 } else {
-                    egress::install_steer(vxlan_id, &br_name, gw, snat_src, cip)
+                    egress::install_steer(&rtnetlink_handle, vxlan_id, &br_name, gw, snat_src, cip)
+                        .await
                 };
                 if !local_gateway {
                     egress_state.record(
@@ -507,14 +508,9 @@ async fn handle_vxlan_setup(
             }
         }
     } else if egress_intercept {
-        egress_state.record(
-            vxlan_id,
-            EgressRecord::Gateway {
-                br_name: br_name.clone(),
-                br_net: message.br_net.clone(),
-            },
-        );
-        if !egress::install_gateway_forward(&br_name, &message.br_net) {
+        egress_state.record(vxlan_id, EgressRecord::Gateway(br_net));
+        if let Err(e) = nat::gateway(br_net, true).await {
+            eprintln!("[egress] install gateway net {vxlan_id}: {e}");
             fire_event(
                 &grpc,
                 AgentEventKind::GatewayForwardInstallFailed(AgentGatewayForwardInstallFailed {
@@ -555,34 +551,16 @@ async fn handle_vxlan_setup(
             && let Ok(overlay_ip) = host_mapping.ip.parse::<Ipv4Addr>()
         {
             let container_key = message.docker_container.as_deref().unwrap_or("");
-            let container_ip = triggers_state.peek_container_ip(container_key, dnat_port);
-            // `dnat::install` flushes conntrack on exactly this trigger key so
-            // live flows re-evaluate against the new rule. That deletes the
-            // liveness evidence rather than recording a close, so mark the key
-            // untrustworthy first — otherwise a rebuild under open connections
-            // reads as 1->0 and decrements the edge out from under them.
-            sets.suppress_trigger(container_key, dnat_port, FLUSH_SUPPRESSION);
-            // Only record prepared steering if the DNAT rule is actually live. Waking
-            // the held packet without it would release the SYN into a missing
-            // rule (→ misroute to the original dest); instead leave it Pending
-            // so the listener drops at ACTIVE_TIMEOUT.
-            if dnat::install(dnat_port, overlay_ip, container_ip) {
-                triggers_state.mark_prepared(
-                    container_key,
-                    dnat_port,
-                    vxlan_id,
-                    overlay_ip,
-                    container_ip,
-                );
-            } else {
-                // Retain partial-rule ownership for the server's rollback.
-                triggers_state.mark_prepared(
-                    container_key,
-                    dnat_port,
-                    vxlan_id,
-                    overlay_ip,
-                    container_ip,
-                );
+            if !dnat::install(
+                &triggers_state,
+                &sets,
+                container_key,
+                dnat_port,
+                vxlan_id,
+                overlay_ip,
+            )
+            .await
+            {
                 fire_event(
                     &grpc,
                     AgentEventKind::DnatInstallFailed(AgentDnatInstallFailed {
@@ -673,10 +651,13 @@ async fn handle_vxlan_teardown(
                 container_ip,
             } => {
                 local_cleanup_ok =
-                    egress::remove_steer(message.vxlan_id, &br_name, snat_src, container_ip);
+                    egress::remove_steer(message.vxlan_id, &br_name, snat_src, container_ip).await;
             }
-            EgressRecord::Gateway { br_name, br_net } => {
-                local_cleanup_ok = egress::remove_gateway_forward(&br_name, &br_net);
+            EgressRecord::Gateway(network) => {
+                if let Err(e) = nat::gateway(network, false).await {
+                    eprintln!("[egress] remove gateway net {}: {e}", message.vxlan_id);
+                    local_cleanup_ok = false;
+                }
             }
         }
     }
@@ -684,34 +665,21 @@ async fn handle_vxlan_teardown(
     // drop this peer's firewall allowance (refcounted; only removed if unused)
     firewall_peers.remove(NetId(message.vxlan_id));
 
-    // remove DNAT before tearing the tunnel down so existing flows reset
-    // cleanly. The `container_ip` matches the `-s` we used at install time.
-    // `remove_by_vxlan` also matches the egress steer's sentinel-port entry
-    // (EGRESS_TRIGGER_PORT = 0). That path installs a policy-route steer, not a
-    // DNAT — its teardown runs via EgressState below — so skip DNAT removal for
-    // it. Only real backend DNAT ports (>0) go through `dnat::remove`; otherwise
-    // we'd fire a bogus `iptables -D --dport 0` and a false removal-failed event.
+    // Port zero denotes egress steering, already removed via EgressState.
     if !message.group
         && let Some((container, port, overlay_ip, container_ip)) =
             triggers_state.remove_by_vxlan(message.vxlan_id)
         && port != crate::triggers::EGRESS_TRIGGER_PORT
+        && !dnat::remove(&sets, &container, port, overlay_ip, container_ip).await
     {
-        // Second of the two flushes per trigger-edge lifecycle. Without
-        // suppression the DESTROYs it raises report idle for an edge the server
-        // is already tearing down, and that stray decrement lands on whatever
-        // holds the refcount next. Must precede `dnat::remove`, which is what
-        // issues the flush.
-        sets.suppress_trigger(&container, port, FLUSH_SUPPRESSION);
-        if !dnat::remove(port, overlay_ip, container_ip) {
-            local_cleanup_ok = false;
-            fire_event(
-                &grpc,
-                AgentEventKind::DnatRemovalFailed(AgentDnatRemovalFailed {
-                    port: u32::from(port),
-                    overlay_ip: overlay_ip.to_string(),
-                }),
-            );
-        }
+        local_cleanup_ok = false;
+        fire_event(
+            &grpc,
+            AgentEventKind::DnatRemovalFailed(AgentDnatRemovalFailed {
+                port: u32::from(port),
+                overlay_ip: overlay_ip.to_string(),
+            }),
+        );
     }
 
     // remove host mapping if one was installed at setup

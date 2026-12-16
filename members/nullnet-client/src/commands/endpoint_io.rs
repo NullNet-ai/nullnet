@@ -1,12 +1,14 @@
 //! Acknowledged addressing, conntrack cleanup and endpoint readiness.
 use super::endpoint_namespace::EndpointNamespace;
 use super::native_netlink::{CREATE, NESTED, NativeSocket, REQUEST, attr, attrs};
+use crate::nfqueue::parse::Flow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, oneshot};
 
 pub(super) type EndpointSockets = Arc<Mutex<(EndpointIo, Option<EndpointIo>)>>;
 
@@ -149,7 +151,7 @@ impl EndpointIo {
         let result = (|| {
             Ok(Self {
                 route: NativeSocket::new(libc::NETLINK_ROUTE as _)?,
-                conntrack: NativeSocket::new(libc::NETLINK_NETFILTER as _)?,
+                conntrack: conntrack_socket()?,
             })
         })();
         if namespace.is_some()
@@ -164,23 +166,177 @@ impl EndpointIo {
         // Filtered DELETE scans the entire host table under a global mutex.
         // Dump once, then delete exact reply tuples with their conntrack IDs.
         let ips: HashSet<[u8; 4]> = ips.iter().map(Ipv4Addr::octets).collect();
-        for entry in self.conntrack.dump(257, &[2, 0, 0, 0])? {
-            if let Some(body) = flow_deletion(&entry, &ips)? {
-                match self.conntrack.request(258, REQUEST, &body) {
-                    Ok(_) => {}
-                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        Ok(())
+        clear_matching(&mut self.conntrack, |entry| flow_deletion(entry, &ips))
     }
 }
 
-fn flow_deletion(entry: &[u8], ips: &HashSet<[u8; 4]>) -> io::Result<Option<Vec<u8>>> {
-    let body = entry
+const IPV4: [u8; 4] = [libc::AF_INET as u8, 0, 0, 0];
+const CT_GET: u16 = 257;
+const CT_DELETE: u16 = 258;
+
+fn conntrack_socket() -> io::Result<NativeSocket> {
+    NativeSocket::new(libc::NETLINK_NETFILTER as _)
+}
+
+pub(super) fn flush_conntrack() -> io::Result<()> {
+    conntrack_socket()?.request(CT_DELETE, REQUEST, &[0; 4])?;
+    Ok(())
+}
+
+pub(crate) async fn dump_flows() -> io::Result<Vec<Flow>> {
+    super::native_netlink::blocking(|| {
+        let mut flows = Vec::new();
+        conntrack_socket()?.visit(CT_GET, REQUEST | 0x300, &IPV4, |entry| {
+            if let Some(flow) = crate::conntrack::parse_orig_tuple(conntrack_body(entry)?) {
+                flows.push(flow);
+            }
+            Ok(())
+        })?;
+        Ok(flows)
+    })
+    .await
+}
+
+fn conntrack_body(entry: &[u8]) -> io::Result<&[u8]> {
+    entry
         .get(4..)
-        .ok_or_else(|| io::Error::other("Truncated conntrack entry"))?;
+        .ok_or_else(|| io::Error::other("Truncated conntrack entry"))
+}
+
+fn clear_matching(
+    socket: &mut NativeSocket,
+    select: impl Fn(&[u8]) -> io::Result<Option<Vec<u8>>>,
+) -> io::Result<()> {
+    for body in matching_entries(socket, select)? {
+        delete_entry(socket, &body)?;
+    }
+    Ok(())
+}
+
+fn matching_entries<T>(
+    socket: &mut NativeSocket,
+    select: impl Fn(&[u8]) -> io::Result<Option<T>>,
+) -> io::Result<Vec<T>> {
+    let mut deletions = Vec::new();
+    socket.visit(CT_GET, REQUEST | 0x300, &IPV4, |entry| {
+        if let Some(body) = select(entry)? {
+            deletions.push(body);
+        }
+        Ok(())
+    })?;
+    Ok(deletions)
+}
+
+fn delete_entry(socket: &mut NativeSocket, body: &[u8]) -> io::Result<()> {
+    match socket.request(CT_DELETE, REQUEST, body) {
+        Ok(_) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) async fn clear_source(source: Ipv4Addr) -> io::Result<()> {
+    super::native_netlink::blocking(move || {
+        clear_matching(&mut conntrack_socket()?, |entry| {
+            let body = conntrack_body(entry)?;
+            if crate::conntrack::original_source(body) != Some(source) {
+                return Ok(None);
+            }
+            deletion(entry, &attrs(body)?).map(Some)
+        })
+    })
+    .await
+}
+
+type Trigger = (Ipv4Addr, u16);
+type Flush = (Trigger, oneshot::Sender<Result<(), String>>);
+
+pub(super) async fn clear_trigger(source: Ipv4Addr, port: u16) -> Result<(), String> {
+    const LIMIT: usize = 256;
+    static QUEUE: Mutex<Option<mpsc::Sender<Flush>>> = Mutex::new(None);
+    let queue = super::worker_sender(&QUEUE, || {
+        let (tx, mut rx) = mpsc::channel::<Flush>(LIMIT);
+        tokio::spawn(async move {
+            let mut batch = Vec::new();
+            let mut socket = None;
+            // Only share a dump across NAT updates acknowledged before that dump starts.
+            while rx.recv_many(&mut batch, LIMIT).await != 0 {
+                let keys = batch.iter().map(|(key, _)| *key).collect();
+                let previous = socket.take();
+                let result = super::native_netlink::blocking(move || {
+                    let mut conntrack = match previous {
+                        Some(s) => s,
+                        None => conntrack_socket()?,
+                    };
+                    let entries =
+                        matching_entries(&mut conntrack, |entry| trigger_deletion(entry, &keys))?;
+                    let failures =
+                        delete_triggers(entries, |body| delete_entry(&mut conntrack, body))?;
+                    Ok((conntrack, failures))
+                })
+                .await
+                .map(|(s, failures)| {
+                    socket = Some(s);
+                    failures
+                })
+                .map_err(|e| e.to_string());
+                for (key, reply) in batch.drain(..) {
+                    let status = match &result {
+                        Ok(failures) => failures.get(&key).map_or(Ok(()), |e| Err(e.clone())),
+                        Err(e) => Err(e.clone()),
+                    };
+                    let _ = reply.send(status);
+                }
+            }
+        });
+        tx
+    });
+    let (reply, result) = oneshot::channel();
+    queue
+        .send(((source, port), reply))
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())?
+}
+
+fn trigger_deletion(
+    entry: &[u8],
+    keys: &HashSet<Trigger>,
+) -> io::Result<Option<(Trigger, Vec<u8>)>> {
+    let body = conntrack_body(entry)?;
+    let Some(flow) = crate::conntrack::parse_orig_tuple(body) else {
+        return Ok(None);
+    };
+    let key = (flow.src_ip, flow.dst_port);
+    if keys.contains(&key) || keys.contains(&(Ipv4Addr::UNSPECIFIED, flow.dst_port)) {
+        return Ok(Some((key, deletion(entry, &attrs(body)?)?)));
+    }
+    Ok(None)
+}
+
+fn delete_triggers(
+    entries: Vec<(Trigger, Vec<u8>)>,
+    mut delete: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<HashMap<Trigger, String>> {
+    let mut failures = HashMap::new();
+    for ((source, port), body) in entries {
+        if let Err(e) = delete(&body) {
+            // A socket timeout applies to the whole batch. Never wait once per flow.
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) {
+                return Err(e);
+            }
+            failures.insert((source, port), e.to_string());
+            failures.insert((Ipv4Addr::UNSPECIFIED, port), e.to_string());
+        }
+    }
+    Ok(failures)
+}
+
+fn flow_deletion(entry: &[u8], ips: &HashSet<[u8; 4]>) -> io::Result<Option<Vec<u8>>> {
+    let body = conntrack_body(entry)?;
     if entry[0] != 2 {
         return Ok(None);
     }
@@ -198,6 +354,10 @@ fn flow_deletion(entry: &[u8], ips: &HashSet<[u8; 4]>) -> io::Result<Option<Vec<
     if !matches {
         return Ok(None);
     }
+    deletion(entry, &fields).map(Some)
+}
+
+fn deletion(entry: &[u8], fields: &[(u16, &[u8])]) -> io::Result<Vec<u8>> {
     let field = |kind| {
         fields
             .iter()
@@ -211,7 +371,7 @@ fn flow_deletion(entry: &[u8], ips: &HashSet<[u8; 4]>) -> io::Result<Option<Vec<
     if let Some((_, zone)) = fields.iter().find(|(kind, _)| *kind == 18) {
         deletion.extend(attr(18, zone));
     }
-    Ok(Some(deletion))
+    Ok(deletion)
 }
 
 pub(super) fn info(index: u32, up: bool) -> Vec<u8> {
@@ -274,6 +434,69 @@ pub(super) fn synchronize(route: &mut NativeSocket, name: &str, index: u32) -> i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires root, conntrack and an isolated root network namespace"]
+    async fn concurrent_triggers_preserve_unmatched_source_port_pairs() {
+        let a = "192.0.2.41";
+        let b = "192.0.2.42";
+        for source in [a, b] {
+            for port in ["40501", "40502"] {
+                assert!(
+                    tokio::process::Command::new("conntrack")
+                        .args([
+                            "-I",
+                            "-p",
+                            "udp",
+                            "-s",
+                            source,
+                            "-d",
+                            "192.0.2.43",
+                            "--sport",
+                            "40500",
+                            "--dport",
+                            port,
+                            "--timeout",
+                            "300",
+                        ])
+                        .status()
+                        .await
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
+        let (first, second) = tokio::join!(
+            clear_trigger(a.parse().unwrap(), 40501),
+            clear_trigger(b.parse().unwrap(), 40502),
+        );
+        first.unwrap();
+        second.unwrap();
+        let flows = dump_flows().await.unwrap();
+        for (ip, port, expected) in [
+            (a, 40501, false),
+            (a, 40502, true),
+            (b, 40501, true),
+            (b, 40502, false),
+        ] {
+            assert_eq!(
+                flows
+                    .iter()
+                    .any(|f| f.src_ip == ip.parse::<Ipv4Addr>().unwrap() && f.dst_port == port),
+                expected
+            );
+        }
+        for port in [40501, 40502] {
+            clear_trigger(Ipv4Addr::UNSPECIFIED, port).await.unwrap();
+        }
+        assert!(
+            !dump_flows()
+                .await
+                .unwrap()
+                .iter()
+                .any(|f| matches!(f.dst_port, 40501 | 40502))
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires root, conntrack and an isolated root network namespace"]
@@ -371,6 +594,75 @@ mod tests {
         super::super::endpoint_namespace::remove(name)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn one_failed_delete_does_not_skip_other_triggers() {
+        let a = Ipv4Addr::new(192, 0, 2, 1);
+        let b = Ipv4Addr::new(192, 0, 2, 2);
+        let mut attempted = Vec::new();
+        let failures = delete_triggers(
+            vec![((a, 80), vec![1]), ((b, 80), vec![2]), ((a, 81), vec![3])],
+            |body| {
+                attempted.push(body[0]);
+                if body[0] == 1 {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(attempted, [1, 2, 3]);
+        assert_eq!(failures.len(), 2);
+        assert!(failures.contains_key(&(a, 80)));
+        assert!(failures.contains_key(&(Ipv4Addr::UNSPECIFIED, 80)));
+    }
+
+    #[test]
+    fn socket_timeout_stops_the_batch() {
+        let key = (Ipv4Addr::LOCALHOST, 80);
+        let mut calls = 0;
+        let err = delete_triggers(vec![(key, vec![]), (key, vec![])], |_| {
+            calls += 1;
+            Err(io::ErrorKind::WouldBlock.into())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn trigger_cleanup_matches_original_source_protocol_and_destination_port() {
+        let owner = Ipv4Addr::new(172, 17, 0, 4);
+        let other = Ipv4Addr::new(172, 17, 0, 5);
+        let tuple = |source: Ipv4Addr, protocol, port: u16| {
+            let ip = [attr(1, &source.octets()), attr(2, &other.octets())].concat();
+            let proto = [
+                attr(1, &[protocol]),
+                attr(2, &1234u16.to_be_bytes()),
+                attr(3, &port.to_be_bytes()),
+            ]
+            .concat();
+            [attr(1 | NESTED, &ip), attr(2 | NESTED, &proto)].concat()
+        };
+        for protocol in [6, 17, 1] {
+            let entry = [
+                IPV4.to_vec(),
+                attr(1 | NESTED, &tuple(owner, protocol, 8932)),
+                attr(2 | NESTED, &tuple(other, protocol, 80)),
+                attr(12, &123u32.to_be_bytes()),
+            ]
+            .concat();
+            let matches = |ip, port| {
+                let keys = HashSet::from([(ip, port), (owner, 80), (other, 8932)]);
+                trigger_deletion(&entry, &keys).unwrap().is_some()
+            };
+            assert_eq!(matches(owner, 8932), protocol != 1);
+            assert_eq!(matches(Ipv4Addr::UNSPECIFIED, 8932), protocol != 1);
+            assert!(!matches(other, 8932));
+            assert!(!matches(owner, 80));
+            assert_eq!(crate::conntrack::original_source(&entry[4..]), Some(owner));
+        }
     }
 
     #[test]

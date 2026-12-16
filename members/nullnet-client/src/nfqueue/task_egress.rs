@@ -1,7 +1,9 @@
 //! Hold a gateway-local task's first packet before its output route is final.
 use super::egress_listener::{EgressCtx, task_verdict};
 use super::{BridgeIpCache, parse::ipv4_flow};
-use crate::commands::{egress::INTERNAL_RANGES, endpoint_namespace::EndpointNamespace};
+use crate::commands::{
+    egress::INTERNAL_RANGES, egress_routes, endpoint_namespace::EndpointNamespace,
+};
 use nfq::{Message, Queue, Verdict};
 use std::{
     collections::{HashMap, HashSet},
@@ -18,16 +20,25 @@ use tokio::{
 const MARK: u32 = 0x4e6e0001;
 const CONNECTION_BIT: &str = "0x40000000";
 const QUEUE: u16 = 240;
-const TABLE: &str = "51441";
 const CHAIN: &str = "NN_TASK_EGRESS";
 
+fn in_namespace(ns: &EndpointNamespace, program: &str) -> io::Result<Command> {
+    let file = ns.file.try_clone()?;
+    let mut command = Command::new(program);
+    // Only the child changes namespace. Keep the pre-exec hook allocation-free.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(command)
+}
+
 async fn command(ns: &EndpointNamespace, args: &[&str]) -> io::Result<std::process::Output> {
-    let path = format!(
-        "--net=/proc/{}/fd/{}",
-        std::process::id(),
-        ns.file.as_raw_fd()
-    );
-    Command::new("nsenter").arg(path).args(args).output().await
+    in_namespace(ns, args[0])?.args(&args[1..]).output().await
 }
 
 async fn checked(ns: &EndpointNamespace, args: &[&str]) -> io::Result<()> {
@@ -141,13 +152,8 @@ async fn hooks(ns: &EndpointNamespace, admission: Option<&Admission>) -> io::Res
             rules.push_str(&format!("-A {CHAIN} -p {protocol} -j DROP\n"));
         }
         rules.push_str("COMMIT\n");
-        let path = format!(
-            "--net=/proc/{}/fd/{}",
-            std::process::id(),
-            ns.file.as_raw_fd()
-        );
-        let mut child = Command::new("nsenter")
-            .args([&path, "iptables-restore", "--wait", "--noflush"])
+        let mut child = in_namespace(ns, "iptables-restore")?
+            .args(["--wait", "--noflush"])
             .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()?;
@@ -164,32 +170,8 @@ async fn hooks(ns: &EndpointNamespace, admission: Option<&Admission>) -> io::Res
                 String::from_utf8_lossy(&out.stderr).into_owned(),
             ));
         }
-        checked(
-            ns,
-            &[
-                "ip",
-                "route",
-                "replace",
-                "unreachable",
-                "default",
-                "metric",
-                "32767",
-                "table",
-                TABLE,
-                "proto",
-                "242",
-            ],
-        )
-        .await?;
     }
-    let mut rule = vec![
-        "ip", "rule", "show", "pref", "1000", "fwmark", &mark, "table", TABLE, "protocol", "242",
-    ];
-    let installed = !command(ns, &rule).await?.stdout.is_empty();
-    if add != installed {
-        rule[2] = if add { "add" } else { "del" };
-        checked(ns, &rule).await?;
-    }
+    egress_routes::task_rule(&ns.handle, MARK, add).await?;
     if add {
         jump(ns, "mangle", "POSTROUTING", &admitted, true).await?;
         jump(ns, "nat", "POSTROUTING", &nat, true).await?;
@@ -200,23 +182,13 @@ async fn hooks(ns: &EndpointNamespace, admission: Option<&Admission>) -> io::Res
         jump(ns, "nat", "POSTROUTING", &nat, false).await?;
         checked(ns, &["iptables", "-w", "-t", "mangle", "-F", CHAIN]).await?;
         checked(ns, &["iptables", "-w", "-t", "mangle", "-X", CHAIN]).await?;
-        checked(
-            ns,
-            &["ip", "route", "flush", "table", TABLE, "proto", "242"],
-        )
-        .await
+        egress_routes::clear_task(&ns.handle, false).await
     }
 }
 
 async fn block_namespace(ns: &EndpointNamespace) -> io::Result<()> {
     hooks(ns, Some(&Admission::Ambiguous)).await?;
-    checked(
-        ns,
-        &[
-            "ip", "route", "flush", "table", TABLE, "type", "unicast", "proto", "242",
-        ],
-    )
-    .await
+    egress_routes::clear_task(&ns.handle, true).await
 }
 
 #[derive(Clone, Default)]
@@ -242,30 +214,8 @@ impl TaskRoutes {
                 "Task egress interception is not ready for this container",
             ));
         }
-        route(ns, dev, gateway).await
+        egress_routes::task_route(&ns.handle, dev, gateway).await
     }
-}
-
-async fn route(ns: &EndpointNamespace, dev: &str, gateway: std::net::Ipv4Addr) -> io::Result<()> {
-    checked(
-        ns,
-        &[
-            "ip",
-            "route",
-            "replace",
-            "default",
-            "via",
-            &gateway.to_string(),
-            "dev",
-            dev,
-            "onlink",
-            "table",
-            TABLE,
-            "proto",
-            "242",
-        ],
-    )
-    .await
 }
 
 struct Task {
@@ -649,9 +599,12 @@ for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
         )]);
         let gw = "192.0.2.1".parse().unwrap();
         // The kernel accepts an unselected table and permits only one queue binding.
-        route(&ns, "test0", gw).await.unwrap();
+        egress_routes::task_route(&ns.handle, "test0", gw)
+            .await
+            .unwrap();
+        let table = egress_routes::TASK_TABLE.to_string();
         assert!(
-            command(&ns, &["ip", "rule", "show", "table", TABLE])
+            command(&ns, &["ip", "rule", "show", "table", &table])
                 .await
                 .unwrap()
                 .stdout

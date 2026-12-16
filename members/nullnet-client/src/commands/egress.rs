@@ -17,6 +17,8 @@
 //! ESTABLISHED packets without depending on the shared `mangle PREROUTING`
 //! ESTABLISHED-accept rule ordering that the NFQUEUE plumbing installs.
 
+use super::{RtNetLinkHandle, egress_routes, nat, privileged, privileged_quiet};
+use ipnetwork::Ipv4Network;
 use std::net::Ipv4Addr;
 use std::process::Command;
 
@@ -47,39 +49,15 @@ pub(crate) const INTERNAL_RANGES: [&str; 9] = [
 /// userspace reconcile backstop and the kernel cannot disagree about what
 /// counts as egress.
 pub(crate) fn is_internal_dst(ip: Ipv4Addr) -> bool {
-    INTERNAL_RANGES.iter().any(|cidr| cidr_contains(cidr, ip))
+    internal_networks().any(|net| net.contains(ip))
 }
 
-/// Panics only on a malformed [`INTERNAL_RANGES`] entry, which is a compile-time
-/// constant in this file.
-fn cidr_contains(cidr: &str, ip: Ipv4Addr) -> bool {
-    let (base, bits) = cidr
-        .split_once('/')
-        .expect("INTERNAL_RANGES entry is a CIDR");
-    let base: Ipv4Addr = base.parse().expect("INTERNAL_RANGES base is IPv4");
-    let bits: u32 = bits.parse().expect("INTERNAL_RANGES prefix is a number");
-    let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
-    (u32::from(ip) & mask) == (u32::from(base) & mask)
-}
-
-fn privileged(args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
-    // For iptables, inject `-w` (wait for the xtables lock) right after the
-    // binary so concurrent per-edge VxlanSetup tasks don't fail on lock
-    // contention. Other commands (ip, sysctl) are passed through unchanged.
-    if args.first() == Some(&"iptables") {
-        let mut v: Vec<&str> = Vec::with_capacity(args.len() + 1);
-        v.push("iptables");
-        v.push("-w");
-        v.extend_from_slice(&args[1..]);
-        let mut command = Command::new(v[0]);
-        #[cfg(not(debug_assertions))]
-        command.stdout(std::process::Stdio::null());
-        return command.args(&v[1..]).status();
-    }
-    let mut command = Command::new(args[0]);
-    #[cfg(not(debug_assertions))]
-    command.stdout(std::process::Stdio::null());
-    command.args(&args[1..]).status()
+pub(super) fn internal_networks() -> impl Iterator<Item = Ipv4Network> {
+    static NETWORKS: std::sync::LazyLock<[Ipv4Network; INTERNAL_RANGES.len()]> =
+        std::sync::LazyLock::new(|| {
+            INTERNAL_RANGES.map(|range| range.parse().expect("invalid internal IPv4 range"))
+        });
+    NETWORKS.iter().copied()
 }
 
 /// Run a rule that must apply; log on failure. Returns success.
@@ -148,10 +126,10 @@ pub(crate) fn init() {
             QUEUE_NUM,
             "--queue-bypass",
         ];
-        let mut del = vec!["iptables", "-D", "PREROUTING"];
+        let mut del = vec!["iptables", "-w", "-D", "PREROUTING"];
         del.extend_from_slice(&rule);
         let _ = privileged_quiet(&del);
-        let mut add = vec!["iptables", "-A", "PREROUTING"];
+        let mut add = vec!["iptables", "-w", "-A", "PREROUTING"];
         add.extend_from_slice(&rule);
         privileged_ok(
             &format!("iptables -A PREROUTING egress NFQUEUE {proto}"),
@@ -159,177 +137,70 @@ pub(crate) fn init() {
         );
     }
 
-    // Gateway-side forwarding: enable IPv4 forwarding so decapsulated packets
-    // can be routed from the overlay bridge out the real NIC. Harmless on
-    // non-gateway nodes. Per-edge MASQUERADE is added on demand (see
-    // `install_gateway_forward`).
-    privileged_ok(
-        "sysctl ip_forward",
-        &["sysctl", "-w", "net.ipv4.ip_forward=1"],
-    );
-}
-
-/// Table numbers start here, clear of the reserved 0/253-255 and of anything
-/// an operator is realistically using by hand.
-const TABLE_OFFSET: u32 = 10_000;
-
-/// Lowest id the server's NET ID pool hands out. Below it, a `lookup <N>` in
-/// `ip rule` isn't one of ours.
-const MIN_NET_ID: u32 = 101;
-
-/// Tables identify edges; source selectors let every edge share priorities.
-const STEER_PRIO_BASE: u32 = 1_000;
-const STEER_PROTOCOL: &str = "242";
-
-fn table_for(net_id: u32) -> u32 {
-    TABLE_OFFSET + net_id
+    // The host forwards gateway traffic for the active overlay subnets.
+    if let Err(e) = std::fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n") {
+        eprintln!("[egress] enable IPv4 forwarding: {e}");
+    }
 }
 
 /// Initiator side: steer `container_ip`'s external traffic into the overlay
 /// toward `proxy_gw` over `br_dev`, SNAT'd to `snat_src`. Idempotent-ish:
 /// removes any prior edge with this net id first.
-pub(crate) fn install_steer(
+pub(crate) async fn install_steer(
+    netlink: &RtNetLinkHandle,
     net_id: u32,
     br_dev: &str,
     proxy_gw: Ipv4Addr,
     snat_src: Ipv4Addr,
     container_ip: Ipv4Addr,
 ) -> bool {
-    if !remove_steer(net_id, br_dev, snat_src, container_ip) {
+    if !remove_snat(net_id, br_dev, snat_src, container_ip).await {
         return false;
     }
 
-    let table = table_for(net_id).to_string();
-    let base = STEER_PRIO_BASE;
-    let cip = container_ip.to_string();
-    let mut ok = true;
-
-    // Internal destinations from this container bypass to the main table so
-    // service-to-service and control-plane routing is unchanged.
-    for (i, range) in INTERNAL_RANGES.iter().enumerate() {
-        let prio = (base + i as u32).to_string();
-        ok &= privileged_ok(
-            "ip rule add internal bypass",
-            &[
-                "ip",
-                "rule",
-                "add",
-                "from",
-                &cip,
-                "to",
-                range,
-                "lookup",
-                "main",
-                "priority",
-                &prio,
-                "protocol",
-                STEER_PROTOCOL,
-            ],
-        );
+    if let Err(e) =
+        egress_routes::install(&netlink.handle, net_id, container_ip, br_dev, proxy_gw).await
+    {
+        eprintln!("[egress] steer net {net_id}: {e}");
+        remove_steer(net_id, br_dev, snat_src, container_ip).await;
+        return false;
     }
-    // Catch-all: everything else from this container → the egress table.
-    let catch_all = (base + 15).to_string();
-    ok &= privileged_ok(
-        "ip rule add egress catch-all",
-        &[
-            "ip",
-            "rule",
-            "add",
-            "from",
-            &cip,
-            "lookup",
-            &table,
-            "priority",
-            &catch_all,
-            "protocol",
-            STEER_PROTOCOL,
-        ],
-    );
-    // The egress table's only route: default via the proxy overlay IP.
-    ok &= privileged_ok(
-        "ip route add egress default",
-        &[
-            "ip",
-            "route",
-            "replace",
-            "default",
-            "via",
-            &proxy_gw.to_string(),
-            "dev",
-            br_dev,
-            "table",
-            &table,
-        ],
-    );
-    // SNAT the container's traffic leaving the overlay bridge to the overlay
-    // source, so the proxy routes replies back through the tunnel.
-    ok &= privileged_ok(
-        "iptables SNAT egress",
-        &[
-            "iptables",
-            "-t",
-            "nat",
-            "-A",
-            "POSTROUTING",
-            "-s",
-            &cip,
-            "-o",
-            br_dev,
-            "-j",
-            "SNAT",
-            "--to-source",
-            &snat_src.to_string(),
-        ],
-    );
-    if !ok {
-        // Roll back partial installation now; recorded state also lets the
-        // eventual teardown retry any cleanup that fails here.
-        eprintln!("[egress] steer net {net_id} partial install; rolling back");
-        remove_steer(net_id, br_dev, snat_src, container_ip);
+    if let Err(e) = nat::snat(container_ip, br_dev, snat_src, true).await {
+        eprintln!("[egress] SNAT net {net_id}: {e}; rolling back");
+        remove_steer(net_id, br_dev, snat_src, container_ip).await;
+        return false;
     }
-    ok
+    true
 }
 
 /// Reverse steering, accepting already-absent rules but reporting cleanup failures.
-pub(crate) fn remove_steer(
+pub(crate) async fn remove_steer(
     net_id: u32,
     br_dev: &str,
     snat_src: Ipv4Addr,
     container_ip: Ipv4Addr,
 ) -> bool {
-    let table = table_for(net_id).to_string();
-    let cip = container_ip.to_string();
-    let Some(rules) = privileged_output(&["ip", "-N", "rule", "show"]) else {
-        return false;
+    let routes_removed = match egress_routes::remove(Some((net_id, container_ip))).await {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("[egress] remove steer net {net_id}: {e}");
+            false
+        }
     };
-    let mut ok = true;
-    for rule in owned_steer_rules(&rules, Some((net_id, container_ip))) {
-        let args: Vec<&str> = rule.iter().map(String::as_str).collect();
-        ok &= privileged_ok("remove egress rule", &args);
+    remove_snat(net_id, br_dev, snat_src, container_ip).await && routes_removed
+}
+
+async fn remove_snat(
+    net_id: u32,
+    br_dev: &str,
+    snat_src: Ipv4Addr,
+    container_ip: Ipv4Addr,
+) -> bool {
+    if let Err(e) = nat::snat(container_ip, br_dev, snat_src, false).await {
+        eprintln!("[egress] remove SNAT net {net_id}: {e}");
+        return false;
     }
-    ok &= Command::new("ip")
-        .args(["route", "flush", "table", &table])
-        .output()
-        .is_ok_and(|out| {
-            out.status.success()
-                || String::from_utf8_lossy(&out.stderr).contains("FIB table does not exist")
-        });
-    ok &= remove_iptables_rule(&[
-        "iptables",
-        "-t",
-        "nat",
-        "-D",
-        "POSTROUTING",
-        "-s",
-        &cip,
-        "-o",
-        br_dev,
-        "-j",
-        "SNAT",
-        "--to-source",
-        &snat_src.to_string(),
-    ]);
-    ok
+    true
 }
 
 /// Drop policy-routing state left behind by a previous run.
@@ -338,28 +209,22 @@ pub(crate) fn remove_steer(
 /// killed never got one, and the `EgressState` that maps a net id to its
 /// bridge/container dies with the process — so the usual reconstruction isn't
 /// available. `install_steer` self-heals a net id that happens to be reused,
-/// but one that isn't keeps its 16 rules and route table indefinitely.
+/// but one that isn't keeps its rules and route table indefinitely.
 ///
 /// Discovery is by shape, so unrelated policy routing is untouched: rule bands
 /// come from the tables named in `ip rule`, and SNAT rules from the overlay
 /// bridges they leave by.
-pub(crate) fn purge_stale_steers() {
+pub(crate) async fn purge_stale_steers() {
     remove_local_forwards(None);
-    let rules = privileged_output(&["ip", "-N", "rule", "show"]).unwrap_or_default();
-    let ids = parse_steer_net_ids(&rules);
-    for rule in owned_steer_rules(&rules, None) {
-        let args: Vec<&str> = rule.iter().map(String::as_str).collect();
-        let _ = privileged_quiet(&args);
-    }
-    for net_id in &ids {
-        let table = table_for(*net_id).to_string();
-        let _ = privileged(&["ip", "route", "flush", "table", &table]);
-    }
-    let tables = ids.len();
+    let tables = egress_routes::remove(None).await.unwrap_or_else(|e| {
+        eprintln!("[egress] purge stale steering: {e}");
+        0
+    });
 
+    // Migrate stale iptables SNAT rules left by pre-nftables clients.
     let mut snats = 0usize;
     for spec in stale_overlay_snat_rules() {
-        let mut args: Vec<&str> = vec!["iptables", "-t", "nat"];
+        let mut args: Vec<&str> = vec!["iptables", "-w", "-t", "nat"];
         args.extend(spec.iter().map(String::as_str));
         if privileged(&args).map(|s| s.success()).unwrap_or(false) {
             snats += 1;
@@ -369,119 +234,6 @@ pub(crate) fn purge_stale_steers() {
     if tables != 0 || snats != 0 {
         eprintln!("[egress] purge: dropped {tables} stale steer table(s), {snats} SNAT rule(s)");
     }
-}
-
-struct SteerRule<'a> {
-    priority: u32,
-    source: Ipv4Addr,
-    destination: Option<&'a str>,
-    table: &'a str,
-    protocol: Option<&'a str>,
-}
-
-fn parse_steer_rules(out: &str) -> Vec<SteerRule<'_>> {
-    out.lines()
-        .filter_map(|line| {
-            let (priority, rest) = line.split_once(':')?;
-            let words: Vec<_> = rest.split_whitespace().collect();
-            let field = |key| words.windows(2).find(|w| w[0] == key).map(|w| w[1]);
-            let source = field("from")?;
-            let source = source.strip_suffix("/32").unwrap_or(source).parse().ok()?;
-            Some(SteerRule {
-                priority: priority.trim().parse().ok()?,
-                source,
-                destination: field("to"),
-                table: match field("lookup")? {
-                    "254" => "main",
-                    table => table,
-                },
-                protocol: field("proto"),
-            })
-        })
-        .collect()
-}
-
-fn steer_id(rule: &SteerRule<'_>) -> Option<u32> {
-    let id = rule.table.parse::<u32>().ok()?.checked_sub(TABLE_OFFSET)?;
-    if !(MIN_NET_ID..=2_097_151).contains(&id) || rule.destination.is_some() {
-        return None;
-    }
-    let current = rule.protocol == Some(STEER_PROTOCOL) && rule.priority == STEER_PRIO_BASE + 15;
-    let legacy =
-        rule.protocol.is_none() && rule.priority == 1_000 + id * 16 + 15 && rule.priority < 32_766;
-    (current || legacy).then_some(id)
-}
-
-fn parse_steer_net_ids(out: &str) -> Vec<u32> {
-    let mut ids: Vec<_> = parse_steer_rules(out).iter().filter_map(steer_id).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
-}
-
-fn owned_steer_rules(out: &str, edge: Option<(u32, Ipv4Addr)>) -> Vec<Vec<String>> {
-    let rules = parse_steer_rules(out);
-    let legacy: Vec<_> = rules
-        .iter()
-        .filter_map(|r| {
-            (r.protocol.is_none())
-                .then(|| steer_id(r).map(|id| (id, r.source)))
-                .flatten()
-        })
-        .collect();
-    rules
-        .iter()
-        .filter(|rule| {
-            if edge.is_some_and(|(_, source)| source != rule.source) {
-                return false;
-            }
-            let bypass = rule.table == "main"
-                && rule
-                    .destination
-                    .is_some_and(|d| INTERNAL_RANGES.contains(&d));
-            if rule.protocol == Some(STEER_PROTOCOL) {
-                if bypass {
-                    return INTERNAL_RANGES
-                        .iter()
-                        .position(|d| Some(*d) == rule.destination)
-                        .is_some_and(|i| rule.priority == STEER_PRIO_BASE + i as u32);
-                }
-                return steer_id(rule)
-                    .is_some_and(|id| edge.is_none_or(|(expected, _)| id == expected));
-            }
-            legacy.iter().any(|(id, source)| {
-                if *source != rule.source || edge.is_some_and(|(expected, _)| *id != expected) {
-                    return false;
-                }
-                if bypass {
-                    return INTERNAL_RANGES
-                        .iter()
-                        .position(|d| Some(*d) == rule.destination)
-                        .is_some_and(|i| rule.priority == 1_000 + id * 16 + i as u32);
-                }
-                steer_id(rule) == Some(*id)
-            })
-        })
-        .map(|rule| {
-            let mut args = vec![
-                "ip".into(),
-                "rule".into(),
-                "del".into(),
-                "priority".into(),
-                rule.priority.to_string(),
-                "from".into(),
-                rule.source.to_string(),
-            ];
-            if let Some(destination) = rule.destination {
-                args.extend(["to".into(), destination.into()]);
-            }
-            args.extend(["lookup".into(), rule.table.into()]);
-            if let Some(protocol) = rule.protocol {
-                args.extend(["protocol".into(), protocol.into()]);
-            }
-            args
-        })
-        .collect()
 }
 
 /// `-D`-ready specs for SNAT rules that send a source into one of our overlay
@@ -518,30 +270,7 @@ fn privileged_output(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Privileged command with stderr captured rather than inherited, for calls whose failure
-/// is the expected steady state (deleting a rule that isn't there).
-fn privileged_quiet(args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
-    let mut command = Command::new(args[0]);
-    if args.first() == Some(&"iptables") {
-        command.arg("-w");
-    }
-    command.args(&args[1..]).output().map(|o| o.status)
-}
-
-/// Gateway side: forward decapsulated external-bound packets arriving on
-/// `br_dev` (overlay subnet `br_net`) through the route selected by the host,
-/// SNAT'd to that route's address (MASQUERADE). netfilter conntrack de-SNATs
-/// the replies back over the tunnel. Replaces the old TPROXY path.
-pub(crate) fn install_gateway_forward(br_dev: &str, br_net: &str) -> bool {
-    if !remove_gateway_forward(br_dev, br_net) {
-        return false;
-    }
-    // Install the bridge rules first so recovery can identify the subnet-only NAT rule.
-    let mut rules = forward_rules(Some(br_dev), br_net);
-    rules.rotate_left(1);
-    apply_forward_rules(&rules, "-A")
-}
-
+// Recognize per-edge iptables rules from pre-nftables gateways during upgrades.
 fn gateway_bridge<'a>(parts: &[&'a str]) -> Option<&'a str> {
     let bridge = match parts {
         ["-A", "FORWARD", "-i", br, "-j", "ACCEPT"]
@@ -618,14 +347,6 @@ pub(crate) fn purge_gateway_forwards() -> Result<(), &'static str> {
         .ok_or("could not remove routed gateway forwarding rules")
 }
 
-pub(crate) fn remove_gateway_forward(br_dev: &str, br_net: &str) -> bool {
-    let Ok(network) = br_net.parse::<ipnetwork::Ipv4Network>() else {
-        return false;
-    };
-    let subnet = format!("{}/{}", network.network(), network.prefix());
-    remove_gateway_rules(|br| br == br_dev, |net| net == subnet)
-}
-
 fn remove_gateway_rules(bridge: impl Fn(&str) -> bool, subnet: impl Fn(&str) -> bool) -> bool {
     remove_forward_rules(|output| {
         output
@@ -638,65 +359,6 @@ fn remove_gateway_rules(bridge: impl Fn(&str) -> bool, subnet: impl Fn(&str) -> 
             })
             .collect()
     })
-}
-
-type ForwardRules = Vec<(&'static str, Vec<String>)>;
-
-fn forward_rules(device: Option<&str>, source: &str) -> ForwardRules {
-    let (out_flag, out_value, back_flag, back_value) = match device {
-        Some(dev) => ("-i", dev, "-o", dev),
-        None => ("-s", source, "-d", source),
-    };
-    let mut nat = vec!["POSTROUTING", "-s", source];
-    let mut out = vec!["FORWARD", out_flag, out_value];
-    let mut back = vec!["FORWARD"];
-    back.extend([back_flag, back_value]);
-    if device.is_none() {
-        nat.extend(["-m", "set", "!", "--match-set", INTERNAL_SET, "dst"]);
-        out.extend(["-m", "set", "!", "--match-set", INTERNAL_SET, "dst"]);
-        back.extend(["-m", "set", "!", "--match-set", INTERNAL_SET, "src"]);
-    }
-    nat.extend(["-j", "MASQUERADE"]);
-    out.extend(["-j", "ACCEPT"]);
-    back.extend([
-        "-m",
-        "conntrack",
-        "--ctstate",
-        "ESTABLISHED,RELATED",
-        "-j",
-        "ACCEPT",
-    ]);
-    [("nat", nat), ("filter", out), ("filter", back)]
-        .into_iter()
-        .map(|(table, args)| (table, args.into_iter().map(String::from).collect()))
-        .collect()
-}
-
-fn apply_forward_rules(rules: &ForwardRules, operation: &str) -> bool {
-    let mut ok = true;
-    for (table, rule) in rules {
-        let mut args = vec!["iptables", "-t", table, operation];
-        args.extend(rule.iter().map(String::as_str));
-        ok = if operation == "-D" {
-            remove_iptables_rule(&args)
-        } else {
-            privileged_ok("gateway forwarding rule", &args)
-        };
-        if !ok {
-            break;
-        }
-    }
-    ok
-}
-
-// A failed delete is benign only if a successful check confirms absence.
-fn remove_iptables_rule(args: &[&str]) -> bool {
-    if privileged(args).is_ok_and(|status| status.success()) {
-        return true;
-    }
-    let mut check = args.to_vec();
-    check[3] = "-C";
-    privileged(&check).is_ok_and(|status| status.code() == Some(1))
 }
 
 const LOCAL_FORWARD_COMMENT: &str = "nullnet-local-egress-";
@@ -714,7 +376,7 @@ fn remove_forward_rules(select: impl Fn(&str) -> Vec<Vec<String>>) -> bool {
             return false;
         };
         for rule in select(&output) {
-            let mut args = vec!["iptables", "-t", table, "-D"];
+            let mut args = vec!["iptables", "-w", "-t", table, "-D"];
             args.extend(rule.iter().map(String::as_str));
             ok &= privileged_ok("gateway cleanup", &args);
         }
@@ -748,9 +410,7 @@ fn parse_local_forward_rules(output: &str, net_id: Option<u32>) -> Vec<Vec<Strin
 
 #[cfg(test)]
 mod purge_tests {
-    use super::{
-        forward_rules, parse_local_forward_rules, parse_overlay_snat_rules, parse_steer_net_ids,
-    };
+    use super::{parse_local_forward_rules, parse_overlay_snat_rules};
 
     #[test]
     fn gateway_recovery_matches_only_routed_gateway_rules() {
@@ -789,42 +449,6 @@ mod purge_tests {
     }
 
     #[test]
-    fn cross_host_forwarding_follows_the_host_route() {
-        let rules = forward_rules(Some("br_101_s"), "10.0.3.40/29");
-        let actual: Vec<_> = rules
-            .iter()
-            .map(|(table, args)| (*table, args.join(" ")))
-            .collect();
-        assert_eq!(
-            actual,
-            vec![
-                ("nat", "POSTROUTING -s 10.0.3.40/29 -j MASQUERADE".into()),
-                ("filter", "FORWARD -i br_101_s -j ACCEPT".into()),
-                (
-                    "filter",
-                    "FORWARD -o br_101_s -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
-                        .into()
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn local_forwarding_excludes_internal_traffic_and_unsolicited_replies() {
-        let rules = forward_rules(None, "172.30.0.2");
-        for (_, rule) in &rules[..2] {
-            let text = rule.join(" ");
-            assert!(text.contains("-s 172.30.0.2"));
-            assert!(text.contains("! --match-set nullnet_internal_dsts dst"));
-            assert!(!text.contains("-o "));
-        }
-        let back = rules[2].1.join(" ");
-        assert!(back.contains("-d 172.30.0.2"));
-        assert!(back.contains("! --match-set nullnet_internal_dsts src"));
-        assert!(back.contains("--ctstate ESTABLISHED,RELATED"));
-    }
-
-    #[test]
     fn local_cleanup_is_scoped_to_tagged_edge_and_preserves_other_rules() {
         let output = "-P FORWARD DROP\n\
 -A FORWARD -s 172.17.0.2/32 -m comment --comment \"nullnet-local-egress-101\" -j ACCEPT\n\
@@ -841,54 +465,12 @@ mod purge_tests {
         assert!(parse_local_forward_rules(output, Some(103)).is_empty());
     }
 
-    /// Real `ip rule show`: the kernel's three defaults, one steer catch-all
-    /// (net id 101 → table 10101), its internal bypasses, and an operator's own
-    /// rule pointing at a low-numbered table.
-    const RULE_SHOW: &str = "\
-0:\tfrom all lookup local
-2617:\tfrom 172.17.0.3 to 10.0.0.0/8 lookup main
-2631:\tfrom 172.17.0.3 lookup 10101
-2647:\tfrom 172.17.0.9 lookup 10102
-30000:\tfrom 10.9.0.0/24 lookup 42
-30001:\tfrom 10.9.1.0/24 lookup 20000
-32766:\tfrom all lookup main
-32767:\tfrom all lookup default
-";
-
     const SNAT_SHOW: &str = "\
 -P POSTROUTING ACCEPT
 -A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE
 -A POSTROUTING -s 172.17.0.3/32 -o br_101_c -j SNAT --to-source 10.0.3.44
 -A POSTROUTING -s 10.5.0.0/16 -o eth0 -j SNAT --to-source 203.0.113.9
 ";
-
-    #[test]
-    fn net_ids_come_from_our_table_range_only() {
-        // `main`/`local`/`default` aren't numbers; table 42 is below our offset
-        // and table 20000 has an unrelated priority/protocol. Both belong
-        // to the operator, and flushing either would break their routing
-        assert_eq!(parse_steer_net_ids(RULE_SHOW), vec![101, 102]);
-    }
-
-    #[test]
-    fn shared_priorities_keep_edges_and_partial_cleanup_separate() {
-        let rules = "1001: from 172.17.0.3 to 10.0.0.0/8 lookup main proto 242\n\
-1015: from 172.17.0.3 lookup 14097 proto 242\n\
-1001: from 172.17.0.9 to 10.0.0.0/8 lookup main proto 242\n\
-1015: from 172.17.0.9 lookup 2107151 proto 242\n\
-1015: from 172.17.0.7 lookup 20000 proto 4\n\
-1001: from 172.17.0.8 to 10.0.0.0/8 lookup main proto 242\n";
-        assert_eq!(parse_steer_net_ids(rules), vec![4097, 2_097_151]);
-        let edge = super::owned_steer_rules(rules, Some((4097, "172.17.0.3".parse().unwrap())));
-        assert_eq!(edge.len(), 2);
-        assert!(edge.iter().all(|r| r.contains(&"172.17.0.3".into())));
-        assert_eq!(super::owned_steer_rules(rules, None).len(), 5);
-        assert_eq!(
-            super::owned_steer_rules(&rules.replace("lookup main", "lookup 254"), None).len(),
-            5
-        );
-        assert_eq!(super::owned_steer_rules(RULE_SHOW, None).len(), 3);
-    }
 
     #[test]
     fn snat_rules_scoped_to_overlay_bridges() {
@@ -913,7 +495,6 @@ mod purge_tests {
 
     #[test]
     fn empty_output_yields_nothing() {
-        assert!(parse_steer_net_ids("").is_empty());
         assert!(parse_overlay_snat_rules("").is_empty());
     }
 }
