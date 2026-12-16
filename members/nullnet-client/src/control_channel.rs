@@ -3,7 +3,7 @@ mod lifecycle;
 use crate::commands::{RtNetLinkHandle, dnat, egress, nat};
 use crate::conntrack::LivenessSets;
 use crate::ebpf::{FirewallPeers, NetId};
-use crate::egress_policy::{FLUSH_SUPPRESSION, PolicyVerdicts, flush_container_conntrack};
+use crate::egress_policy::{PolicyVerdicts, flush_container_conntrack};
 use crate::egress_state::{EgressRecord, EgressState};
 use crate::host_mappings::{
     HOSTS_MARKER, HostMappingsState, edit_container_hosts, hosts_file_lock, write_hosts_file,
@@ -551,34 +551,16 @@ async fn handle_vxlan_setup(
             && let Ok(overlay_ip) = host_mapping.ip.parse::<Ipv4Addr>()
         {
             let container_key = message.docker_container.as_deref().unwrap_or("");
-            let container_ip = triggers_state.peek_container_ip(container_key, dnat_port);
-            // `dnat::install` flushes conntrack on exactly this trigger key so
-            // live flows re-evaluate against the new rule. That deletes the
-            // liveness evidence rather than recording a close, so mark the key
-            // untrustworthy first — otherwise a rebuild under open connections
-            // reads as 1->0 and decrements the edge out from under them.
-            sets.suppress_trigger(container_key, dnat_port, FLUSH_SUPPRESSION);
-            // Only record prepared steering if the DNAT rule is actually live. Waking
-            // the held packet without it would release the SYN into a missing
-            // rule (→ misroute to the original dest); instead leave it Pending
-            // so the listener drops at ACTIVE_TIMEOUT.
-            if dnat::install(dnat_port, overlay_ip, container_ip).await {
-                triggers_state.mark_prepared(
-                    container_key,
-                    dnat_port,
-                    vxlan_id,
-                    overlay_ip,
-                    container_ip,
-                );
-            } else {
-                // Retain the trigger identity for the server's rollback.
-                triggers_state.mark_prepared(
-                    container_key,
-                    dnat_port,
-                    vxlan_id,
-                    overlay_ip,
-                    container_ip,
-                );
+            if !dnat::install(
+                &triggers_state,
+                &sets,
+                container_key,
+                dnat_port,
+                vxlan_id,
+                overlay_ip,
+            )
+            .await
+            {
                 fire_event(
                     &grpc,
                     AgentEventKind::DnatInstallFailed(AgentDnatInstallFailed {
@@ -688,23 +670,16 @@ async fn handle_vxlan_teardown(
         && let Some((container, port, overlay_ip, container_ip)) =
             triggers_state.remove_by_vxlan(message.vxlan_id)
         && port != crate::triggers::EGRESS_TRIGGER_PORT
+        && !dnat::remove(&sets, &container, port, overlay_ip, container_ip).await
     {
-        // Second of the two flushes per trigger-edge lifecycle. Without
-        // suppression the DESTROYs it raises report idle for an edge the server
-        // is already tearing down, and that stray decrement lands on whatever
-        // holds the refcount next. Must precede `dnat::remove`, which is what
-        // issues the flush.
-        sets.suppress_trigger(&container, port, FLUSH_SUPPRESSION);
-        if !dnat::remove(port, overlay_ip, container_ip).await {
-            local_cleanup_ok = false;
-            fire_event(
-                &grpc,
-                AgentEventKind::DnatRemovalFailed(AgentDnatRemovalFailed {
-                    port: u32::from(port),
-                    overlay_ip: overlay_ip.to_string(),
-                }),
-            );
-        }
+        local_cleanup_ok = false;
+        fire_event(
+            &grpc,
+            AgentEventKind::DnatRemovalFailed(AgentDnatRemovalFailed {
+                port: u32::from(port),
+                overlay_ip: overlay_ip.to_string(),
+            }),
+        );
     }
 
     // remove host mapping if one was installed at setup

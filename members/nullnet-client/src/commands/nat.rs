@@ -43,10 +43,16 @@ enum Change {
     Gateway(Ipv4Addr),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Applied,
+    Stale,
+}
+
 struct Update {
     change: Change,
     add: bool,
-    reply: oneshot::Sender<io::Result<()>>,
+    reply: oneshot::Sender<io::Result<Outcome>>,
 }
 
 static WORKER: OnceLock<mpsc::Sender<Update>> = OnceLock::new();
@@ -68,7 +74,9 @@ pub(super) async fn init() -> io::Result<()> {
             while let Some(update) = rx.blocking_recv() {
                 let result = match update.change {
                     Change::Translation(key, target) => nft.update(key, target, update.add),
-                    Change::Gateway(subnet) => nft.gateway(subnet, update.add),
+                    Change::Gateway(subnet) => {
+                        nft.gateway(subnet, update.add).map(|()| Outcome::Applied)
+                    }
                 };
                 let _ = update.reply.send(result);
             }
@@ -79,7 +87,7 @@ pub(super) async fn init() -> io::Result<()> {
         .map_err(|_| io::Error::other("NAT already initialized"))
 }
 
-async fn update(change: Change, add: bool) -> io::Result<()> {
+async fn update(change: Change, add: bool) -> io::Result<Outcome> {
     let (reply, result) = oneshot::channel();
     WORKER
         .get()
@@ -95,7 +103,7 @@ pub(super) async fn dnat(
     port: u16,
     target: Ipv4Addr,
     add: bool,
-) -> io::Result<()> {
+) -> io::Result<Outcome> {
     update(Change::Translation(Key::Backend(source, port), target), add).await
 }
 
@@ -112,7 +120,9 @@ pub(super) async fn snat(
         return Err(io::Error::other("invalid SNAT bridge name"));
     }
     let key = Key::Outbound(source, bridge.to_owned());
-    update(Change::Translation(key, target), add).await
+    update(Change::Translation(key, target), add)
+        .await
+        .map(|_| ())
 }
 
 // The set lookup masks off exactly the three host bits of an edge subnet.
@@ -120,7 +130,9 @@ pub(crate) async fn gateway(network: ipnetwork::Ipv4Network, add: bool) -> io::R
     if network.prefix() != 29 {
         return Err(io::Error::other("expected a /29 gateway network"));
     }
-    update(Change::Gateway(network.network()), add).await
+    update(Change::Gateway(network.network()), add)
+        .await
+        .map(|_| ())
 }
 
 pub(crate) fn check_kernel() -> io::Result<()> {
@@ -206,7 +218,7 @@ impl Nft {
         ))
     }
 
-    fn update(&mut self, key: Key, target: Ipv4Addr, add: bool) -> io::Result<()> {
+    fn update(&mut self, key: Key, target: Ipv4Addr, add: bool) -> io::Result<Outcome> {
         let (map, element) = key.element();
         if add {
             self.execute(&format!(
@@ -219,8 +231,10 @@ impl Nft {
                 "destroy element ip nullnet_nat {map} {{ {element} }}"
             ))?;
             self.owners.remove(&key);
+        } else {
+            return Ok(Outcome::Stale);
         }
-        Ok(())
+        Ok(Outcome::Applied)
     }
 }
 
@@ -256,7 +270,7 @@ mod tests {
             assert!(nft.update(key.clone(), b, true).is_err());
             nft.update(key.clone(), a, false).unwrap();
             nft.update(key.clone(), b, true).unwrap();
-            nft.update(key.clone(), a, false).unwrap();
+            assert_eq!(nft.update(key.clone(), a, false).unwrap(), Outcome::Stale);
             nft.execute(&get).unwrap();
             nft.update(key.clone(), b, false).unwrap();
             nft.update(key, b, false).unwrap();
