@@ -18,6 +18,10 @@ const MAIN: u32 = RouteHeader::RT_TABLE_MAIN as u32;
 const PROTOCOL: RouteProtocol = RouteProtocol::Other(242);
 pub(crate) const TASK_TABLE: u32 = 51441;
 
+// Host rule dumps span multiple messages. An overlapping delete can silently
+// shift a rule past the dump cursor, even when each edge has its own socket.
+static HOST_ROUTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn rule(handle: &Handle, priority: u32, table: u32) -> RuleAddRequest<Ipv4Addr> {
     let mut add = handle
         .rule()
@@ -162,8 +166,15 @@ pub(super) async fn install(
     device: &str,
     gateway: Ipv4Addr,
 ) -> io::Result<()> {
+    let _guard = HOST_ROUTING.lock().await;
+    let mut existing = BTreeSet::new();
+    cleanup(Some((id, source)), Some(&mut existing)).await?;
     for (i, dst) in internal_networks().enumerate() {
-        rule(handle, PRIORITY + i as u32, MAIN)
+        let priority = PRIORITY + i as u32;
+        if existing.contains(&priority) {
+            continue;
+        }
+        rule(handle, priority, MAIN)
             .source_prefix(source, 32)
             .destination_prefix(dst.ip(), dst.prefix())
             .execute()
@@ -281,11 +292,20 @@ fn steer_default(table: u32, route: &RouteMessage) -> bool {
 }
 
 pub(super) async fn remove(edge: Option<(u32, Ipv4Addr)>) -> io::Result<usize> {
+    let _guard = HOST_ROUTING.lock().await;
+    cleanup(edge, None).await
+}
+
+async fn cleanup(
+    edge: Option<(u32, Ipv4Addr)>,
+    mut reuse: Option<&mut BTreeSet<u32>>,
+) -> io::Result<usize> {
     // Concurrent dumps on a shared routing socket can fail with EBUSY.
     let (connection, handle, _) = rtnetlink::new_connection()?;
     tokio::spawn(connection);
     let mut owned = Vec::new();
     let mut legacy = BTreeSet::new();
+    let mut shared = false;
     let mut tables = BTreeSet::new();
     if let Some((id, _)) = edge {
         tables.insert(TABLE_OFFSET + id);
@@ -298,6 +318,8 @@ pub(super) async fn remove(edge: Option<(u32, Ipv4Addr)>) -> io::Result<usize> {
                 }
                 if steer.legacy {
                     legacy.insert((id, steer.source));
+                } else if edge.is_some_and(|(other, ip)| ip == steer.source && other != id) {
+                    shared = true;
                 }
             }
             owned.push((steer, rule));
@@ -307,6 +329,17 @@ pub(super) async fn remove(edge: Option<(u32, Ipv4Addr)>) -> io::Result<usize> {
     let mut result = Ok(());
     for (steer, rule) in owned {
         if steer.owned(&legacy, edge) {
+            // Current bypasses belong to the source IP. Only the catch-all
+            // identifies an edge. Keep bypasses until its last user leaves.
+            if !steer.legacy && steer.destination.is_some() {
+                if let Some(existing) = &mut reuse {
+                    existing.insert(steer.priority);
+                    continue;
+                }
+                if shared {
+                    continue;
+                }
+            }
             let deleted = handle.rule().del(rule).execute().await;
             result = result.and(deleted.map_err(io::Error::other));
         }
@@ -324,6 +357,82 @@ pub(super) async fn remove(edge: Option<(u32, Ipv4Addr)>) -> io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn isolated(test: impl Future<Output = ()>) {
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+        for args in [
+            &["link", "add", "test0", "type", "dummy"][..],
+            &["addr", "add", "10.0.0.1/8", "dev", "test0"],
+            &["link", "set", "test0", "up"],
+        ] {
+            assert!(
+                std::process::Command::new("ip")
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(test);
+    }
+
+    async fn add(handle: &Handle, id: u32, source: Ipv4Addr) {
+        let gateway = Ipv4Addr::from(0x0a00_0002 + id * 8);
+        install(handle, id, source, "test0", gateway).await.unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires root and network namespaces"]
+    fn concurrent_removals_drain_multipart_rule_list() {
+        isolated(async {
+            let (connection, handle, _) = rtnetlink::new_connection().unwrap();
+            tokio::spawn(connection);
+            let before = rules(&handle).await.unwrap();
+            for _ in 0..5 {
+                let edges = (101..117).map(|id| (id, Ipv4Addr::from(0xac11_0000 + id)));
+                for (id, source) in edges.clone() {
+                    add(&handle, id, source).await;
+                }
+                let mut tasks = tokio::task::JoinSet::new();
+                for edge in edges {
+                    tasks.spawn(remove(Some(edge)));
+                }
+                while let Some(result) = tasks.join_next().await {
+                    result.unwrap().unwrap();
+                }
+                assert_eq!(rules(&handle).await.unwrap(), before);
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires root and network namespaces"]
+    fn late_teardown_preserves_replacement_bypasses() {
+        isolated(async {
+            let (connection, handle, _) = rtnetlink::new_connection().unwrap();
+            tokio::spawn(connection);
+            let before = rules(&handle).await.unwrap();
+            let source = Ipv4Addr::new(172, 17, 0, 3);
+            add(&handle, 102, source).await;
+            let expected = rules(&handle).await.unwrap();
+            assert_eq!(
+                expected.len(),
+                before.len() + internal_networks().count() + 1
+            );
+            remove(Some((102, source))).await.unwrap();
+            add(&handle, 101, source).await;
+            add(&handle, 102, source).await;
+            remove(Some((101, source))).await.unwrap();
+            assert_eq!(rules(&handle).await.unwrap(), expected);
+            remove(Some((102, source))).await.unwrap();
+            assert_eq!(rules(&handle).await.unwrap(), before);
+        });
+    }
 
     fn example(source: Ipv4Addr, id: u32) -> RuleMessage {
         let mut rule = RuleMessage::default();

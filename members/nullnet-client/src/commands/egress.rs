@@ -154,7 +154,7 @@ pub(crate) async fn install_steer(
     snat_src: Ipv4Addr,
     container_ip: Ipv4Addr,
 ) -> bool {
-    if !remove_steer(net_id, br_dev, snat_src, container_ip).await {
+    if !remove_snat(net_id, br_dev, snat_src, container_ip).await {
         return false;
     }
 
@@ -180,18 +180,27 @@ pub(crate) async fn remove_steer(
     snat_src: Ipv4Addr,
     container_ip: Ipv4Addr,
 ) -> bool {
-    let mut ok = match egress_routes::remove(Some((net_id, container_ip))).await {
+    let routes_removed = match egress_routes::remove(Some((net_id, container_ip))).await {
         Ok(_) => true,
         Err(e) => {
             eprintln!("[egress] remove steer net {net_id}: {e}");
             false
         }
     };
+    remove_snat(net_id, br_dev, snat_src, container_ip).await && routes_removed
+}
+
+async fn remove_snat(
+    net_id: u32,
+    br_dev: &str,
+    snat_src: Ipv4Addr,
+    container_ip: Ipv4Addr,
+) -> bool {
     if let Err(e) = nat::snat(container_ip, br_dev, snat_src, false).await {
         eprintln!("[egress] remove SNAT net {net_id}: {e}");
-        ok = false;
+        return false;
     }
-    ok
+    true
 }
 
 /// Drop policy-routing state left behind by a previous run.
@@ -200,7 +209,7 @@ pub(crate) async fn remove_steer(
 /// killed never got one, and the `EgressState` that maps a net id to its
 /// bridge/container dies with the process — so the usual reconstruction isn't
 /// available. `install_steer` self-heals a net id that happens to be reused,
-/// but one that isn't keeps its 16 rules and route table indefinitely.
+/// but one that isn't keeps its rules and route table indefinitely.
 ///
 /// Discovery is by shape, so unrelated policy routing is untouched: rule bands
 /// come from the tables named in `ip rule`, and SNAT rules from the overlay

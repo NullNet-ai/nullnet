@@ -99,6 +99,12 @@ jobs:
           NULLNET_BIN_PATH: ${{ github.workspace }}/target/bpfel-unknown-none/debug/nullnet
         run: cargo test -p nullnet-client --verbose -- --nocapture
 
+      - name: Test concurrent host routing and edge replacement in private network namespaces
+        env:
+          NULLNET_BIN_PATH: ${{ github.workspace }}/target/bpfel-unknown-none/debug/nullnet
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
+        run: cargo test -p nullnet-client commands::egress_routes -- --ignored
+
       - name: release build
         run: cargo xtask build --release
 
