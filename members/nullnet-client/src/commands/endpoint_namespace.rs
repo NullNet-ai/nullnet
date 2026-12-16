@@ -90,6 +90,17 @@ pub(crate) struct EndpointNamespace {
     monitor: Option<tokio::task::AbortHandle>,
 }
 
+fn poll_exit(mut poll: impl FnMut() -> io::Result<bool>) -> io::Result<bool> {
+    const MAX_RETRIES: usize = 3;
+    for _ in 0..MAX_RETRIES {
+        match poll() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+    poll()
+}
+
 impl EndpointNamespace {
     pub(crate) async fn root() -> io::Result<Arc<Self>> {
         Self::open(File::open("/proc/self/ns/net")?, None, None, None).await
@@ -108,11 +119,13 @@ impl EndpointNamespace {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let result = unsafe { libc::poll(&mut poll, 1, 0) };
-            if result < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            return Ok(result > 0);
+            return poll_exit(|| {
+                let result = unsafe { libc::poll(&mut poll, 1, 0) };
+                if result < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(result > 0)
+            });
         }
         Ok(false)
     }
@@ -523,4 +536,33 @@ pub(super) async fn remove(name: &str) -> io::Result<()> {
         }
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_poll_preserves_process_state() {
+        for exited in [false, true] {
+            let interrupted = io::Error::from_raw_os_error(libc::EINTR);
+            let mut results = [Err(interrupted), Ok(exited)].into_iter();
+            assert_eq!(poll_exit(|| results.next().unwrap()).unwrap(), exited);
+        }
+    }
+
+    #[test]
+    fn poll_retries_only_interruptions_and_stops_after_three_retries() {
+        for (errno, limit) in [(libc::EINTR, 4), (libc::EINVAL, 1)] {
+            let mut calls = 0;
+            let error = poll_exit(|| {
+                calls += 1;
+                assert!(calls <= limit);
+                Err(io::Error::from_raw_os_error(errno))
+            })
+            .unwrap_err();
+            assert_eq!(calls, limit);
+            assert_eq!(error.raw_os_error(), Some(errno));
+        }
+    }
 }
