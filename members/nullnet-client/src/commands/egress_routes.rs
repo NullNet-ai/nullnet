@@ -142,7 +142,8 @@ pub(crate) async fn task_rule(handle: &Handle, mark: u32, add: bool) -> io::Resu
                 expected.attributes.contains(a)
                     || matches!(
                         a,
-                        RuleAttribute::FwMask(u32::MAX) | RuleAttribute::SuppressPrefixLen(u32::MAX)
+                        RuleAttribute::FwMask(u32::MAX)
+                            | RuleAttribute::SuppressPrefixLen(u32::MAX)
                     )
             })
     });
@@ -366,8 +367,9 @@ mod tests {
         rule.header.dst_len = 8;
         rule.attributes[1] = RuleAttribute::Priority(2617);
         rule.attributes[2] = RuleAttribute::Table(MAIN);
-        rule.attributes
-            .push(RuleAttribute::Destination(Ipv4Addr::new(10, 0, 0, 0).into()));
+        rule.attributes.push(RuleAttribute::Destination(
+            Ipv4Addr::new(10, 0, 0, 0).into(),
+        ));
         let bypass = Steer::parse(&rule).unwrap();
         assert!(!bypass.owned(&BTreeSet::new(), None));
         assert!(bypass.owned(&BTreeSet::from([(101, source)]), None));

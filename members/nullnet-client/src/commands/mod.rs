@@ -9,6 +9,7 @@ mod endpoint_io;
 pub(crate) use endpoint_io::{clear_source, dump_flows};
 pub(crate) mod endpoint_namespace;
 mod endpoint_tc;
+pub(crate) mod nat;
 mod native_netlink;
 mod native_vxlan;
 mod netlink;
@@ -102,7 +103,8 @@ impl RtNetLinkHandle {
 pub(crate) async fn cleanup_network(
     rtnetlink_handle: &RtNetLinkHandle,
 ) -> Result<Option<String>, Error> {
-    dnat::init();
+    nat::init().await.handle_err(location!())?;
+    dnat::init().handle_err(location!())?;
     nfqueue::init();
     egress::init();
     install_overlay_forwarding().handle_err(location!())?;

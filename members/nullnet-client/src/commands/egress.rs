@@ -17,7 +17,7 @@
 //! ESTABLISHED packets without depending on the shared `mangle PREROUTING`
 //! ESTABLISHED-accept rule ordering that the NFQUEUE plumbing installs.
 
-use super::{RtNetLinkHandle, egress_routes, privileged, privileged_quiet};
+use super::{RtNetLinkHandle, egress_routes, nat, privileged, privileged_quiet};
 use ipnetwork::Ipv4Network;
 use std::net::Ipv4Addr;
 use std::process::Command;
@@ -168,35 +168,12 @@ pub(crate) async fn install_steer(
         remove_steer(net_id, br_dev, snat_src, container_ip).await;
         return false;
     }
-    let cip = container_ip.to_string();
-    // SNAT the container's traffic leaving the overlay bridge to the overlay
-    // source, so the proxy routes replies back through the tunnel.
-    let ok = privileged_ok(
-        "iptables SNAT egress",
-        &[
-            "iptables",
-            "-w",
-            "-t",
-            "nat",
-            "-A",
-            "POSTROUTING",
-            "-s",
-            &cip,
-            "-o",
-            br_dev,
-            "-j",
-            "SNAT",
-            "--to-source",
-            &snat_src.to_string(),
-        ],
-    );
-    if !ok {
-        // Roll back partial installation now; recorded state also lets the
-        // eventual teardown retry any cleanup that fails here.
-        eprintln!("[egress] steer net {net_id} partial install; rolling back");
+    if let Err(e) = nat::snat(container_ip, br_dev, snat_src, true).await {
+        eprintln!("[egress] SNAT net {net_id}: {e}; rolling back");
         remove_steer(net_id, br_dev, snat_src, container_ip).await;
+        return false;
     }
-    ok
+    true
 }
 
 /// Reverse steering, accepting already-absent rules but reporting cleanup failures.
@@ -206,7 +183,6 @@ pub(crate) async fn remove_steer(
     snat_src: Ipv4Addr,
     container_ip: Ipv4Addr,
 ) -> bool {
-    let cip = container_ip.to_string();
     let mut ok = match egress_routes::remove(Some((net_id, container_ip))).await {
         Ok(_) => true,
         Err(e) => {
@@ -214,22 +190,10 @@ pub(crate) async fn remove_steer(
             false
         }
     };
-    ok &= remove_iptables_rule(&[
-        "iptables",
-        "-w",
-        "-t",
-        "nat",
-        "-D",
-        "POSTROUTING",
-        "-s",
-        &cip,
-        "-o",
-        br_dev,
-        "-j",
-        "SNAT",
-        "--to-source",
-        &snat_src.to_string(),
-    ]);
+    if let Err(e) = nat::snat(container_ip, br_dev, snat_src, false).await {
+        eprintln!("[egress] remove SNAT net {net_id}: {e}");
+        ok = false;
+    }
     ok
 }
 
@@ -246,13 +210,12 @@ pub(crate) async fn remove_steer(
 /// bridges they leave by.
 pub(crate) async fn purge_stale_steers() {
     remove_local_forwards(None);
-    let tables = egress_routes::remove(None)
-        .await
-        .unwrap_or_else(|e| {
-            eprintln!("[egress] purge stale steering: {e}");
-            0
-        });
+    let tables = egress_routes::remove(None).await.unwrap_or_else(|e| {
+        eprintln!("[egress] purge stale steering: {e}");
+        0
+    });
 
+    // Migrate stale iptables SNAT rules left by pre-nftables clients.
     let mut snats = 0usize;
     for spec in stale_overlay_snat_rules() {
         let mut args: Vec<&str> = vec!["iptables", "-w", "-t", "nat"];

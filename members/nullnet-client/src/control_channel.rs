@@ -576,7 +576,7 @@ async fn handle_vxlan_setup(
                     container_ip,
                 );
             } else {
-                // Retain partial-rule ownership for the server's rollback.
+                // Retain the trigger identity for the server's rollback.
                 triggers_state.mark_prepared(
                     container_key,
                     dnat_port,
@@ -685,13 +685,7 @@ async fn handle_vxlan_teardown(
     // drop this peer's firewall allowance (refcounted; only removed if unused)
     firewall_peers.remove(NetId(message.vxlan_id));
 
-    // remove DNAT before tearing the tunnel down so existing flows reset
-    // cleanly. The `container_ip` matches the `-s` we used at install time.
-    // `remove_by_vxlan` also matches the egress steer's sentinel-port entry
-    // (EGRESS_TRIGGER_PORT = 0). That path installs a policy-route steer, not a
-    // DNAT — its teardown runs via EgressState below — so skip DNAT removal for
-    // it. Only real backend DNAT ports (>0) go through `dnat::remove`; otherwise
-    // we'd fire a bogus `iptables -D --dport 0` and a false removal-failed event.
+    // Port zero denotes egress steering, already removed via EgressState.
     if !message.group
         && let Some((container, port, overlay_ip, container_ip)) =
             triggers_state.remove_by_vxlan(message.vxlan_id)

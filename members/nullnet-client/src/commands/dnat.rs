@@ -1,117 +1,68 @@
-use super::{privileged, privileged_quiet};
+use super::{endpoint_io, nat, native_netlink, privileged};
+use std::io;
 use std::net::Ipv4Addr;
+use std::process::Command;
 
-const CHAIN: &str = "NULLNET_DNAT";
-const HOOK_CHAIN: &str = "PREROUTING";
-const PROTOS: [&str; 2] = ["tcp", "udp"];
-
-/// Resets the private DNAT chain and conntrack so a fresh process start
-/// inherits no stale state from a previous run. Idempotent.
-pub(crate) fn init() {
-    // create our chain (no-op if it already exists)
-    let _ = privileged_quiet(&["iptables", "-w", "-t", "nat", "-N", CHAIN]);
-    // flush any rules left over from a previous run
-    let _ = privileged(&["iptables", "-w", "-t", "nat", "-F", CHAIN]);
-    // hook the chain from PREROUTING (idempotent via -C check). The OUTPUT
-    // hook is gone with the NFQUEUE migration — initiators are always
-    // containers entering the host stack via PREROUTING.
-    let already = privileged_quiet(&["iptables", "-w", "-t", "nat", "-C", HOOK_CHAIN, "-j", CHAIN])
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !already {
-        let _ = privileged(&["iptables", "-w", "-t", "nat", "-A", HOOK_CHAIN, "-j", CHAIN]);
+pub(super) fn init() -> io::Result<()> {
+    // Remove the previous client's private chain on upgrade.
+    let rules = Command::new("iptables")
+        .args(["-w", "-t", "nat", "-S"])
+        .output()?;
+    if !rules.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&rules.stderr).into_owned(),
+        ));
     }
-    // drop any conntrack flows that may have been NAT'd through stale rules
-    if let Err(e) = super::endpoint_io::flush_conntrack() {
+    let rules = String::from_utf8_lossy(&rules.stdout);
+    if rules.lines().any(|line| line == "-N NULLNET_DNAT") {
+        let run = |args: &[&str]| -> io::Result<()> {
+            let status = privileged(args)?;
+            if !status.success() {
+                return Err(io::Error::other(format!("remove legacy DNAT: {status}")));
+            }
+            Ok(())
+        };
+        if rules
+            .lines()
+            .any(|line| line == "-A PREROUTING -j NULLNET_DNAT")
+        {
+            run(&[
+                "iptables",
+                "-w",
+                "-t",
+                "nat",
+                "-D",
+                "PREROUTING",
+                "-j",
+                "NULLNET_DNAT",
+            ])?;
+        }
+        run(&["iptables", "-w", "-t", "nat", "-F", "NULLNET_DNAT"])?;
+        run(&["iptables", "-w", "-t", "nat", "-X", "NULLNET_DNAT"])?;
+    }
+    if let Err(e) = endpoint_io::flush_conntrack() {
         eprintln!("[dnat] clear stale conntrack entries: {e}");
     }
+    Ok(())
 }
 
-/// Install a DNAT for `port → overlay_ip:port`. When `container_ip` is a
-/// real address, the rule is scoped to that source via `-s` so co-located
-/// replicas hit independent chains. `Ipv4Addr::UNSPECIFIED` (0.0.0.0) means
-/// "no source filter" — used by legacy callers that don't know the source.
 pub(crate) async fn install(port: u16, overlay_ip: Ipv4Addr, container_ip: Ipv4Addr) -> bool {
-    apply("-A", port, overlay_ip, container_ip).await
+    apply(true, port, overlay_ip, container_ip).await
 }
 
 pub(crate) async fn remove(port: u16, overlay_ip: Ipv4Addr, container_ip: Ipv4Addr) -> bool {
-    apply("-D", port, overlay_ip, container_ip).await
+    apply(false, port, overlay_ip, container_ip).await
 }
 
-async fn apply(
-    action: &'static str,
-    port: u16,
-    overlay_ip: Ipv4Addr,
-    container_ip: Ipv4Addr,
-) -> bool {
-    super::native_netlink::blocking(move || {
-        let mut ok = true;
-        for proto in PROTOS {
-            ok &= run_iptables(action, proto, port, overlay_ip, container_ip);
-        }
-        if let Err(e) = super::endpoint_io::clear_trigger(container_ip, port) {
-            eprintln!("[dnat] clear conntrack for {container_ip} port {port}: {e}");
-        }
-        Ok(ok)
-    })
-    .await
-    .unwrap_or_else(|e| {
+async fn apply(add: bool, port: u16, overlay_ip: Ipv4Addr, container_ip: Ipv4Addr) -> bool {
+    if let Err(e) = nat::dnat(container_ip, port, overlay_ip, add).await {
         eprintln!("[dnat] update {container_ip} port {port}: {e}");
-        false
-    })
-}
-
-/// Returns `true` on success (rule applied / deleted).
-fn run_iptables(
-    action: &str,
-    proto: &str,
-    port: u16,
-    overlay_ip: Ipv4Addr,
-    container_ip: Ipv4Addr,
-) -> bool {
-    let port_s = port.to_string();
-    let target = format!("{overlay_ip}:{port}");
-    let container_ip_s = container_ip.to_string();
-    let mut args: Vec<&str> = vec!["iptables", "-w", "-t", "nat", action, CHAIN, "-p", proto];
-    if !container_ip.is_unspecified() {
-        args.extend_from_slice(&["-s", &container_ip_s]);
+        return false;
     }
-    args.extend_from_slice(&[
-        "--dport",
-        &port_s,
-        "-j",
-        "DNAT",
-        "--to-destination",
-        &target,
-    ]);
-    let status = if action == "-D" {
-        privileged_quiet(&args)
-    } else {
-        privileged(&args)
-    };
-    if action == "-D" && !status.as_ref().is_ok_and(std::process::ExitStatus::success) {
-        args[4] = "-C";
-        if privileged_quiet(&args).is_ok_and(|s| s.code() == Some(1)) {
-            return true;
-        }
+    if let Err(e) =
+        native_netlink::blocking(move || endpoint_io::clear_trigger(container_ip, port)).await
+    {
+        eprintln!("[dnat] clear conntrack for {container_ip} port {port}: {e}");
     }
-    let src = if container_ip.is_unspecified() {
-        "any".to_string()
-    } else {
-        container_ip_s.clone()
-    };
-    match status {
-        Ok(s) if s.success() => true,
-        Ok(s) => {
-            eprintln!(
-                "[dnat] iptables {action} {CHAIN} {proto}/{port} -s {src} -> {target} exited {s}"
-            );
-            false
-        }
-        Err(e) => {
-            eprintln!("[dnat] iptables {action} {CHAIN} {proto}/{port} -s {src} -> {target}: {e}");
-            false
-        }
-    }
+    true
 }
