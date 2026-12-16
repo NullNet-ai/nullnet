@@ -15,6 +15,7 @@ All Nullnet releases with the relative changes are documented in this file.
 - Per-service egress/ingress traffic filters: arbitrary AND/OR/group combinations of Country, Organization, Src IP (ingress), and Dst IP (egress) conditions, evaluated via `rpn-predicate-interpreter` — replaces the country-only egress/ingress policy ([#171](https://github.com/NullNet-ai/nullnet/pull/171) — fixes [#143](https://github.com/NullNet-ai/nullnet/issues/143))
 - Persist ingress and egress sessions to SQLite and show the full history on the Sessions page, filterable by status, service, direction, and policy verdict, with its own retention window ([#170](https://github.com/NullNet-ai/nullnet/pull/170) — fixes [#156](https://github.com/NullNet-ai/nullnet/issues/156))
 ### Changed
+- Use native gateway masquerading, batch backend conntrack cleanup and remove leftover interfaces after partial same-host edge setup.
 - Update backend DNAT and cross-host egress SNAT through native nftables maps, removing per-edge iptables processes for these translations. Existing clients need `libnftables1` before upgrading.
 - Use native Linux APIs for client routing, network namespace entry, sysctls and connection tracking.
 - Select an unused link-local subnet for each multiplexed ingress attachment ([#253](https://github.com/NullNet-ai/nullnet/pull/253)).
