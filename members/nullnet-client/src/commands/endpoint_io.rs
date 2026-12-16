@@ -8,6 +8,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, oneshot};
 
 pub(super) type EndpointSockets = Arc<Mutex<(EndpointIo, Option<EndpointIo>)>>;
 
@@ -236,16 +237,52 @@ pub(crate) async fn clear_source(source: Ipv4Addr) -> io::Result<()> {
     .await
 }
 
-pub(super) fn clear_trigger(source: Ipv4Addr, port: u16) -> io::Result<()> {
-    clear_matching(&mut conntrack_socket()?, |entry| {
-        trigger_deletion(entry, source, port)
-    })
+type Trigger = (Ipv4Addr, u16);
+type Flush = (Trigger, oneshot::Sender<Result<(), String>>);
+
+pub(super) async fn clear_trigger(source: Ipv4Addr, port: u16) -> Result<(), String> {
+    const LIMIT: usize = 256;
+    static QUEUE: Mutex<Option<mpsc::Sender<Flush>>> = Mutex::new(None);
+    let queue = super::worker_sender(&QUEUE, || {
+        let (tx, mut rx) = mpsc::channel::<Flush>(LIMIT);
+        tokio::spawn(async move {
+            let mut batch = Vec::new();
+            let mut socket = None;
+            // Only share a dump across NAT updates acknowledged before that dump starts.
+            while rx.recv_many(&mut batch, LIMIT).await != 0 {
+                let keys = batch.iter().map(|(key, _)| *key).collect();
+                let previous = socket.take();
+                let result = super::native_netlink::blocking(move || {
+                    let mut conntrack = match previous {
+                        Some(s) => s,
+                        None => conntrack_socket()?,
+                    };
+                    clear_matching(&mut conntrack, |entry| trigger_deletion(entry, &keys))?;
+                    Ok(conntrack)
+                })
+                .await
+                .map(|s| socket = Some(s))
+                .map_err(|e| e.to_string());
+                for (_, reply) in batch.drain(..) {
+                    let _ = reply.send(result.clone());
+                }
+            }
+        });
+        tx
+    });
+    let (reply, result) = oneshot::channel();
+    queue
+        .send(((source, port), reply))
+        .await
+        .map_err(|e| e.to_string())?;
+    result.await.map_err(|e| e.to_string())?
 }
 
-fn trigger_deletion(entry: &[u8], source: Ipv4Addr, port: u16) -> io::Result<Option<Vec<u8>>> {
+fn trigger_deletion(entry: &[u8], keys: &HashSet<Trigger>) -> io::Result<Option<Vec<u8>>> {
     let body = conntrack_body(entry)?;
     if crate::conntrack::parse_orig_tuple(body).is_some_and(|flow| {
-        flow.dst_port == port && (source.is_unspecified() || flow.src_ip == source)
+        keys.contains(&(flow.src_ip, flow.dst_port))
+            || keys.contains(&(Ipv4Addr::UNSPECIFIED, flow.dst_port))
     }) {
         return deletion(entry, &attrs(body)?).map(Some);
     }
@@ -351,6 +388,69 @@ pub(super) fn synchronize(route: &mut NativeSocket, name: &str, index: u32) -> i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires root, conntrack and an isolated root network namespace"]
+    async fn concurrent_triggers_preserve_unmatched_source_port_pairs() {
+        let a = "192.0.2.41";
+        let b = "192.0.2.42";
+        for source in [a, b] {
+            for port in ["40501", "40502"] {
+                assert!(
+                    tokio::process::Command::new("conntrack")
+                        .args([
+                            "-I",
+                            "-p",
+                            "udp",
+                            "-s",
+                            source,
+                            "-d",
+                            "192.0.2.43",
+                            "--sport",
+                            "40500",
+                            "--dport",
+                            port,
+                            "--timeout",
+                            "300",
+                        ])
+                        .status()
+                        .await
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
+        let (first, second) = tokio::join!(
+            clear_trigger(a.parse().unwrap(), 40501),
+            clear_trigger(b.parse().unwrap(), 40502),
+        );
+        first.unwrap();
+        second.unwrap();
+        let flows = dump_flows().await.unwrap();
+        for (ip, port, expected) in [
+            (a, 40501, false),
+            (a, 40502, true),
+            (b, 40501, true),
+            (b, 40502, false),
+        ] {
+            assert_eq!(
+                flows
+                    .iter()
+                    .any(|f| f.src_ip == ip.parse::<Ipv4Addr>().unwrap() && f.dst_port == port),
+                expected
+            );
+        }
+        for port in [40501, 40502] {
+            clear_trigger(Ipv4Addr::UNSPECIFIED, port).await.unwrap();
+        }
+        assert!(
+            !dump_flows()
+                .await
+                .unwrap()
+                .iter()
+                .any(|f| matches!(f.dst_port, 40501 | 40502))
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires root, conntrack and an isolated root network namespace"]
@@ -472,7 +572,10 @@ mod tests {
                 attr(12, &123u32.to_be_bytes()),
             ]
             .concat();
-            let matches = |ip, port| trigger_deletion(&entry, ip, port).unwrap().is_some();
+            let matches = |ip, port| {
+                let keys = HashSet::from([(ip, port), (owner, 80), (other, 8932)]);
+                trigger_deletion(&entry, &keys).unwrap().is_some()
+            };
             assert_eq!(matches(owner, 8932), protocol != 1);
             assert_eq!(matches(Ipv4Addr::UNSPECIFIED, 8932), protocol != 1);
             assert!(!matches(other, 8932));

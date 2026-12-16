@@ -1,4 +1,4 @@
-use super::{endpoint_io, nat, native_netlink, privileged};
+use super::{endpoint_io, nat, privileged};
 use std::io;
 use std::net::Ipv4Addr;
 use std::process::Command;
@@ -59,9 +59,7 @@ async fn apply(add: bool, port: u16, overlay_ip: Ipv4Addr, container_ip: Ipv4Add
         eprintln!("[dnat] update {container_ip} port {port}: {e}");
         return false;
     }
-    if let Err(e) =
-        native_netlink::blocking(move || endpoint_io::clear_trigger(container_ip, port)).await
-    {
+    if let Err(e) = endpoint_io::clear_trigger(container_ip, port).await {
         eprintln!("[dnat] clear conntrack for {container_ip} port {port}: {e}");
     }
     true
