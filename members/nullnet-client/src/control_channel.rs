@@ -1,6 +1,6 @@
 mod lifecycle;
 
-use crate::commands::{RtNetLinkHandle, dnat, egress};
+use crate::commands::{RtNetLinkHandle, dnat, egress, nat};
 use crate::conntrack::LivenessSets;
 use crate::ebpf::{FirewallPeers, NetId};
 use crate::egress_policy::{FLUSH_SUPPRESSION, PolicyVerdicts, flush_container_conntrack};
@@ -508,14 +508,9 @@ async fn handle_vxlan_setup(
             }
         }
     } else if egress_intercept {
-        egress_state.record(
-            vxlan_id,
-            EgressRecord::Gateway {
-                br_name: br_name.clone(),
-                br_net: message.br_net.clone(),
-            },
-        );
-        if !egress::install_gateway_forward(&br_name, &message.br_net) {
+        egress_state.record(vxlan_id, EgressRecord::Gateway(br_net));
+        if let Err(e) = nat::gateway(br_net, true).await {
+            eprintln!("[egress] install gateway net {vxlan_id}: {e}");
             fire_event(
                 &grpc,
                 AgentEventKind::GatewayForwardInstallFailed(AgentGatewayForwardInstallFailed {
@@ -676,8 +671,11 @@ async fn handle_vxlan_teardown(
                 local_cleanup_ok =
                     egress::remove_steer(message.vxlan_id, &br_name, snat_src, container_ip).await;
             }
-            EgressRecord::Gateway { br_name, br_net } => {
-                local_cleanup_ok = egress::remove_gateway_forward(&br_name, &br_net);
+            EgressRecord::Gateway(network) => {
+                if let Err(e) = nat::gateway(network, false).await {
+                    eprintln!("[egress] remove gateway net {}: {e}", message.vxlan_id);
+                    local_cleanup_ok = false;
+                }
             }
         }
     }

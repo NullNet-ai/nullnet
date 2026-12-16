@@ -12,9 +12,7 @@ pub(crate) enum EgressRecord {
         snat_src: Ipv4Addr,
         container_ip: Ipv4Addr,
     },
-    /// Gateway side: ip_forward + MASQUERADE for overlay subnet `br_net` on
-    /// `br_name` out the real NIC.
-    Gateway { br_name: String, br_net: String },
+    Gateway(ipnetwork::Ipv4Network),
 }
 
 #[derive(Default)]

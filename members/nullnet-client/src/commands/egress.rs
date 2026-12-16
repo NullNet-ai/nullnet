@@ -137,10 +137,7 @@ pub(crate) fn init() {
         );
     }
 
-    // Gateway-side forwarding: enable IPv4 forwarding so decapsulated packets
-    // can be routed from the overlay bridge out the real NIC. Harmless on
-    // non-gateway nodes. Per-edge MASQUERADE is added on demand (see
-    // `install_gateway_forward`).
+    // The host forwards gateway traffic for the active overlay subnets.
     if let Err(e) = std::fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n") {
         eprintln!("[egress] enable IPv4 forwarding: {e}");
     }
@@ -264,20 +261,7 @@ fn privileged_output(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Gateway side: forward decapsulated external-bound packets arriving on
-/// `br_dev` (overlay subnet `br_net`) through the route selected by the host,
-/// SNAT'd to that route's address (MASQUERADE). netfilter conntrack de-SNATs
-/// the replies back over the tunnel. Replaces the old TPROXY path.
-pub(crate) fn install_gateway_forward(br_dev: &str, br_net: &str) -> bool {
-    if !remove_gateway_forward(br_dev, br_net) {
-        return false;
-    }
-    // Install the bridge rules first so recovery can identify the subnet-only NAT rule.
-    let mut rules = forward_rules(Some(br_dev), br_net);
-    rules.rotate_left(1);
-    apply_forward_rules(&rules, "-A")
-}
-
+// Recognize per-edge iptables rules from pre-nftables gateways during upgrades.
 fn gateway_bridge<'a>(parts: &[&'a str]) -> Option<&'a str> {
     let bridge = match parts {
         ["-A", "FORWARD", "-i", br, "-j", "ACCEPT"]
@@ -354,14 +338,6 @@ pub(crate) fn purge_gateway_forwards() -> Result<(), &'static str> {
         .ok_or("could not remove routed gateway forwarding rules")
 }
 
-pub(crate) fn remove_gateway_forward(br_dev: &str, br_net: &str) -> bool {
-    let Ok(network) = br_net.parse::<ipnetwork::Ipv4Network>() else {
-        return false;
-    };
-    let subnet = format!("{}/{}", network.network(), network.prefix());
-    remove_gateway_rules(|br| br == br_dev, |net| net == subnet)
-}
-
 fn remove_gateway_rules(bridge: impl Fn(&str) -> bool, subnet: impl Fn(&str) -> bool) -> bool {
     remove_forward_rules(|output| {
         output
@@ -374,65 +350,6 @@ fn remove_gateway_rules(bridge: impl Fn(&str) -> bool, subnet: impl Fn(&str) -> 
             })
             .collect()
     })
-}
-
-type ForwardRules = Vec<(&'static str, Vec<String>)>;
-
-fn forward_rules(device: Option<&str>, source: &str) -> ForwardRules {
-    let (out_flag, out_value, back_flag, back_value) = match device {
-        Some(dev) => ("-i", dev, "-o", dev),
-        None => ("-s", source, "-d", source),
-    };
-    let mut nat = vec!["POSTROUTING", "-s", source];
-    let mut out = vec!["FORWARD", out_flag, out_value];
-    let mut back = vec!["FORWARD"];
-    back.extend([back_flag, back_value]);
-    if device.is_none() {
-        nat.extend(["-m", "set", "!", "--match-set", INTERNAL_SET, "dst"]);
-        out.extend(["-m", "set", "!", "--match-set", INTERNAL_SET, "dst"]);
-        back.extend(["-m", "set", "!", "--match-set", INTERNAL_SET, "src"]);
-    }
-    nat.extend(["-j", "MASQUERADE"]);
-    out.extend(["-j", "ACCEPT"]);
-    back.extend([
-        "-m",
-        "conntrack",
-        "--ctstate",
-        "ESTABLISHED,RELATED",
-        "-j",
-        "ACCEPT",
-    ]);
-    [("nat", nat), ("filter", out), ("filter", back)]
-        .into_iter()
-        .map(|(table, args)| (table, args.into_iter().map(String::from).collect()))
-        .collect()
-}
-
-fn apply_forward_rules(rules: &ForwardRules, operation: &str) -> bool {
-    let mut ok = true;
-    for (table, rule) in rules {
-        let mut args = vec!["iptables", "-w", "-t", table, operation];
-        args.extend(rule.iter().map(String::as_str));
-        ok = if operation == "-D" {
-            remove_iptables_rule(&args)
-        } else {
-            privileged_ok("gateway forwarding rule", &args)
-        };
-        if !ok {
-            break;
-        }
-    }
-    ok
-}
-
-// A failed delete is benign only if a successful check confirms absence.
-fn remove_iptables_rule(args: &[&str]) -> bool {
-    if privileged(args).is_ok_and(|status| status.success()) {
-        return true;
-    }
-    let mut check = args.to_vec();
-    check[4] = "-C";
-    privileged(&check).is_ok_and(|status| status.code() == Some(1))
 }
 
 const LOCAL_FORWARD_COMMENT: &str = "nullnet-local-egress-";
@@ -484,7 +401,7 @@ fn parse_local_forward_rules(output: &str, net_id: Option<u32>) -> Vec<Vec<Strin
 
 #[cfg(test)]
 mod purge_tests {
-    use super::{forward_rules, parse_local_forward_rules, parse_overlay_snat_rules};
+    use super::{parse_local_forward_rules, parse_overlay_snat_rules};
 
     #[test]
     fn gateway_recovery_matches_only_routed_gateway_rules() {
@@ -520,42 +437,6 @@ mod purge_tests {
                 expected
             );
         }
-    }
-
-    #[test]
-    fn cross_host_forwarding_follows_the_host_route() {
-        let rules = forward_rules(Some("br_101_s"), "10.0.3.40/29");
-        let actual: Vec<_> = rules
-            .iter()
-            .map(|(table, args)| (*table, args.join(" ")))
-            .collect();
-        assert_eq!(
-            actual,
-            vec![
-                ("nat", "POSTROUTING -s 10.0.3.40/29 -j MASQUERADE".into()),
-                ("filter", "FORWARD -i br_101_s -j ACCEPT".into()),
-                (
-                    "filter",
-                    "FORWARD -o br_101_s -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
-                        .into()
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn local_forwarding_excludes_internal_traffic_and_unsolicited_replies() {
-        let rules = forward_rules(None, "172.30.0.2");
-        for (_, rule) in &rules[..2] {
-            let text = rule.join(" ");
-            assert!(text.contains("-s 172.30.0.2"));
-            assert!(text.contains("! --match-set nullnet_internal_dsts dst"));
-            assert!(!text.contains("-o "));
-        }
-        let back = rules[2].1.join(" ");
-        assert!(back.contains("-d 172.30.0.2"));
-        assert!(back.contains("! --match-set nullnet_internal_dsts src"));
-        assert!(back.contains("--ctstate ESTABLISHED,RELATED"));
     }
 
     #[test]

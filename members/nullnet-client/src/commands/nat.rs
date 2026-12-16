@@ -13,11 +13,13 @@ create table ip nullnet_nat { flags owner; }
 add map ip nullnet_nat backend { type ipv4_addr . inet_service : ipv4_addr; }
 add map ip nullnet_nat fallback { type inet_service : ipv4_addr; }
 add map ip nullnet_nat outbound { type ipv4_addr . ifname : ipv4_addr; }
+add set ip nullnet_nat gateways { type ipv4_addr; }
 add chain ip nullnet_nat pre { type nat hook prerouting priority -99; }
 add rule ip nullnet_nat pre meta l4proto { tcp, udp } dnat to ip saddr . th dport map @backend
 add rule ip nullnet_nat pre meta l4proto { tcp, udp } dnat to th dport map @fallback
 add chain ip nullnet_nat post { type nat hook postrouting priority 101; }
 add rule ip nullnet_nat post snat to ip saddr . oifname map @outbound
+add rule ip nullnet_nat post ip saddr & 255.255.255.248 @gateways masquerade
 "#;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -36,9 +38,13 @@ impl Key {
     }
 }
 
+enum Change {
+    Translation(Key, Ipv4Addr),
+    Gateway(Ipv4Addr),
+}
+
 struct Update {
-    key: Key,
-    target: Ipv4Addr,
+    change: Change,
     add: bool,
     reply: oneshot::Sender<io::Result<()>>,
 }
@@ -60,7 +66,10 @@ pub(super) async fn init() -> io::Result<()> {
             };
             let _ = ready.send(Ok(()));
             while let Some(update) = rx.blocking_recv() {
-                let result = nft.update(update.key, update.target, update.add);
+                let result = match update.change {
+                    Change::Translation(key, target) => nft.update(key, target, update.add),
+                    Change::Gateway(subnet) => nft.gateway(subnet, update.add),
+                };
                 let _ = update.reply.send(result);
             }
         })?;
@@ -70,17 +79,12 @@ pub(super) async fn init() -> io::Result<()> {
         .map_err(|_| io::Error::other("NAT already initialized"))
 }
 
-async fn update(key: Key, target: Ipv4Addr, add: bool) -> io::Result<()> {
+async fn update(change: Change, add: bool) -> io::Result<()> {
     let (reply, result) = oneshot::channel();
     WORKER
         .get()
         .ok_or_else(|| io::Error::other("NAT not initialized"))?
-        .send(Update {
-            key,
-            target,
-            add,
-            reply,
-        })
+        .send(Update { change, add, reply })
         .await
         .map_err(|_| io::Error::other("NAT worker stopped"))?;
     result.await.map_err(io::Error::other)?
@@ -92,7 +96,7 @@ pub(super) async fn dnat(
     target: Ipv4Addr,
     add: bool,
 ) -> io::Result<()> {
-    update(Key::Backend(source, port), target, add).await
+    update(Change::Translation(Key::Backend(source, port), target), add).await
 }
 
 pub(super) async fn snat(
@@ -107,7 +111,16 @@ pub(super) async fn snat(
     {
         return Err(io::Error::other("invalid SNAT bridge name"));
     }
-    update(Key::Outbound(source, bridge.to_owned()), target, add).await
+    let key = Key::Outbound(source, bridge.to_owned());
+    update(Change::Translation(key, target), add).await
+}
+
+// The set lookup masks off exactly the three host bits of an edge subnet.
+pub(crate) async fn gateway(network: ipnetwork::Ipv4Network, add: bool) -> io::Result<()> {
+    if network.prefix() != 29 {
+        return Err(io::Error::other("expected a /29 gateway network"));
+    }
+    update(Change::Gateway(network.network()), add).await
 }
 
 pub(crate) fn check_kernel() -> io::Result<()> {
@@ -120,6 +133,7 @@ pub(crate) fn check_kernel() -> io::Result<()> {
         let target = Ipv4Addr::new(192, 0, 2, 1);
         for add in [true, false] {
             nft.update(Key::Backend(Ipv4Addr::UNSPECIFIED, 80), target, add)?;
+            nft.gateway(Ipv4Addr::new(192, 0, 2, 0), add)?;
         }
         Ok(())
     })
@@ -185,6 +199,13 @@ impl Nft {
         }
     }
 
+    fn gateway(&mut self, subnet: Ipv4Addr, add: bool) -> io::Result<()> {
+        let op = if add { "add" } else { "destroy" };
+        self.execute(&format!(
+            "{op} element ip nullnet_nat gateways {{ {subnet} }}"
+        ))
+    }
+
     fn update(&mut self, key: Key, target: Ipv4Addr, add: bool) -> io::Result<()> {
         let (map, element) = key.element();
         if add {
@@ -241,6 +262,18 @@ mod tests {
             nft.update(key, b, false).unwrap();
             assert!(nft.execute(&get).is_err());
         }
+        let first = Ipv4Addr::new(10, 0, 3, 40);
+        let adjacent = Ipv4Addr::new(10, 0, 3, 48);
+        nft.gateway(adjacent, true).unwrap();
+        for add in [true, true, false, false] {
+            nft.gateway(first, add).unwrap();
+        }
+        assert!(
+            nft.execute("get element ip nullnet_nat gateways { 10.0.3.40 }")
+                .is_err()
+        );
+        nft.execute("get element ip nullnet_nat gateways { 10.0.3.48 }")
+            .unwrap();
         drop(nft);
         Nft::open().unwrap();
     }
