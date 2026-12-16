@@ -21,6 +21,16 @@ mod vxlan_cleanup;
 pub(crate) mod vxlan_environment;
 mod vxlan_recovery;
 
+// A worker can stop when the runtime that spawned it shuts down.
+fn worker_sender<T>(
+    slot: &std::sync::Mutex<Option<tokio::sync::mpsc::Sender<T>>>,
+    start: impl FnOnce() -> tokio::sync::mpsc::Sender<T>,
+) -> tokio::sync::mpsc::Sender<T> {
+    let mut slot = slot.lock().unwrap();
+    slot.take_if(|sender| sender.is_closed());
+    slot.get_or_insert_with(start).clone()
+}
+
 pub(crate) async fn conflicting_cidrs(
     rtnetlink_handle: &RtNetLinkHandle,
 ) -> Result<Vec<String>, String> {

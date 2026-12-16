@@ -3,7 +3,7 @@ use rtnetlink::packet_route::link::LinkAttribute;
 use rtnetlink::{Handle, LinkUnspec};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
 
 // A single worker owns this temporary group; only retiring links enter it.
@@ -63,7 +63,7 @@ type Request = (
     Retirement,
     oneshot::Sender<Result<(), String>>,
 );
-static CLEANUP: OnceLock<mpsc::Sender<Request>> = OnceLock::new();
+static CLEANUP: Mutex<Option<mpsc::Sender<Request>>> = Mutex::new(None);
 
 pub(super) struct SetupGuard;
 
@@ -130,7 +130,7 @@ async fn enqueue(
     group: RetiringOwner,
     retirement: Retirement,
 ) -> Result<(), String> {
-    let sender = CLEANUP.get_or_init(|| {
+    let sender = super::worker_sender(&CLEANUP, || {
         let (sender, mut receiver) = mpsc::channel::<Request>(1024);
         let handle = handle.clone();
         tokio::spawn(async move {
