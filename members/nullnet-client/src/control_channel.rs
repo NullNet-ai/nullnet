@@ -69,6 +69,7 @@ async fn ack_control(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn control_channel(
     server: NullnetGrpcInterface,
+    egress_gateway: bool,
     rtnetlink_handle: RtNetLinkHandle,
     triggers_state: Arc<TriggersState>,
     host_mappings_state: Arc<HostMappingsState>,
@@ -83,6 +84,14 @@ pub(crate) async fn control_channel(
         .control_channel(grpc_rx)
         .await
         .handle_err(location!())?;
+
+    // The firewall is attached and the server has accepted the control stream.
+    if let Some(path) = std::env::var_os("NULLNET_READY_FILE") {
+        let status = format!("{} {egress_gateway}\n", std::process::id());
+        if let Err(error) = tokio::fs::write(path, status).await {
+            eprintln!("Failed to publish client readiness: {error}");
+        }
+    }
 
     #[cfg(debug_assertions)]
     fire_event(

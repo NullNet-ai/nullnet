@@ -24,7 +24,11 @@ plus the shared gRPC interface.
 
 ## Prerequisites
 
-- install Rust
+For a new deployment, follow [Quick setup](SETUP-QUICK.md). The manager wizard installs Rust
+and the build dependencies on each host, creates the environment files, and distributes the CA.
+The component instructions below also support manual installation.
+
+- For manual installation, install Rust
   ```
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   ```
@@ -81,6 +85,8 @@ old clients before replacing the server, and start all clients on the matching r
 
 - set environment variables (in `members/nullnet-server/.env`)
   ```
+  CONTROL_SERVICE_ADDR=192.168.1.100          # used for the control certificate SAN
+  CONTROL_SERVICE_PORT=50051                  # optional, match on all clients and proxies
   CERT_ENCRYPTION_KEY=<32 raw bytes or 64 hex chars>
   JWT_SIGNING_KEY=<32 raw bytes or 64 hex chars>
   MFA_ENCRYPTION_KEY=<32 raw bytes or 64 hex chars>

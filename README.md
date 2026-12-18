@@ -59,8 +59,7 @@ Setup, configuration, and the full env-var / service-config reference live in
 ```bash
 git clone https://github.com/NullNet-ai/nullnet.git /root/nullnet
 cd /root/nullnet
-# then fill in each component's members/nullnet-*/.env — see SETUP.md
-./setup-server.sh     # on the control-plane host
-./setup-proxy.sh      # on the ingress host
-./setup-client.sh     # on every machine running services
+./setup.sh  # once on the manager, as root
 ```
+
+See [Quick setup](SETUP-QUICK.md) for SSH prerequisites, firewall defaults and the first login.
