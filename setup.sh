@@ -64,10 +64,10 @@ configure() {
   ask events "Event retention days" 7 days
   echo "Global firewall lists. Include custom SSH ports and any additional application ports."
   echo "Enter - for an empty list except inbound TCP."
-  ask in_tcp "Inbound TCP (keep 22 for SSH)" 22,80,443,2377,7946,8080 ssh_ports
-  ask in_udp "Inbound UDP" 4789,7946 ports
-  ask out_tcp "Outbound TCP" "22,53,80,443,2377,7946,$control" ports
-  ask out_udp "Outbound UDP" 53,123,4789,7946 ports
+  ask in_tcp "Inbound TCP (keep 22 for SSH)" 22,80,443,2377,7946,8000,8080,9001,9443 ssh_ports
+  ask in_udp "Inbound UDP" 68,4789,7946 ports
+  ask out_tcp "Outbound TCP" "22,53,80,443,2377,7946,9001,$control" ports
+  ask out_udp "Outbound UDP" 53,67,123,4789,7946 ports
 }
 
 write_server() {

@@ -228,7 +228,10 @@ server=members/nullnet-server/.env
 [[ $(grep KEY "$server" | cut -d= -f2 | sort -u | wc -l | tr -d ' ') == 4 ]]
 grep -qx 'CONTROL_SERVICE_PORT=50051' "$server"
 grep -qx 'UI_TLS_DOMAIN=' "$server"
-grep -qx 'EGRESS_ALLOW_UDP_PORTS=53,123,4789,7946' "$server"
+grep -qx 'INGRESS_ALLOW_TCP_PORTS=22,80,443,2377,7946,8000,8080,9001,9443' "$server"
+grep -qx 'INGRESS_ALLOW_UDP_PORTS=68,4789,7946' "$server"
+grep -qx 'EGRESS_ALLOW_TCP_PORTS=22,53,80,443,2377,7946,9001,50051' "$server"
+grep -qx 'EGRESS_ALLOW_UDP_PORTS=53,67,123,4789,7946' "$server"
 [[ ! -e $root/worker/members/nullnet-server/.env && ! -e $root/worker/members/nullnet-server/grpc-tls ]]
 [[ ! -e members/nullnet-proxy/.env && -e $root/gateway/members/nullnet-proxy/.env ]]
 cp "$server" "$root/keys"
