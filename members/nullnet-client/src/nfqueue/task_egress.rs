@@ -569,7 +569,7 @@ for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
         ] {
             checked(&ns, &args).await.unwrap();
         }
-        let cache = BridgeIpCache::default();
+        let cache = BridgeIpCache::new();
         cache.test_namespace("owner".into(), ns.clone());
         cache.test_namespace("id-alias".into(), ns.clone());
         let mut queues = TaskQueues {
@@ -629,7 +629,7 @@ for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
         check_traffic(&ns, "198.51.100.55", owner, true).await;
         check_traffic(&ns, "198.51.100.55", None, false).await;
         // Discovery can temporarily omit a registered task while its pinned namespace is live.
-        let missing = BridgeIpCache::default();
+        let missing = BridgeIpCache::new();
         assert!(queues.reconcile(&missing, &names, &triggers).await.is_err());
         check_traffic(&ns, "198.51.100.55", owner, false).await;
         queues.reconcile(&cache, &names, &triggers).await.unwrap();

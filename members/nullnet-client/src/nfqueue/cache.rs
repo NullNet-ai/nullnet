@@ -30,6 +30,8 @@ pub struct BridgeIpCache {
     refresh_lock: Arc<Mutex<()>>,
     conflict_revision: Arc<AtomicU64>,
     watching: Arc<AtomicBool>,
+    #[cfg(test)]
+    fixture_only: bool,
 }
 
 #[derive(Default)]
@@ -92,7 +94,10 @@ pub(crate) struct EdgeDiagnosticContext {
 impl BridgeIpCache {
     #[cfg(test)]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            fixture_only: true,
+            ..Self::default()
+        }
     }
 
     pub(crate) fn with_diagnostics(sender: Sender<NeighbourSignal>) -> Self {
@@ -118,6 +123,11 @@ impl BridgeIpCache {
     }
 
     async fn live_namespace(&self, container: &str) -> Option<Arc<EndpointNamespace>> {
+        // A private test network namespace can still reach the host Docker socket.
+        #[cfg(test)]
+        if self.fixture_only {
+            return self.cached_namespace(container);
+        }
         if self.watching.load(Ordering::Acquire)
             && let Some(namespace) = self.cached_namespace(container)
         {
