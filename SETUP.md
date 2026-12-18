@@ -47,6 +47,20 @@ The repository should be cloned under `/root` so the provided `setup-*.sh` scrip
 `.service` units work without changes.
 Run the setup scripts as root. The supplied systemd services also run as root; privileged commands execute directly without sudo.
 
+## Manager setup
+
+The [setup wizard](SETUP-QUICK.md) checks root SSH access before installation.
+Verify each host fingerprint. Use SSH aliases for custom ports and load passphrase-protected
+keys into your SSH agent. If needed, setup generates a key and tries `ssh-copy-id`.
+For key-only hosts, authorize the manager's `/root/.ssh/nullnet_setup_ed25519.pub`
+in the remote root account's `authorized_keys` through a trusted login, then retry.
+
+Setup clones the manager's commit on new hosts. Use a clean checkout published to GitHub.
+Existing remote checkouts must match that commit and have no tracked edits.
+If SSH drops during installation, setup tries to reconnect three times and verifies the
+remote services before continuing. Reruns reuse saved settings and keys.
+Back up the server `.env`, database and `grpc-tls/` together.
+
 ## Upgrades
 
 Keep `setup-*.sh` for initial host provisioning. For an upgrade, run `prepare.sh` on every node. It
