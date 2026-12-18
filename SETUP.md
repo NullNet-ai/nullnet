@@ -33,7 +33,9 @@ The component instructions below also support manual installation.
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   ```
 
-The verified client platform is Debian 13 amd64 with Linux `6.12.121+deb13-amd64`. Client kernels must load the supplied TC classifiers, including bounded BPF loops, BTF-typed spin locks and hash-of-maps policy shards. Cross-host ingress needs metadata VXLAN with VNI filtering and GBP. Gateway-local task interception needs cgroup v2, the iptables cgroup path matcher and NFQUEUE. The client also uses the iptables u32 matcher. Kernel version alone does not establish compatibility.
+The setup scripts use APT to install packages and systemd to manage services.
+
+Linux client kernels must load the supplied TC classifiers, including bounded BPF loops, BTF-typed spin locks and hash-of-maps policy shards. Cross-host ingress needs metadata VXLAN with VNI filtering and GBP. Gateway-local task interception needs cgroup v2, the iptables cgroup path matcher and NFQUEUE. The client also uses the iptables u32 matcher. Kernel version alone does not establish compatibility.
 
 Run this as root to check a candidate client before activation:
 

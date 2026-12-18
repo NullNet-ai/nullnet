@@ -1,6 +1,6 @@
 # Quick setup
 
-Start with Debian 13 amd64 hosts running Docker and your stack. All hosts need
+Start with [Linux hosts](SETUP.md#prerequisites) running Docker and your stack. All hosts need
 internet access. The manager needs [root SSH access](SETUP.md#manager-setup) to each remote host.
 
 **On the manager only**, open a root shell with `sudo -i` and run
