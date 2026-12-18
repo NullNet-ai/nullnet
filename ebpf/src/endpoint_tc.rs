@@ -3,9 +3,9 @@ use aya_ebpf::{
     EbpfContext,
     bindings::{__sk_buff, TC_ACT_OK, TC_ACT_SHOT},
     helpers::bpf_redirect,
-    macros::{classifier, map},
+    macros::{classifier, map, socket_filter},
     maps::HashMap,
-    programs::TcContext,
+    programs::{SkBuffContext, TcContext},
 };
 
 #[path = "../../shared/endpoint_tc.rs"]
@@ -14,6 +14,11 @@ use config::EndpointConfig;
 
 #[map]
 static ENDPOINT_CONFIG: HashMap<u32, EndpointConfig> = HashMap::with_max_entries(65536, 0);
+
+#[socket_filter]
+pub fn nullnet_gso(ctx: SkBuffContext) -> i64 {
+    i64::from(unsafe { (*ctx.as_ptr().cast::<__sk_buff>()).gso_size })
+}
 
 #[classifier]
 pub fn nullnet_endpoint_ingress(ctx: TcContext) -> i32 {

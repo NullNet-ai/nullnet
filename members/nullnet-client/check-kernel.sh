@@ -3,7 +3,10 @@ set -euo pipefail
 
 client=${1:?expected path to the candidate nullnet-client}
 trap 'echo "Nullnet client compatibility check failed on kernel $(uname -r) at line $LINENO" >&2' ERR
-"$client" --check-kernel
+unshare --mount --propagation private -- sh -ec '
+  mount -t bpf bpf /sys/fs/bpf
+  "$1" --check-kernel
+' _ "$client"
 # Exercise the required network features without modifying live interfaces or firewall rules.
 unshare --net -- sh -ec '
   ip link add nncheck type vxlan external vnifilter gbp dstport 4791

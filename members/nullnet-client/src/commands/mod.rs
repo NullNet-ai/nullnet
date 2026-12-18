@@ -107,12 +107,10 @@ impl RtNetLinkHandle {
     }
 }
 
-/// Returns the MSS-clamp install error, if there was one. It can't be reported
-/// from here — this runs before the control connection exists — so the caller
-/// emits the event once it does.
+/// Keep the segmentation socket alive and report any MSS clamp failure after startup.
 pub(crate) async fn cleanup_network(
     rtnetlink_handle: &RtNetLinkHandle,
-) -> Result<Option<String>, Error> {
+) -> Result<(nfq::Queue, Option<String>), Error> {
     nat::init().await.handle_err(location!())?;
     dnat::init().handle_err(location!())?;
     nfqueue::init();
@@ -131,20 +129,40 @@ pub(crate) async fn cleanup_network(
     crate::host_mappings::purge_stale_mappings();
     egress::purge_gateway_forwards().handle_err(location!())?;
     egress::purge_stale_steers().await;
-    Ok(mss_error)
+    let queue = nfqueue::segment_overlay().handle_err(location!())?;
+    Ok((queue, mss_error))
 }
 
-fn ensure_iptables_rule(table: &str, rule: &[&str]) -> std::io::Result<()> {
+fn ensure_iptables_rule(table: &str, operation: &str, rule: &[&str]) -> std::io::Result<()> {
     let run = |operation| {
         std::process::Command::new("iptables")
             .args(["-w", "-t", table, operation])
             .args(rule)
             .output()
     };
-    if run("-C")?.status.success() {
+    // xt_bpf can compare the transient program FD in -C. Match the saved rule instead.
+    if rule.contains(&"--object-pinned") {
+        let listing = std::process::Command::new("iptables")
+            .args(["-w", "-t", table, "-S", rule[0]])
+            .output()?;
+        if !listing.status.success() {
+            return Err(std::io::Error::other(
+                String::from_utf8_lossy(&listing.stderr).into_owned(),
+            ));
+        }
+        if String::from_utf8_lossy(&listing.stdout)
+            .lines()
+            .any(|line| {
+                line.strip_prefix("-A ")
+                    .is_some_and(|args| args.split_whitespace().eq(rule.iter().copied()))
+            })
+        {
+            return Ok(());
+        }
+    } else if run("-C")?.status.success() {
         return Ok(());
     }
-    let installed = run("-I")?;
+    let installed = run(operation)?;
     if installed.status.success() {
         Ok(())
     } else {
@@ -154,12 +172,14 @@ fn ensure_iptables_rule(table: &str, rule: &[&str]) -> std::io::Result<()> {
     }
 }
 
+const DEDICATED: &str = "0x4e000000/0xffc00000";
+
 fn install_overlay_forwarding() -> std::io::Result<()> {
-    const DEDICATED: &str = "0x4e000000/0xffc00000";
     // Docker can forward a partially checksummed packet into a dedicated edge.
     // Complete it while its transport header is still plaintext.
     ensure_iptables_rule(
         "mangle",
+        "-I",
         &[
             "POSTROUTING",
             "-m",
@@ -175,6 +195,7 @@ fn install_overlay_forwarding() -> std::io::Result<()> {
         for direction in ["--src-group", "--dst-group"] {
             ensure_iptables_rule(
                 "filter",
+                "-I",
                 &[
                     "FORWARD", "-m", "devgroup", direction, group, "-j", "ACCEPT",
                 ],

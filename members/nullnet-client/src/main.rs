@@ -158,8 +158,8 @@ async fn main() -> Result<(), Error> {
         .get_firewall_policy()
         .await
         .handle_err(location!())?;
-    let mss_error = match cleanup_network(&rtnetlink_handle).await {
-        Ok(error) => error,
+    let (_segmentation, mss_error) = match cleanup_network(&rtnetlink_handle).await {
+        Ok(network) => network,
         Err(error) => {
             let _ = grpc_server
                 .report_event(AgentEvent {

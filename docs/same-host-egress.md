@@ -2,6 +2,44 @@
 
 The initiator endpoint attaches to the registered task. Its OUTPUT queue holds the first external TCP or UDP packet while the controller sets up the edge. A marked route sends admitted traffic through the local eBPF encryption classifier. Task-side masquerading gives the gateway an overlay address for the reply. The gateway authenticates the frame before forwarding it. If discovery temporarily loses a registered task’s namespace, the client retains the pinned namespace and blocks external TCP/UDP until ownership is resolved.
 
+## Segmentation before encryption
+
+TC egress runs before ordinary transmit segmentation. A TCP aggregate cannot be
+sealed as a single Ethernet frame. The host mangle POSTROUTING rule checks the
+dedicated link group and uses a socket filter to select nonzero `gso_size`.
+[Linux 6.12 NFQUEUE](https://github.com/torvalds/linux/blob/v6.12/net/netfilter/nfnetlink_queue.c#L938-L995)
+calls `skb_gso_segment` before checking queue capacity when GSO delivery is disabled.
+Queue 244 has zero capacity and resumes each segment synchronously on overflow.
+This depends on kernel implementation order. The private network preflight
+verifies the split using a loopback UDP aggregate. Admission, conntrack,
+authenticated encryption and replay checks remain in place.
+
+### Two-host verification, December 18, 2026
+
+Debian 6.12.121, ten services, fourteen tasks, IPINFO_DISABLED confirmed.
+The API task on the gateway and the web task on the worker fetched identical
+65,792-byte responses over verified TLS from the lab sink. Eight concurrent
+connections per task used one or two consecutive requests. Times are median
+milliseconds per connection on warm edges, comparing the original lab client
+with release build `a81b4fc7`.
+
+| Path | Requests per connection | Before | After |
+|---|---:|---:|---:|
+| Same host | 1 | 474 | 9.7 |
+| Same host | 2 | 1,102 | 10.2 |
+| Cross host | 1 | 1,147 | 13.3 |
+| Cross host | 2 | 1,422 | 24.1 |
+
+The final round completed all 34 connections with verified bytes and zero
+server retransmissions. Queue 244 reported zero deliveries to userspace.
+The graph showed API edge 112 and web edge 111 with setup times of 4 and 3 ms.
+Both clients restarted without replacing application containers or duplicating
+the rule. The gateway journal recorded “Started nullnet-client.service” at
+10:22:06 CET. In a separate run both TLS streams resumed after 75 seconds
+idle. The graph returned to zero edges after close and conntrack retirement.
+Six alternating rounds per condition on a warm same-host connection measured
+128-byte echo median RTT of 28.31 µs without the rule and 28.53 µs with it.
+
 The sections below record earlier implementations and their verification. Current installation and operating requirements are in [SETUP.md](../SETUP.md).
 
 ## Gateway-local egress verification for PR #250

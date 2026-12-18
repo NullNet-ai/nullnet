@@ -9,6 +9,103 @@ const SET_NAME: &str = "nullnet_watched_ports";
 const QUEUE_NUM: &str = "0";
 const PROTOS: [&str; 2] = ["tcp", "udp"];
 
+/// Keep the queue socket open while dedicated edges can transmit.
+pub(super) fn segment_overlay() -> std::io::Result<nfq::Queue> {
+    use aya::{Ebpf, programs::SocketFilter};
+    use std::io;
+    const PIN: &str = "/sys/fs/bpf/nullnet-gso-v1";
+    const QUEUE: u16 = 244;
+
+    // NFQUEUE segments before checking capacity. A zero-length queue with
+    // FAIL_OPEN resumes each segment in-kernel, before TC encryption.
+    let mut queue = nfq::Queue::open()?;
+    queue.bind(QUEUE)?;
+    queue.set_recv_gso(QUEUE, false)?;
+    queue.set_copy_range(QUEUE, 1)?;
+    queue.set_queue_max_len(QUEUE, 0)?;
+    queue.set_fail_open(QUEUE, true)?;
+
+    crate::device_events::ensure_bpffs()?;
+    if !std::path::Path::new(PIN).try_exists()? {
+        let mut bpf = Ebpf::load(aya::include_bytes_aligned!(env!("NULLNET_BIN_PATH")))
+            .map_err(io::Error::other)?;
+        let filter: &mut SocketFilter = bpf
+            .program_mut("nullnet_gso")
+            .ok_or_else(|| io::Error::other("Missing GSO filter"))?
+            .try_into()
+            .map_err(io::Error::other)?;
+        filter.load().map_err(io::Error::other)?;
+        filter.pin(PIN).map_err(io::Error::other)?;
+    }
+    super::ensure_iptables_rule(
+        "mangle",
+        "-A",
+        &[
+            "POSTROUTING",
+            "-m",
+            "devgroup",
+            "--dst-group",
+            super::DEDICATED,
+            "-m",
+            "bpf",
+            "--object-pinned",
+            PIN,
+            "-j",
+            "NFQUEUE",
+            "--queue-num",
+            &QUEUE.to_string(),
+            "--queue-bypass",
+        ],
+    )?;
+    Ok(queue)
+}
+
+// Called only inside the netfilter preflight's private network namespace.
+pub(super) fn check_segmentation() -> std::io::Result<()> {
+    use std::{io, net::UdpSocket, os::fd::AsRawFd, time::Duration};
+
+    if !Command::new("ip")
+        .args(["link", "set", "lo", "up", "group", "0x4e000002"])
+        .status()?
+        .success()
+    {
+        return Err(io::Error::other("Cannot configure GSO preflight loopback"));
+    }
+    let socket = UdpSocket::bind("127.0.0.1:0")?;
+    socket.set_read_timeout(Some(Duration::from_secs(1)))?;
+    for (option, value) in [(libc::UDP_GRO, 1i32), (libc::UDP_SEGMENT, 500)] {
+        if unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_UDP,
+                option,
+                std::ptr::from_ref(&value).cast(),
+                size_of_val(&value) as _,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    // UDP_GRO keeps a loopback aggregate intact unless netfilter split it.
+    let send = || socket.send_to(&[1; 1000], socket.local_addr()?);
+    let mut buf = [0; 1000];
+    send()?;
+    if socket.recv(&mut buf)? != 1000 {
+        return Err(io::Error::other(
+            "GSO preflight did not produce an aggregate",
+        ));
+    }
+    let _queue = segment_overlay()?;
+    send()?;
+    for _ in 0..2 {
+        if socket.recv(&mut buf)? != 500 {
+            return Err(io::Error::other("Kernel did not segment before encryption"));
+        }
+    }
+    Ok(())
+}
+
 /// Install the static NFQUEUE plumbing in `mangle PREROUTING`:
 ///   1. `--ctstate ESTABLISHED,RELATED -j ACCEPT` at the top of the chain so
 ///      only the first packet of each new flow ever crosses userspace.

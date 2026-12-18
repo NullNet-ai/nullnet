@@ -526,6 +526,9 @@ Reserve queue 240, packet mark `0x4e6e0001`, conntrack mark bit `0x40000000`,
 routing table 51441 and chain `NN_TASK_EGRESS`
 inside those task namespaces. The hook remains while the task is registered. The route
 through the encrypted interface disappears when its egress network is retired.
+Reserve host NFQUEUE 244 and the bpffs pin `/sys/fs/bpf/nullnet-gso-v1` for
+dedicated edge segmentation. The iptables BPF matcher selects only GSO buffers.
+The kernel preflight verifies that Linux splits them before TC encryption without a userspace verdict.
 Reserve TC blocks 7801–7832 and interface names `nn-tc-0` through `nn-tc-15`
 for Nullnet's shared classifiers. These down dummy interfaces carry no traffic. Startup removes
 stale holders using their reserved name, group, and device type before rebuilding the classifiers.
