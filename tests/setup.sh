@@ -88,8 +88,10 @@ fi
   dependencies_ready=0
   apt-get() { echo "$*" >> "$root/packages"; }
   rustup() { echo "$*" >> "$root/tools"; }
+  PATH=/home/debian/.cargo/bin:/usr/bin:/bin
   prepare_node
   prepare_node
+  [[ :$PATH: == *:/usr/sbin:* && :$PATH: == *:/sbin:* && $PATH != *"/home/debian/"* ]]
   [[ $(grep -c '^update$' "$root/packages") == 1 ]]
   grep -q 'openssh-client' "$root/packages"
   grep -q 'toolchain install stable' "$root/tools"

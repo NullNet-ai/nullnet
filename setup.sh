@@ -178,7 +178,8 @@ checkout_node() {
 }
 
 prepare_node() {
-  export PATH="/root/.cargo/bin:$PATH" DEBIAN_FRONTEND=noninteractive
+  export PATH="/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  export DEBIAN_FRONTEND=noninteractive
   if [[ ${dependencies_ready:-} == 1 ]]; then return; fi
   apt-get update
   apt-get install -y ca-certificates curl git openssl openssh-client iproute2 build-essential pkg-config libssl-dev cmake

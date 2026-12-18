@@ -14,7 +14,7 @@ For multi-host setup, use a clean checkout at a commit available on GitHub.
 Existing worker checkouts must have the same commit and no tracked edits.
 Setup leaves local edits in place and stops if these checks fail.
 
-As root on the manager, run
+Use a root login shell (`sudo -i`) on the manager. Setup uses root's Cargo directory and the standard system paths.
 
 ```bash
 git clone https://github.com/NullNet-ai/nullnet.git /root/nullnet
