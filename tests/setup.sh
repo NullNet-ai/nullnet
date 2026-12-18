@@ -107,6 +107,7 @@ proc=.proc
 # Simulate the component installers, leaving each fixture checkout untouched.
 install_role() {
   local role=$1 pid selected=false
+  if [[ -f .offline ]]; then exit 255; fi
   if systemctl is-active --quiet "nullnet-$role"; then return; fi
   echo "${PWD##*/} $role" >> "$root/log"
   if [[ $role == server ]]; then
@@ -130,6 +131,7 @@ install_role() {
   touch "target/release/nullnet-$role"
   ln -sf "$PWD/target/release/nullnet-$role" ".proc/$pid/exe"
   touch ".running-$role"
+  if [[ $role == client && -f .disconnect ]]; then exit 255; fi
 }
 
 docker() { [[ $1 == info ]]; }
@@ -176,7 +178,7 @@ git() {
 }
 export -f git docker systemctl ss sleep ip
 if ! command -v flock >/dev/null; then
-  flock() { [[ $1 == -n && $2 == 9 && ! -e $state/locked ]]; }
+  flock() { [[ $1 == -w && $3 == 9 && ! -e $state/locked ]]; }
   export -f flock
 fi
 node_ssh() {
@@ -228,7 +230,26 @@ echo unrelated >> "$root/worker/README.md"
 expect_conflict 'Local changes on'
 grep -qx unrelated "$root/worker/README.md"
 cp "$root/before" "$root/worker/README.md"
+touch "$root/worker/.disconnect"
 initial | setup_cluster
+unlink "$root/worker/.disconnect"
+[[ -f .running-client ]]
+(
+  run_remote() { echo "$2" >> "$root/attempts"; return "${failure:-255}"; }
+  invalid remote worker preflight client
+  failure=13 invalid remote worker install client
+  [[ $(cat "$root/attempts") == $'preflight\ninstall' ]]
+  if (remote worker install client) 2>/dev/null; then fail "Ignored SSH outage"; fi
+  [[ $(grep -cx verify "$root/attempts") == 3 ]]
+)
+touch "$root/worker/.offline"
+set +e
+retry | (set -e; setup_cluster) > "$root/offline" 2>&1
+status=$?
+set -e
+[[ $status != 0 ]]
+grep -q 'did not become ready' "$root/offline"
+unlink "$root/worker/.offline"
 server=members/nullnet-server/.env
 [[ $(grep -Ec 'KEY=[a-f0-9]{64}$' "$server") == 4 ]]
 [[ $(grep KEY "$server" | cut -d= -f2 | sort -u | wc -l | tr -d ' ') == 4 ]]

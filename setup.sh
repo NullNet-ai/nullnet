@@ -109,7 +109,7 @@ publish() {
 deployment_lock() {
   mkdir -p "$state"
   exec 9>"$state/deploy.lock"
-  flock -n 9 || fail "Another deployment is running on $(hostname)"
+  flock -w "${1:-0}" 9 || fail "Another deployment is running on $(hostname)"
 }
 
 network_tools() {
@@ -251,7 +251,8 @@ node_ssh() {
   shift
   local -a identity=()
   if [[ -v use_setup_key[$host] ]]; then identity=(-i "$setup_key"); fi
-  ssh "${identity[@]}" -o BatchMode=yes -o StrictHostKeyChecking=yes -l root -- "$host" "$@"
+  ssh "${identity[@]}" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -l root -- "$host" "$@"
 }
 
 ensure_ssh() {
@@ -278,7 +279,21 @@ ensure_ssh() {
   node_ssh "$host" true </dev/null || fail "Non-interactive SSH failed for root@$host"
 }
 
-remote() {
+verify_node() {
+  local role
+  # The original SSH session may still be finishing its readiness check.
+  deployment_lock 70
+  cd "$repo"
+  [[ $(git rev-parse HEAD) == "$revision" ]] || fail "Checkout changed on $(hostname)"
+  cmp -s ca-cert.pem - <<< "$ca" || fail "CA mismatch on $(hostname)"
+  for role in "$@"; do
+    cmp -s "members/nullnet-$role/.env" - <<< "$settings" || fail "Missing or changed $role settings on $(hostname)"
+    wait_for_node "$role"
+    check_active "$role"
+  done
+}
+
+run_remote() {
   local host=$1 step=$2 remote_gateway=false
   shift 2
   if [[ $host == "$proxy_host" ]]; then remote_gateway=true; fi
@@ -289,12 +304,31 @@ remote() {
     printf 'gateway=%q\nproxy=%q\naddr=%q\ncontrol=%q\n' "$remote_gateway" "$proxy" "$addr" "$control"
     printf 'revision=%q\nsettings=%q\nca=%q\n' "$revision" "$settings" "$ca"
     declare -f fail deployment_lock checkout_node network_tools check_port check_active check_file preflight
-    declare -f publish prepare_node install_role install_node connected wait_for_node
-    echo 'deployment_lock'
-    echo 'checkout_node </dev/null'
-    printf 'preflight %s </dev/null\n' "$*"
-    if [[ $step == install ]]; then printf 'install_node %s </dev/null\n' "$*"; fi
+    declare -f publish prepare_node install_role install_node connected wait_for_node verify_node
+    if [[ $step == verify ]]; then
+      printf 'verify_node %s </dev/null\n' "$*"
+    else
+      echo 'deployment_lock'
+      echo 'checkout_node </dev/null'
+      printf 'preflight %s </dev/null\n' "$*"
+      if [[ $step == install ]]; then printf 'install_node %s </dev/null\n' "$*"; fi
+    fi
   } | node_ssh "$host" bash -s
+}
+
+remote() {
+  local host=$1 step=$2 status attempt
+  shift 2
+  for attempt in 0 1 2 3; do
+    if ((attempt)); then
+      echo "SSH interrupted on $host. Reconnecting to verify services..." >&2
+      sleep 2
+      step=verify
+    fi
+    if run_remote "$host" "$step" "$@"; then return 0; else status=$?; fi
+    [[ $step != preflight && $status == 255 ]] || return "$status"
+  done
+  fail "Could not verify $host after SSH disconnected. Check SSH access and rerun setup."
 }
 
 wait_for_server() {

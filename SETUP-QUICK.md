@@ -43,7 +43,9 @@ control TLS before distributing the public CA and control settings. It checks bo
 listeners and waits for each client to attach its firewall and open its control stream.
 Back up the server `.env`, database and `grpc-tls/` together.
 
-If interrupted, run `./setup.sh` again with the same hosts. It reuses the saved settings and
+If SSH drops during remote installation, setup makes up to three reconnect attempts.
+It continues only after verifying the remote configuration and running services.
+If setup stops, run `./setup.sh` again with the same hosts. It reuses the saved settings and
 keys, checks running services without restarting them and installs missing or stopped roles.
 It checks that each running process uses the installed executable. If an established CA
 is lost, restore it from backup before retrying.
