@@ -267,10 +267,10 @@ fn syscall_fd(number: libc::c_long, first: i32, second: i32) -> Result<OwnedFd> 
     Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
-fn ensure_bpffs() -> Result<()> {
+pub(crate) fn ensure_bpffs() -> io::Result<()> {
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
     if unsafe { libc::statfs(c"/sys/fs/bpf".as_ptr(), stat.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error().into());
+        return Err(io::Error::last_os_error());
     }
     if unsafe { stat.assume_init() }.f_type != 0xcafe4a11
         && unsafe {
@@ -283,7 +283,7 @@ fn ensure_bpffs() -> Result<()> {
             )
         } != 0
     {
-        return Err(io::Error::last_os_error().into());
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }

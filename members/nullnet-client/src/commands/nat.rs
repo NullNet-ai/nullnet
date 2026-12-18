@@ -147,10 +147,10 @@ pub(crate) fn check_kernel() -> io::Result<()> {
             nft.update(Key::Backend(Ipv4Addr::UNSPECIFIED, 80), target, add)?;
             nft.gateway(Ipv4Addr::new(192, 0, 2, 0), add)?;
         }
-        Ok(())
+        super::nfqueue::check_segmentation()
     })
     .join()
-    .expect("NAT preflight panicked")
+    .expect("Netfilter preflight panicked")
 }
 
 type Ctx = *mut c_void;
