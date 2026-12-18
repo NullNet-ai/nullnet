@@ -1,0 +1,32 @@
+name: Nullnet installer E2E
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Optional full Nullnet commit SHA (defaults to the selected branch or tag)
+        required: false
+        type: string
+permissions:
+  contents: read
+jobs:
+  installer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      NULLNET_SHA: ${{ inputs.commit || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.NULLNET_LAB_READ_TOKEN || github.token }}
+          repository: NullNet-ai/nullnet-lab
+          ref: main
+          persist-credentials: false
+      - name: Prepare two fresh Swarm nodes
+        run: bash scripts/installer-e2e.sh prepare
+      - name: Run setup on the manager and recover from a worker SSH disconnect
+        run: bash scripts/installer-e2e.sh install
+      - name: Rerun setup and verify configuration and services are unchanged
+        run: bash scripts/installer-e2e.sh retry
+      - name: Stop workload VMs
+        if: always()
+        run: if test -f scripts/hosted-nodes.sh; then bash scripts/hosted-nodes.sh stop; fi
