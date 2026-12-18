@@ -16,3 +16,4 @@ members/nullnet-server/certs
 members/nullnet-server/grpc-tls
 __pycache__/
 *.pyc
+/ca-cert.pem

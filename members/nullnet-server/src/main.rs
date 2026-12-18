@@ -42,7 +42,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::{panic, process};
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 
-const PORT: u16 = 50051;
 /// Default path for the SQLite database; override with `DATABASE_URL`.
 const DEFAULT_DATABASE_URL: &str = "/var/nullnet/data/nullnet.db";
 
@@ -65,7 +64,11 @@ async fn main() -> Result<(), Error> {
     //     println!("Failed to redirect stdout and stderr to file, logs will be printed to console");
     // }
 
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), PORT);
+    let port = std::env::var("CONTROL_SERVICE_PORT")
+        .unwrap_or_else(|_| "50051".to_string())
+        .parse::<std::num::NonZeroU16>()
+        .handle_err(location!())?;
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port.get());
 
     // cert private keys are encrypted at rest with this key; fail fast if absent
     crypto::init_from_env()?;

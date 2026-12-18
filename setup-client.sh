@@ -1,4 +1,5 @@
 #!/bin/bash
+set -euo pipefail
 
 configure_conntrack() {
   local conntrack_limit
@@ -25,21 +26,16 @@ configure_hotplug() {
   udevadm control --reload
 }
 
-apt-get update && \
-apt-get install -y iproute2 util-linux iptables libnftables1 conntrack ipset unzip build-essential kmod procps udev && \
-configure_conntrack && \
-configure_network_manager && \
-configure_hotplug && \
-{ command -v protoc >/dev/null || { \
-  curl -OL https://github.com/google/protobuf/releases/download/v3.20.3/protoc-3.20.3-linux-x86_64.zip && \
-  unzip -o protoc-3.20.3-linux-x86_64.zip -d protoc3 && \
-  mv protoc3/bin/* /usr/local/bin/ && \
-  mv protoc3/include/* /usr/local/include/ ; }; } && \
-cargo install cargo-binstall && \
-cargo binstall -y bpf-linker && \
-git pull && \
-cargo xtask build --release && \
-members/nullnet-client/check-kernel.sh target/release/nullnet-client && \
-cp members/nullnet-client/nullnet-client.service /etc/systemd/system/ && \
-systemctl enable nullnet-client && \
+apt-get update
+apt-get install -y iproute2 util-linux iptables libnftables1 conntrack ipset protobuf-compiler build-essential kmod procps udev
+configure_conntrack
+configure_network_manager
+configure_hotplug
+cargo install cargo-binstall
+cargo binstall -y bpf-linker
+if [[ ${NULLNET_SKIP_PULL:-} != 1 ]]; then git pull; fi
+cargo xtask build --release
+members/nullnet-client/check-kernel.sh target/release/nullnet-client
+cp members/nullnet-client/nullnet-client.service /etc/systemd/system/
+systemctl enable nullnet-client
 systemctl restart nullnet-client

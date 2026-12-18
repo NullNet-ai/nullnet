@@ -271,6 +271,7 @@ async fn main() -> Result<(), Error> {
     tokio::spawn(async move {
         if let Err(e) = control_channel(
             grpc_server2,
+            firewall_policy.egress_gateway,
             rtnetlink_handle,
             triggers_state_cc,
             host_mappings_state,

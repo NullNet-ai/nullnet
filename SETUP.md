@@ -24,12 +24,18 @@ plus the shared gRPC interface.
 
 ## Prerequisites
 
-- install Rust
+For a new deployment, follow [Quick setup](SETUP-QUICK.md). The manager wizard installs Rust
+and the build dependencies on each host, creates the environment files, and distributes the CA.
+The component instructions below also support manual installation.
+
+- For manual installation, install Rust
   ```
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   ```
 
-The verified client platform is Debian 13 amd64 with Linux `6.12.121+deb13-amd64`. Client kernels must load the supplied TC classifiers, including bounded BPF loops, BTF-typed spin locks and hash-of-maps policy shards. Cross-host ingress needs metadata VXLAN with VNI filtering and GBP. Gateway-local task interception needs cgroup v2, the iptables cgroup path matcher and NFQUEUE. The client also uses the iptables u32 matcher. Kernel version alone does not establish compatibility.
+The setup scripts use APT to install packages and systemd to manage services.
+
+Linux client kernels must load the supplied TC classifiers, including bounded BPF loops, BTF-typed spin locks and hash-of-maps policy shards. Cross-host ingress needs metadata VXLAN with VNI filtering and GBP. Gateway-local task interception needs cgroup v2, the iptables cgroup path matcher and NFQUEUE. The client also uses the iptables u32 matcher. Kernel version alone does not establish compatibility.
 
 Run this as root to check a candidate client before activation:
 
@@ -42,6 +48,20 @@ The check loads the embedded programs, publishes and releases one page of all fo
 The repository should be cloned under `/root` so the provided `setup-*.sh` scripts and
 `.service` units work without changes.
 Run the setup scripts as root. The supplied systemd services also run as root; privileged commands execute directly without sudo.
+
+## Manager setup
+
+The [setup wizard](SETUP-QUICK.md) checks root SSH access before installation.
+Verify each host fingerprint. Use SSH aliases for custom ports and load passphrase-protected
+keys into your SSH agent. If needed, setup generates a key and tries `ssh-copy-id`.
+For key-only hosts, authorize the manager's `/root/.ssh/nullnet_setup_ed25519.pub`
+in the remote root account's `authorized_keys` through a trusted login, then retry.
+
+Setup clones the manager's commit on new hosts. Use a clean checkout published to GitHub.
+Existing remote checkouts must match that commit and have no tracked edits.
+If SSH drops during installation, setup tries to reconnect three times and verifies the
+remote services before continuing. Reruns reuse saved settings and keys.
+Back up the server `.env`, database and `grpc-tls/` together.
 
 ## Upgrades
 
@@ -81,6 +101,8 @@ old clients before replacing the server, and start all clients on the matching r
 
 - set environment variables (in `members/nullnet-server/.env`)
   ```
+  CONTROL_SERVICE_ADDR=192.168.1.100          # used for the control certificate SAN
+  CONTROL_SERVICE_PORT=50051                  # optional, match on all clients and proxies
   CERT_ENCRYPTION_KEY=<32 raw bytes or 64 hex chars>
   JWT_SIGNING_KEY=<32 raw bytes or 64 hex chars>
   MFA_ENCRYPTION_KEY=<32 raw bytes or 64 hex chars>

@@ -4,6 +4,8 @@ After=network.target
 
 [Service]
 Type=simple
+RuntimeDirectory=nullnet-client
+Environment=NULLNET_READY_FILE=/run/nullnet-client/ready
 WorkingDirectory=/root/nullnet/members/nullnet-client
 EnvironmentFile=/root/nullnet/members/nullnet-client/.env
 ExecStart=/root/nullnet/target/release/nullnet-client
