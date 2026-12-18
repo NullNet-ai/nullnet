@@ -4,7 +4,7 @@ All Nullnet releases with the relative changes are documented in this file.
 
 ## [UNRELEASED]
 ### Added
-- Run `./setup.sh` on the manager to configure and install Nullnet across hosts, distribute the control CA, and recover from SSH interruptions during client startup ([#260](https://github.com/NullNet-ai/nullnet/pull/260)).
+- Run `./setup.sh` on the manager to install Nullnet across hosts with automatic CA distribution, SSH recovery and a final success or failure summary ([#260](https://github.com/NullNet-ai/nullnet/pull/260)).
 - Configure SendGrid delivery for persisted warning and error events from the Events page, with encrypted API-key storage ([#247](https://github.com/NullNet-ai/nullnet/pull/247)).
 - Report active-edge neighbor failures and recoveries with bounded route, link, underlay, MACsec, and XFRM counter snapshots, plus backend and egress setup timeouts, in the journal and Events page ([#223](https://github.com/NullNet-ai/nullnet/pull/223)).
 - Add per-stack observation mode with all-to-all backend triggers and configuration suggestions ([#194](https://github.com/NullNet-ai/nullnet/pull/194))

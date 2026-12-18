@@ -106,6 +106,25 @@ mkdir "$state"
 ready_file=.ready
 database=.database
 proc=.proc
+(
+  mkdir "$root/commands"
+  cd "$root/commands"
+  echo 'modprobe nf_conntrack' > setup-client.sh
+  prepare_node() { PATH=$PWD; }
+  systemctl() { return 1; }
+  addr=10.1.1.1
+  stage="Install client"
+  set +e
+  (set -e; trap 'setup_exit "$?"' EXIT; install_role client) > "$root/failed" 2>&1
+  status=$?
+  set -e
+  [[ $status == 127 ]]
+  grep -Fxq 'Failed in setup-client.sh: modprobe nf_conntrack' "$root/failed"
+  grep -Fxq '=== NULLNET SETUP FAILED ===' "$root/failed"
+  grep -Fxq 'Host: 10.1.1.1' "$root/failed"
+  grep -Fxq 'Stage: Install client' "$root/failed"
+  grep -Fxq 'Exit code: 127' "$root/failed"
+)
 # Simulate the component installers, leaving each fixture checkout untouched.
 install_role() {
   local role=$1 pid selected=false
@@ -233,7 +252,10 @@ expect_conflict 'Local changes on'
 grep -qx unrelated "$root/worker/README.md"
 cp "$root/before" "$root/worker/README.md"
 touch "$root/worker/.disconnect"
-initial | setup_cluster
+initial | setup_cluster > "$root/success"
+tail -6 "$root/success" | grep -Fxq '=== NULLNET SETUP SUCCESS ==='
+grep -Fxq 'Clients ready: 10.1.1.1 worker gateway' "$root/success"
+grep -Fxq 'UI: https://10.1.1.1:8080' "$root/success"
 unlink "$root/worker/.disconnect"
 [[ -f .running-client ]]
 (
@@ -246,11 +268,14 @@ unlink "$root/worker/.disconnect"
 )
 touch "$root/worker/.offline"
 set +e
-retry | (set -e; setup_cluster) > "$root/offline" 2>&1
+retry | (set -e; trap 'setup_exit "$?"' EXIT; setup_cluster) > "$root/offline" 2>&1
 status=$?
 set -e
 [[ $status != 0 ]]
 grep -q 'did not become ready' "$root/offline"
+grep -Fxq 'Host: worker' "$root/offline"
+grep -Fxq 'Stage: Remote verify (client)' "$root/offline"
+if grep -q 'SETUP SUCCESS' "$root/offline"; then fail "False success"; fi
 unlink "$root/worker/.offline"
 server=members/nullnet-server/.env
 [[ $(grep -Ec 'KEY=[a-f0-9]{64}$' "$server") == 4 ]]

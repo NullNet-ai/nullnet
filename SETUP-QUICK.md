@@ -41,6 +41,8 @@ Setup shares the per-host lock used by rolling deployments. It installs Rust
 and build dependencies, generates four independent server keys and verifies the UI and
 control TLS before distributing the public CA and control settings. It checks both proxy
 listeners and waits for each client to attach its firewall and open its control stream.
+The final success summary lists the verified control endpoint, proxy, clients and UI.
+On failure, check the host, stage and exit code in the summary and the error just above it.
 Back up the server `.env`, database and `grpc-tls/` together.
 
 If SSH drops during remote installation, setup makes up to three reconnect attempts.
