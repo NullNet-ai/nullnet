@@ -56,15 +56,13 @@ ports() {
 ssh_ports() { ports "$1" && [[ ,$1, == *,22,* ]]; }
 
 configure() {
-  ask addr "Control service IPv4" "" ipv4
-  ask control "Control port (avoid SSH, web, UI and Swarm ports)" 50051 control_port
-  ask ui "UI TLS domain (blank for self-signed)" "" domain
-  ask proxy "Proxy IPv4" "$addr" ipv4
+  ask control "Control port" 50051 control_port
+  ask ui "UI TLS domain [self-signed]" "" domain
   ask sessions "Session retention days" 7 days
   ask events "Event retention days" 7 days
   echo "Global firewall lists. Include custom SSH ports and any additional application ports."
   echo "Enter - for an empty list except inbound TCP."
-  ask in_tcp "Inbound TCP (keep 22 for SSH)" 22,80,443,2377,7946,8000,8080,9001,9443 ssh_ports
+  ask in_tcp "Inbound TCP" 22,80,443,2377,7946,8000,8080,9001,9443 ssh_ports
   ask in_udp "Inbound UDP" 68,4789,7946 ports
   ask out_tcp "Outbound TCP" "22,53,80,443,2377,7946,9001,$control" ports
   ask out_udp "Outbound UDP" 53,67,123,4789,7946 ports
@@ -314,6 +312,22 @@ wait_for_server() {
   fail "Control TLS or UI health check failed. Check journalctl -u nullnet-server"
 }
 
+add_target() {
+  local host=$1
+  [[ $host =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || fail "Invalid SSH host $host"
+  [[ ! -v seen[$host] ]] || fail "Duplicate SSH host $host"
+  if ((${#targets[@]} == 0)); then
+    if ! command -v ssh-copy-id >/dev/null; then
+      apt-get update
+      apt-get install -y openssh-client
+    fi
+    git diff --quiet HEAD -- || fail "Multi-host setup needs a clean manager checkout at a published commit."
+  fi
+  ensure_ssh "$host"
+  seen[$host]=1
+  targets+=("$host")
+}
+
 setup_cluster() {
   local server=members/nullnet-server/.env host proxy_host="" revision settings="" ca=""
   local setup_key="$HOME/.ssh/nullnet_setup_ed25519"
@@ -336,22 +350,19 @@ setup_cluster() {
   else
     [[ ! -e $database && ! -e members/nullnet-server/grpc-tls ]] ||
       fail "Existing installation. Restore the original server .env before continuing."
-    configure
+    ask addr "Control service IPv4" "" ipv4
   fi
+  read -r -a workers -p "Additional client SSH hosts [none]: "
+  for host in "${workers[@]}"; do add_target "$host"; done
+  if [[ ! -f $server ]]; then ask proxy "Proxy IPv4" "$addr" ipv4; fi
   if [[ $proxy != "$addr" ]]; then
-    ask proxy_host "Remote proxy SSH host (also runs a client)" "$proxy" domain
-    targets+=("$proxy_host")
+    ask proxy_host "Remote proxy SSH host" "$proxy" domain
+    add_target "$proxy_host"
   else
     gateway=true
     local_roles=(proxy client)
   fi
-  read -r -a workers -p "Additional client SSH hosts (space-separated, blank for none): "
-  targets+=("${workers[@]}")
-  for host in "${targets[@]}"; do
-    [[ $host =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || fail "Invalid SSH host $host"
-    [[ ! -v seen[$host] ]] || fail "Duplicate SSH host $host"
-    seen[$host]=1
-  done
+  if [[ ! -f $server ]]; then configure; fi
   settings=$(printf 'CONTROL_SERVICE_ADDR=%s\nCONTROL_SERVICE_PORT=%s' "$addr" "$control")
   # The server writes the public CA before its key. Only an unpublished CA can be retried.
   local ca_key=${cert%/*}/ca-key.pem
@@ -360,16 +371,8 @@ setup_cluster() {
   elif [[ -e $ca_key || ( -e $cert && ! -f $pending ) ]]; then
     fail "Restore the original control CA pair"
   fi
-  if ((${#targets[@]})); then
-    if ! command -v ssh-copy-id >/dev/null; then
-      apt-get update
-      apt-get install -y openssh-client
-    fi
-    git diff --quiet HEAD -- || fail "Multi-host setup needs a clean manager checkout at a published commit."
-  fi
   preflight server "${local_roles[@]}"
   for host in "${targets[@]}"; do
-    ensure_ssh "$host"
     if [[ $host == "$proxy_host" ]]; then
       remote "$host" preflight proxy client
     else

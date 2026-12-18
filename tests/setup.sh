@@ -18,10 +18,8 @@ invalid ssh_ports 80,443
 invalid ports 22,,443
 invalid domain https://example.com
 configure <<'INPUT'
-10.1.1.1
 52099
 ui.example.com
-
 7
 9
 
@@ -29,7 +27,7 @@ ui.example.com
 
 -
 INPUT
-[[ $proxy == "$addr" && $events == 9 && -z $in_udp && -z $out_udp ]]
+[[ $events == 9 && -z $in_udp && -z $out_udp ]]
 [[ ,$out_tcp, == *,22,* && $out_tcp == *,52099 ]]
 [[ ,$in_tcp, == *,2377,7946,* ]]
 
@@ -186,9 +184,17 @@ node_ssh() {
   sed -e "s|^repo=.*|repo=$root/$1|" -e "s|^state=.*|state=$root/$1-state|" | bash -s
 }
 initial() {
-  printf '10.1.1.1\n\n\n10.1.1.2\n\n\n\n\n\n\ngateway\nworker\n'
+  printf '10.1.1.1\nworker\n10.1.1.2\ngateway\n\n\n\n\n\n\n\n\n'
 }
-retry() { printf 'gateway\nworker\n'; }
+retry() { printf 'worker\ngateway\n'; }
+
+(
+  ensure_ssh() { fail "SSH denied for $1"; }
+  if printf '10.1.1.1\nworker\n' | setup_cluster > "$root/early" 2>&1; then
+    fail "Accepted unreachable worker"
+  fi
+  grep -qx 'SSH denied for worker' "$root/early"
+)
 
 command git clone -q --shared . "$root/worker"
 expect_conflict() {
@@ -244,6 +250,8 @@ retry | setup_cluster
 echo 'worker client' >> "$root/expected"
 cmp "$root/log" "$root/expected"
 
+addr=10.1.1.1
+proxy=$addr
 check_active client
 mv target/release/nullnet-client target/release/old-client
 touch target/release/nullnet-client
@@ -271,7 +279,7 @@ invalid connected client 123
   cd "$repo"
   touch .interrupt
   set +e
-  printf '10.0.0.1\n52109\n\n\n\n\n\n\n\n\n\n' | (set -e; setup_cluster)
+  printf '10.0.0.1\n\n\n52109\n\n\n\n\n\n\n\n' | (set -e; setup_cluster)
   status=$?
   set -e
   [[ $status == 13 && -e .database && -e members/nullnet-server/grpc-tls/.initializing ]]

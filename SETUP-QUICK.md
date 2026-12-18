@@ -22,19 +22,18 @@ cd /root/nullnet
 ./setup.sh
 ```
 
-1. Enter the manager's reachable IPv4 address and control port (default `50051`).
-   Leave the UI domain blank for self-signed TLS. The proxy defaults to the manager.
-   For a separate proxy, enter its IP and SSH host when prompted. Use the source IP
-   the manager sees for that proxy. Setup checks the route and the assigned gateway role.
-2. Review retention (seven days each for sessions and events) and the global firewall lists.
+1. Enter the manager's reachable IPv4 address, then space-separated worker SSH hosts.
+   Omit the manager and proxy, which also run clients. Leave blank for no workers.
+   Setup checks root SSH access to each worker immediately.
+2. The proxy defaults to the manager. For a separate proxy, enter its source IP as
+   seen by the manager and its SSH host. Setup checks SSH access before continuing.
+3. Choose the control port (default `50051`). Leave the UI domain blank for self-signed TLS.
+   Review retention (seven days each for sessions and events) and the global firewall lists.
    Defaults cover SSH, HTTP(S), the UI, Swarm, DNS, NTP, DHCP and control traffic.
    Portainer defaults allow inbound TCP 9443 (UI), 8000 (Edge tunnel) and 9001 (Agent),
    plus outbound TCP 9001 from the server to agents. Remove unused ports.
    **Add custom SSH ports and any ports your stack needs before enabling clients.**
-   Enter `-` to clear a list
-   other than inbound TCP, which must keep SSH port 22.
-3. Enter space-separated worker SSH hosts. Omit the manager and proxy, which also run
-   clients. Leave blank for no additional workers.
+   Enter `-` to clear a list other than inbound TCP, which must keep SSH port 22.
 
 Setup clones the manager's revision into `/root/nullnet` on new hosts. It checks every
 host for conflicting configuration, CA files and occupied ports before starting services.
