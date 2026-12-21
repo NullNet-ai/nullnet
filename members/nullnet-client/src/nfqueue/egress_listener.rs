@@ -227,9 +227,22 @@ async fn decide_verdict(ctx: &EgressCtx, flow: Option<Flow>) -> Decision {
     let Flow { src_ip, dst_ip, .. } = flow;
     // Only brokered initiators are held; anything we can't map to a registered
     // container (host process, unmapped source) passes through unaltered.
-    let Some(container) = ctx.cache.get(src_ip) else {
+    let Some(container) = ctx.cache.egress_owner(src_ip) else {
         return Decision::untracked(Verdict::Accept);
     };
+
+    // Gateway-local traffic already owns an edge and is counted in its source namespace.
+    if container.starts_with('/') {
+        let active = matches!(
+            ctx.triggers_state.state(&container, EGRESS_TRIGGER_PORT),
+            TriggerState::Active
+        );
+        return Decision::untracked(if active && policy_allows(ctx, &container, dst_ip).await {
+            Verdict::Accept
+        } else {
+            Verdict::Drop
+        });
+    }
 
     // Country-policy gate, before the trigger machinery: a denied flow gets no
     // edge/steering work. Recorded either way (with the blocked flag) so every

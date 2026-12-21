@@ -448,6 +448,15 @@ async fn handle_vxlan_setup(
             } else {
                 Ok(false)
             };
+            let result = if matches!(result, Ok(true))
+                && local_gateway
+                && message.docker_container.is_some()
+                && !bridge_cache.bind_process_egress(&ns_name, ns_net.ip(), source_key.clone())
+            {
+                Err(std::io::Error::other("missing process egress overlay"))
+            } else {
+                result
+            };
             if !matches!(result, Ok(true)) {
                 let error = format!("process egress setup failed: {result:?}");
                 fire_event(

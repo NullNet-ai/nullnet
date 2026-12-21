@@ -45,6 +45,7 @@ struct AddressOwners {
 }
 
 struct OverlayOwner {
+    process_egress: Option<String>,
     namespace: String,
     container: String,
 }
@@ -205,13 +206,34 @@ impl BridgeIpCache {
     }
 
     pub fn get(&self, ip: Ipv4Addr) -> Option<String> {
+        self.owner(ip, |o| &o.container)
+    }
+
+    fn owner(&self, ip: Ipv4Addr, select: impl FnOnce(&OverlayOwner) -> &String) -> Option<String> {
         let owners = self.inner.read().unwrap();
         owners
             .overlays
             .get(&ip)
-            .map(|owner| &owner.container)
+            .map(select)
             .or_else(|| owners.docker.get(&ip))
             .cloned()
+    }
+
+    pub(crate) fn bind_process_egress(&self, namespace: &str, ip: Ipv4Addr, key: String) -> bool {
+        let mut owners = self.inner.write().unwrap();
+        let Some(owner) = owners
+            .overlays
+            .get_mut(&ip)
+            .filter(|o| o.namespace == namespace)
+        else {
+            return false;
+        };
+        owner.process_egress = Some(key);
+        true
+    }
+
+    pub(crate) fn egress_owner(&self, ip: Ipv4Addr) -> Option<String> {
+        self.owner(ip, |o| o.process_egress.as_ref().unwrap_or(&o.container))
     }
 
     /// Docker-managed addresses retain the policy-reload conntrack flush scope.
@@ -236,6 +258,12 @@ impl BridgeIpCache {
             .docker
             .keys()
             .copied()
+            .chain(
+                owners
+                    .overlays
+                    .iter()
+                    .filter_map(|(ip, o)| o.process_egress.as_ref().map(|_| *ip)),
+            )
             .chain(owners.encrypted_egress.values().map(|(_, ip)| *ip))
             .collect()
     }
@@ -262,6 +290,7 @@ impl BridgeIpCache {
         self.inner.write().unwrap().overlays.insert(
             ip,
             OverlayOwner {
+                process_egress: None,
                 namespace: namespace.into(),
                 container: container.into(),
             },
@@ -281,6 +310,7 @@ impl BridgeIpCache {
         owners.overlays.insert(
             local_ip,
             OverlayOwner {
+                process_egress: None,
                 namespace: namespace.into(),
                 container: container.into(),
             },
@@ -813,6 +843,24 @@ mod tests {
         let addresses: HashSet<_> = cache.owned_ips().into_keys().collect();
         assert_eq!(addresses, HashSet::from([bridge, overlay]));
         assert_eq!(cache.ips(), vec![bridge]);
+    }
+
+    #[test]
+    fn process_egress_follows_the_exact_overlay_until_retirement() {
+        let cache = BridgeIpCache::new();
+        let a = Ipv4Addr::new(10, 0, 3, 43);
+        let b = Ipv4Addr::new(10, 0, 3, 51);
+        cache.add_overlay("ns_101_c", a, "task");
+        cache.add_overlay("ns_102_c", b, "task");
+        assert!(cache.bind_process_egress("ns_101_c", a, "/task/api".into()));
+        assert!(cache.bind_process_egress("ns_102_c", b, "/task/worker".into()));
+        assert!(!cache.bind_process_egress("ns_101_c", b, "/task/api".into()));
+        assert_eq!(cache.egress_owner(a).as_deref(), Some("/task/api"));
+        assert_eq!(cache.get(a).as_deref(), Some("task"));
+        cache.remove_overlay("ns_101_c");
+        assert_eq!(cache.egress_owner(a), None);
+        assert_eq!(cache.egress_owner(b).as_deref(), Some("/task/worker"));
+        assert_eq!(cache.policy_ips(), vec![b]);
     }
 
     #[test]
