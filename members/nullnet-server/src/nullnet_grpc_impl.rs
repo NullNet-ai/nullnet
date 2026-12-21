@@ -251,20 +251,7 @@ fn build_http_route_bundle(stacks: &StackMap, routes: &RouteMap) -> HttpRouteBun
     }
 }
 
-/// Build the trigger config for one node: the triggers of the services it
-/// declared as hosting, each carrying the real container names hosting that
-/// service *there*.
-///
-/// The client's NFQUEUE watch is a destination-port match, so a watched port
-/// catches every container on the node. The container list is what lets it tell
-/// the declaring service's own traffic from a co-located container that merely
-/// talks to the same port — the latter used to be attributed to the declaring
-/// service, rejected by `handle_backend_trigger`, and dropped.
-///
-/// A service the node hosts as a bare process contributes no containers and is
-/// skipped: its trigger can never fire (the NFQUEUE path passes host traffic
-/// straight through), and shipping it would claim the port with an owner that
-/// matches every container instead of none.
+/// A service has one selector. An empty container list denotes a host process.
 pub(crate) fn build_service_triggers(
     services: &StackMap,
     declared: &ReportedServicesByStack,
@@ -285,7 +272,6 @@ pub(crate) fn build_service_triggers(
 
     let mut service_triggers: Vec<ServiceTrigger> = containers_by_service
         .into_iter()
-        .filter(|(_, containers)| !containers.is_empty())
         .filter_map(|((stack, name), mut containers)| {
             let triggers = services.get(stack)?.get(name).map(ServiceInfo::triggers)?;
             if triggers.is_empty() {
@@ -854,15 +840,13 @@ impl NullnetGrpcImpl {
             .await?;
         drop(index);
 
-        // Reap egress edges whose initiator container is no longer running on
-        // this node (container died / dereg'd while the node stayed up).
-        let live_containers: HashSet<String> = service_list_by_stack
+        let live: HashSet<_> = service_list_by_stack
             .values()
             .flatten()
-            .filter_map(|(_, _, dc)| dc.clone())
+            .map(|(name, _, container)| (name.clone(), container.clone()))
             .collect();
         self.orchestrator
-            .teardown_egress_edges_for_missing_containers(sender_ip, &live_containers)
+            .teardown_missing_egress_sources(sender_ip, &live)
             .await;
 
         let guard = self.services.read().await;
@@ -872,8 +856,14 @@ impl NullnetGrpcImpl {
             ingress_allow_ports(&guard, Some(sender_ip) == *PROXY_IP);
         Ok(Response::new(ServicesListResponse {
             sources: discovery.sources,
+            process_containers: discovery.process_containers,
+            process_egress: PROXY_IP.is_some(),
             local_encrypted_egress_containers: if Some(sender_ip) == *PROXY_IP {
-                live_containers.into_iter().collect()
+                live.into_iter()
+                    .filter_map(|(_, container)| container)
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect()
             } else {
                 Vec::new()
             },
@@ -1101,10 +1091,7 @@ impl NullnetGrpcImpl {
         Ok(Response::new(Empty {}))
     }
 
-    /// Resolve `(sender_ip, container)` to a registered replica of
-    /// `service_name`. Same rule as `handle_backend_trigger`: prefer the
-    /// `(ip, container)` match, fall back to IP-only only when the caller
-    /// supplied no container.
+    /// Liveness and setup must address exactly the same replica.
     async fn resolve_trigger_replica(
         &self,
         service_name: &str,
@@ -1119,15 +1106,7 @@ impl NullnetGrpcImpl {
         let replica = reg
             .replicas()
             .iter()
-            .find(|r| {
-                r.ip() == sender_ip && container.is_some_and(|c| r.docker_container() == Some(c))
-            })
-            .or_else(|| {
-                container
-                    .is_none()
-                    .then(|| reg.replicas().iter().find(|r| r.ip() == sender_ip))
-                    .flatten()
-            })?;
+            .find(|r| r.matches_identity(sender_ip, container))?;
         Some((replica.ip(), replica.docker_container().map(String::from)))
     }
 
@@ -1157,10 +1136,7 @@ impl NullnetGrpcImpl {
                 ServiceInfo::Registered(reg) => reg
                     .replicas()
                     .iter()
-                    .find(|r| {
-                        r.ip() == sender_ip
-                            && initiator_container.is_none_or(|c| r.docker_container() == Some(c))
-                    })
+                    .find(|r| r.matches_identity(sender_ip, initiator_container))
                     .map(|replica| (reg, replica)),
                 ServiceInfo::Unregistered(_) => None,
             };
@@ -1355,7 +1331,7 @@ impl NullnetGrpcImpl {
         } else {
             Some(req.initiator_container)
         };
-        self.handle_egress_trigger(sender_ip, container.as_deref())
+        self.handle_egress_trigger(sender_ip, container.as_deref(), &req.service_name)
             .await?;
         Ok(Response::new(Empty {}))
     }
@@ -1372,9 +1348,14 @@ impl NullnetGrpcImpl {
 
         let req = request.into_inner();
         let container = (!req.initiator_container.is_empty()).then_some(req.initiator_container);
-        self.orchestrator
-            .set_egress_liveness(sender_ip, container, req.active)
-            .await;
+        if let Some((_, service, _, _)) = self
+            .resolve_registered_replica(sender_ip, container.as_deref(), &req.service_name)
+            .await
+        {
+            self.orchestrator
+                .set_egress_liveness(sender_ip, container, service, req.active)
+                .await;
+        }
         Ok(Response::new(Empty {}))
     }
 
@@ -1382,6 +1363,7 @@ impl NullnetGrpcImpl {
         &self,
         sender_ip: IpAddr,
         initiator_container: Option<&str>,
+        requested: &str,
     ) -> Result<(), RoutingFailure> {
         routine_log!(
             "Received egress trigger from {sender_ip} (container: {})",
@@ -1394,7 +1376,7 @@ impl NullnetGrpcImpl {
         };
 
         let Some((initiator_stack, initiator_name, initiator_ip, initiator_docker)) = self
-            .resolve_registered_replica(sender_ip, initiator_container)
+            .resolve_registered_replica(sender_ip, initiator_container, requested)
             .await
         else {
             return Err(self
@@ -1504,14 +1486,13 @@ impl NullnetGrpcImpl {
         services: &'a StackMap,
         sender_ip: IpAddr,
         container: Option<&str>,
+        requested: &str,
     ) -> Option<(&'a str, &'a str, &'a ServiceInfo)> {
         let mut matches = services.iter().flat_map(|(stack, entries)| {
             entries.iter().filter_map(move |(name, service)| {
-                service.has_replica(sender_ip, container).then_some((
-                    stack.as_str(),
-                    name.as_str(),
-                    service,
-                ))
+                ((requested.is_empty() || name == requested)
+                    && service.has_replica(sender_ip, container))
+                .then_some((stack.as_str(), name.as_str(), service))
             })
         });
         let owner = matches.next()?;
@@ -1522,9 +1503,11 @@ impl NullnetGrpcImpl {
         &self,
         sender_ip: IpAddr,
         initiator_container: Option<&str>,
+        requested: &str,
     ) -> Option<(String, String, IpAddr, Option<String>)> {
         let guard = self.services.read().await;
-        let (stack, name, _) = Self::unique_egress_owner(&guard, sender_ip, initiator_container)?;
+        let (stack, name, _) =
+            Self::unique_egress_owner(&guard, sender_ip, initiator_container, requested)?;
         Some((
             stack.to_owned(),
             name.to_owned(),
@@ -1544,12 +1527,7 @@ impl NullnetGrpcImpl {
             .ip();
 
         let entries = request.into_inner().entries;
-        // Resolve each distinct container once per batch to the canonical
-        // (ip, docker) key `ensure_egress_edge` uses, so each destination lands on
-        // its own initiator's edge (not a co-located replica's). Unregistered
-        // senders resolve to None → their entries are dropped.
-        let mut resolved: HashMap<Option<String>, Option<(IpAddr, Option<String>)>> =
-            HashMap::new();
+        let mut resolved = HashMap::new();
         for entry in entries {
             let Ok(dst_ip) = entry.dst_ip.parse::<Ipv4Addr>() else {
                 continue; // malformed destination — skip
@@ -1559,21 +1537,19 @@ impl NullnetGrpcImpl {
             } else {
                 Some(entry.initiator_container)
             };
-            let edge_id = if let Some(cached) = resolved.get(&container) {
-                cached.clone()
-            } else {
-                let r = self
-                    .resolve_registered_replica(sender_ip, container.as_deref())
-                    .await
-                    .map(|(_, _, ip, docker)| (ip, docker));
-                resolved.insert(container.clone(), r.clone());
-                r
-            };
-            if let Some((initiator_ip, initiator_docker)) = edge_id {
+            let key = (container, entry.service_name);
+            if !resolved.contains_key(&key) {
+                let owner = self
+                    .resolve_registered_replica(sender_ip, key.0.as_deref(), &key.1)
+                    .await;
+                resolved.insert(key.clone(), owner);
+            }
+            if let Some((_, service, initiator_ip, initiator_docker)) = resolved[&key].clone() {
                 self.orchestrator
                     .record_egress_destination(
                         initiator_ip,
                         initiator_docker,
+                        service,
                         dst_ip,
                         entry.count,
                         entry.last_seen,
@@ -1611,7 +1587,7 @@ impl NullnetGrpcImpl {
 
         let resolved = {
             let guard = self.services.read().await;
-            Self::unique_egress_owner(&guard, sender_ip, container)
+            Self::unique_egress_owner(&guard, sender_ip, container, &req.service_name)
                 .map(|(_, name, service)| (name.to_owned(), service.egress_policy().clone()))
         };
         let Some((service_name, policy)) = resolved else {
@@ -2398,6 +2374,7 @@ async fn setup_edge(
             dstport,
             server_egress,
             server_group,
+            None,
         )
         .await
     };
@@ -2408,6 +2385,7 @@ async fn setup_edge(
         .as_ref()
         .map(|pressure| pressure.setup_attempt(client_ethernet));
     let client_server_name = server_name.clone();
+    let source_service = backend_entry_port.map(|_| client.name().to_owned());
     let client_res = async move {
         let _attempt = client_attempt;
         orch2
@@ -2422,6 +2400,7 @@ async fn setup_edge(
                 dstport,
                 client_egress,
                 client_group,
+                source_service,
             )
             .await
     };
@@ -3340,8 +3319,17 @@ docker_container = "app"
             service.add_replica(ip, None, Some("app.1".into()));
         }
         let stacks = HashMap::from([("test".into(), services)]);
-        assert!(NullnetGrpcImpl::unique_egress_owner(&stacks, ip, Some("app.1")).is_none());
-        assert!(NullnetGrpcImpl::unique_egress_owner(&stacks, ip, None).is_none());
+        assert!(NullnetGrpcImpl::unique_egress_owner(&stacks, ip, Some("app.1"), "").is_none());
+        assert!(NullnetGrpcImpl::unique_egress_owner(&stacks, ip, None, "").is_none());
+        for service in ["default", "api"] {
+            let owner =
+                NullnetGrpcImpl::unique_egress_owner(&stacks, ip, Some("app.1"), service).unwrap();
+            assert_eq!(owner.1, service);
+            assert!(NullnetGrpcImpl::unique_egress_owner(&stacks, ip, None, service).is_none());
+        }
+        assert!(
+            NullnetGrpcImpl::unique_egress_owner(&stacks, ip, Some("app.1"), "other").is_none()
+        );
     }
 
     #[tokio::test]

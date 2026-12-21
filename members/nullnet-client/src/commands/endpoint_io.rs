@@ -197,6 +197,23 @@ pub(crate) async fn dump_flows() -> io::Result<Vec<Flow>> {
     .await
 }
 
+pub(crate) async fn marked_flows(ns: Arc<EndpointNamespace>) -> io::Result<Vec<(u32, Flow)>> {
+    super::native_netlink::blocking(move || {
+        let mut flows = Vec::new();
+        let mut sockets = EndpointIo::open(Some(&ns.file))?;
+        sockets
+            .conntrack
+            .visit(CT_GET, REQUEST | 0x300, &IPV4, |entry| {
+                if let Some(flow) = crate::conntrack::marked_flow(conntrack_body(entry)?) {
+                    flows.push(flow);
+                }
+                Ok(())
+            })?;
+        Ok(flows)
+    })
+    .await
+}
+
 fn conntrack_body(entry: &[u8]) -> io::Result<&[u8]> {
     entry
         .get(4..)

@@ -1,0 +1,831 @@
+//! Classify in the originating namespace, while LOCAL_OUT still has a socket.
+use super::egress_listener::{EgressCtx, task_verdict};
+use super::{
+    TriggerMap,
+    listener::{ListenerCtx, decide_verdict},
+    parse::ipv4_flow,
+    task_egress::{bind, command, jump, restore},
+};
+use crate::commands::{egress::INTERNAL_RANGES, egress_routes};
+use crate::{
+    commands::endpoint_namespace::EndpointNamespace, inventory::Inventory, triggers::TriggersState,
+};
+use nfq::{Message, Queue, Verdict};
+use nullnet_grpc_lib::nullnet_grpc::SourceBinding;
+use std::{
+    collections::{BTreeMap, HashMap},
+    io,
+    net::Ipv4Addr,
+    os::unix::fs::MetadataExt,
+    sync::Arc,
+};
+use tokio::{
+    io::unix::AsyncFd,
+    sync::Mutex,
+    task::{JoinHandle, JoinSet},
+};
+
+const QUEUE: u16 = 241;
+const MATCH: &str = "/sys/fs/bpf/nullnet-source-match";
+const KNOWN: &str = "/sys/fs/bpf/nullnet-source-known";
+const RESERVED: &str = "0x2c000000/0xfe000000";
+const HOOKS: [(&str, &str, &str); 4] = [
+    ("mangle", "POSTROUTING", "NN_SOURCE_GUARD"),
+    ("nat", "POSTROUTING", "NN_SOURCE_SNAT"),
+    ("nat", "OUTPUT", "NN_SOURCE_DNAT"),
+    ("mangle", "OUTPUT", "NN_SOURCE"),
+];
+
+type Owners = BTreeMap<(u32, u16), String>;
+type Targets = BTreeMap<(u32, u16), (u32, Ipv4Addr)>;
+
+// Docker names never contain a slash. Preserve the service suffix verbatim.
+pub(crate) fn split(key: &str) -> (&str, &str) {
+    key.strip_prefix('/')
+        .and_then(|v| v.split_once('/'))
+        .unwrap_or((key, ""))
+}
+
+fn device(host: bool, id: u32) -> String {
+    if host {
+        format!("br_{id}_c")
+    } else {
+        format!("ns_{id}_c-in")
+    }
+}
+
+fn outgoing(mark: u32) -> u32 {
+    mark & !0x01000000
+}
+
+pub(crate) fn key(container: &str, service: &str) -> String {
+    format!("/{container}/{service}")
+}
+
+// NFQUEUE can reroute after OUTPUT. POSTROUTING sees the final device and
+// revalidates the socket before saving the connection mark or applying SNAT.
+fn rules(owners: &Owners, targets: &Targets, host: bool, egress: bool) -> String {
+    use std::fmt::Write;
+    // Clear the routing mark before the VXLAN driver routes its outer packet.
+    let mut rules = String::from(
+        "*mangle\n:NN_SOURCE_GUARD - [0:0]\n:NN_ADMIT - [0:0]\n-A NN_ADMIT -j CONNMARK --save-mark\n-A NN_ADMIT -j MARK --set-mark 0\n",
+    );
+    let mut nat = String::from("*nat\n:NN_SOURCE_DNAT - [0:0]\n:NN_SOURCE_SNAT - [0:0]\n");
+    for (&(mark, port), &(net, ip)) in targets {
+        if port == 0 {
+            let device = device(host, net);
+            let mark = outgoing(mark);
+            let check = format!("-o {device} -m mark --mark {mark} -m bpf --object-pinned {MATCH}");
+            writeln!(
+                rules,
+                "-A NN_SOURCE_GUARD {check} -g NN_ADMIT\n-A NN_SOURCE_GUARD -o {device} -j DROP"
+            )
+            .unwrap();
+            writeln!(
+                nat,
+                "-A NN_SOURCE_SNAT -o {device} -m connmark --mark {mark} -j MASQUERADE"
+            )
+            .unwrap();
+            continue;
+        }
+        for proto in ["tcp", "udp"] {
+            let check = format!(
+                "-p {proto} --dport {port} -m mark --mark {mark} -m bpf --object-pinned {MATCH}"
+            );
+            writeln!(
+                nat,
+                "-A NN_SOURCE_DNAT {check} -j DNAT --to-destination {ip}"
+            )
+            .unwrap();
+            writeln!(rules, "-A NN_SOURCE_GUARD -d {ip} {check} -g NN_ADMIT").unwrap();
+        }
+        writeln!(rules, "-A NN_SOURCE_GUARD -d {ip} -j DROP").unwrap();
+        writeln!(
+            nat,
+            "-A NN_SOURCE_SNAT ! -o lo -d {ip} -m connmark --mark {mark} -j MASQUERADE"
+        )
+        .unwrap();
+    }
+    writeln!(rules,"-A NN_SOURCE_GUARD -m mark --mark {RESERVED} -j DROP\n-A NN_SOURCE_GUARD -m connmark --mark {RESERVED} -j DROP\nCOMMIT\n{nat}COMMIT").unwrap();
+    rules.push_str("*mangle\n:NN_SOURCE - [0:0]\n:NN_CLASSIFY - [0:0]\n");
+    writeln!(rules,"-A NN_SOURCE -m connmark --mark {RESERVED} -j CONNMARK --restore-mark\n-A NN_SOURCE -m connmark --mark {RESERVED} -j RETURN").unwrap();
+    writeln!(
+        rules,
+        "-A NN_SOURCE -m conntrack --ctstate NEW -m bpf --object-pinned {KNOWN} -j NN_CLASSIFY"
+    )
+    .unwrap();
+    for &(mark, port) in owners.keys().filter(|(_, port)| *port != 0) {
+        for proto in ["tcp", "udp"] {
+            let selector = format!("-A NN_CLASSIFY -p {proto} --dport {port}");
+            writeln!(rules,"{selector} -j MARK --set-mark {mark}\n{selector} -m bpf --object-pinned {MATCH} -j NFQUEUE --queue-num {QUEUE}").unwrap();
+        }
+    }
+    if egress {
+        for cidr in INTERNAL_RANGES {
+            writeln!(
+                rules,
+                "-A NN_CLASSIFY -d {cidr} -j MARK --set-mark 0\n-A NN_CLASSIFY -d {cidr} -j RETURN"
+            )
+            .unwrap();
+        }
+        for &(mark, _) in owners.keys().filter(|(_, port)| *port == 0) {
+            for proto in ["tcp", "udp"] {
+                writeln!(rules,"-A NN_CLASSIFY -p {proto} -j MARK --set-mark {mark}\n-A NN_CLASSIFY -p {proto} -m bpf --object-pinned {MATCH} -j NFQUEUE --queue-num {QUEUE}").unwrap();
+            }
+        }
+        if !host {
+            for cidr in INTERNAL_RANGES {
+                writeln!(rules, "-A NN_SOURCE -d {cidr} -j RETURN").unwrap();
+            }
+            for proto in ["tcp", "udp"] {
+                writeln!(rules, "-A NN_SOURCE -p {proto} -j DROP").unwrap();
+            }
+        }
+    }
+    writeln!(
+        rules,
+        "-A NN_CLASSIFY -m mark --mark {RESERVED} -j MARK --set-mark 0\nCOMMIT"
+    )
+    .unwrap();
+    rules
+}
+
+async fn hooks(ns: &EndpointNamespace, add: bool) -> io::Result<()> {
+    let mut hooks = HOOKS;
+    if !add {
+        hooks.reverse();
+    }
+    for (table, parent, chain) in hooks {
+        jump(
+            ns,
+            table,
+            parent,
+            &["-m", "conntrack", "--ctdir", "ORIGINAL", "-j", chain],
+            add,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn cleanup(ns: &EndpointNamespace) -> io::Result<()> {
+    hooks(ns, false).await?;
+    restore(
+        ns,
+        "*mangle
+-F NN_SOURCE
+-F NN_CLASSIFY
+-F NN_SOURCE_GUARD
+-F NN_ADMIT
+-X NN_ADMIT
+-X NN_CLASSIFY
+-X NN_SOURCE
+-X NN_SOURCE_GUARD
+COMMIT
+*nat
+-F NN_SOURCE_DNAT
+-F NN_SOURCE_SNAT
+-X NN_SOURCE_DNAT
+-X NN_SOURCE_SNAT
+COMMIT
+",
+    )
+    .await
+}
+
+struct Scope {
+    ns: Arc<EndpointNamespace>,
+    host: bool,
+    egress: bool,
+    owners: Arc<Owners>,
+    targets: Targets,
+    task: JoinHandle<io::Result<()>>,
+    events: JoinHandle<io::Result<()>>,
+}
+
+impl Scope {
+    async fn stop(self) {
+        self.task.abort();
+        self.events.abort();
+        let _ = tokio::join!(self.task, self.events);
+    }
+
+    async fn retire(&self, retained: &Targets) -> io::Result<()> {
+        for &(mark, port) in self.targets.keys() {
+            if port == 0 && !retained.contains_key(&(mark, port)) {
+                egress_routes::process_route(&self.ns.handle, outgoing(mark), None).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Routes(Arc<Mutex<HashMap<String, ScopeEntry>>>);
+
+// Only changes to the same namespace serialize across netlink and iptables I/O.
+type ScopeEntry = Arc<Mutex<Option<Scope>>>;
+
+impl Routes {
+    pub(crate) async fn install(
+        &self,
+        state: &TriggersState,
+        container: &str,
+        service: &str,
+        port: u16,
+        id: u32,
+        ip: Ipv4Addr,
+    ) -> io::Result<bool> {
+        let Some(entry) = self.0.lock().await.get(container).cloned() else {
+            return Ok(false);
+        };
+        let mut guard = entry.lock().await;
+        let scope = guard
+            .as_mut()
+            .ok_or_else(|| io::Error::other("source queue unavailable"))?;
+        let (&slot, _) = scope
+            .owners
+            .iter()
+            .find(|((_, p), s)| *p == port && *s == service)
+            .ok_or_else(|| io::Error::other("unregistered process trigger"))?;
+        let key = key(container, service);
+        let source = state.peek_container_ip(&key, port);
+        if source.is_unspecified() || scope.task.is_finished() || scope.ns.exited()? {
+            return Err(io::Error::other("process trigger no longer pending"));
+        }
+        let mut next = scope.targets.clone();
+        if next
+            .insert(slot, (id, ip))
+            .is_some_and(|old| old != (id, ip))
+        {
+            return Err(io::Error::other("process trigger already installed"));
+        }
+        if port == 0 {
+            let device = device(scope.host, id);
+            egress_routes::process_route(&scope.ns.handle, outgoing(slot.0), Some((&device, ip)))
+                .await?;
+        }
+        if let Err(error) = restore(
+            &scope.ns,
+            &rules(&scope.owners, &next, scope.host, scope.egress),
+        )
+        .await
+        {
+            if port == 0 {
+                egress_routes::process_route(&scope.ns.handle, outgoing(slot.0), None).await?;
+            }
+            restore(
+                &scope.ns,
+                &rules(&scope.owners, &scope.targets, scope.host, scope.egress),
+            )
+            .await?;
+            return Err(error);
+        }
+        scope.targets = next;
+        state.mark_prepared(&key, port, id, ip, source);
+        Ok(true)
+    }
+
+    pub(crate) async fn remove(&self, key: &str, id: u32) -> io::Result<()> {
+        let Some(entry) = self.0.lock().await.get(split(key).0).cloned() else {
+            return Ok(());
+        };
+        let mut guard = entry.lock().await;
+        let Some(scope) = guard.as_mut() else {
+            return Ok(());
+        };
+        let mut next = scope.targets.clone();
+        next.retain(|_, (net, _)| *net != id);
+        if next.len() != scope.targets.len() {
+            if !scope.ns.exited()? {
+                restore(
+                    &scope.ns,
+                    &rules(&scope.owners, &next, scope.host, scope.egress),
+                )
+                .await?;
+                scope.retire(&next).await?;
+            }
+            scope.targets = next;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Queues {
+    ctx: ListenerCtx,
+    egress: EgressCtx,
+    marks: HashMap<String, u32>,
+    pinned: bool,
+}
+
+impl Queues {
+    pub(super) fn new(ctx: ListenerCtx, egress: EgressCtx) -> Self {
+        Self {
+            ctx,
+            egress,
+            marks: HashMap::new(),
+            pinned: false,
+        }
+    }
+
+    pub(crate) async fn reconcile(
+        &mut self,
+        inventory: &mut Inventory,
+        sources: Vec<SourceBinding>,
+        containers: &[String],
+        egress: bool,
+        triggers: &mut TriggerMap,
+    ) -> io::Result<()> {
+        let mut desired: HashMap<String, Owners> = HashMap::new();
+        let mut register = |name: &str, service: &str, port: u16| {
+            let next = 0x2d000001 + self.marks.len() as u32;
+            let mark = *self.marks.entry(service.to_owned()).or_insert(next);
+            desired
+                .entry(name.to_owned())
+                .or_default()
+                .insert((mark, port), service.to_owned());
+        };
+        if egress {
+            for source in &sources {
+                if source
+                    .container
+                    .as_ref()
+                    .is_some_and(|c| !containers.contains(c))
+                {
+                    continue;
+                }
+                register(
+                    source.container.as_deref().unwrap_or(""),
+                    &source.service_name,
+                    0,
+                );
+            }
+        }
+        triggers.retain(|&port, owners| {
+            owners.retain_mut(|o| {
+                if o.containers.is_empty() {
+                    register("", &o.service, port);
+                }
+                o.containers.retain(|c| {
+                    if containers.contains(c) {
+                        register(c, &o.service, port);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                !o.containers.is_empty()
+            });
+            !owners.is_empty()
+        });
+        if egress {
+            for name in containers {
+                desired.entry(name.clone()).or_default();
+            }
+        }
+        let cache = &self.ctx.cache;
+        if !self.pinned && (!desired.is_empty() || std::path::Path::new(MATCH).try_exists()?) {
+            crate::device_events::ensure_bpffs()?;
+            if std::path::Path::new(MATCH).try_exists()? {
+                let mut live = cache.live_docker_namespaces();
+                live.push(EndpointNamespace::root().await?);
+                for ns in live {
+                    let old = command(&ns, &["iptables", "-w", "-t", "mangle", "-S", "NN_SOURCE"])
+                        .await?;
+                    if old.status.success() {
+                        egress_routes::clear_process_routes(&ns.handle).await?;
+                        cleanup(&ns).await?;
+                    }
+                }
+            }
+            for (name, path) in [("source_matches", MATCH), ("source_known", KNOWN)] {
+                let path = std::path::Path::new(path);
+                if path.try_exists()? {
+                    std::fs::remove_file(path)?;
+                }
+                inventory.pin_matcher(name, path)?;
+            }
+            self.pinned = true;
+        }
+        let routes = &cache.source_routes.0;
+        let retired: Vec<_> = routes
+            .lock()
+            .await
+            .iter()
+            .filter(|(name, _)| !desired.contains_key(*name))
+            .map(|(name, entry)| (name.clone(), entry.clone()))
+            .collect();
+        for (name, entry) in retired {
+            let mut guard = entry.lock().await;
+            if let Some(scope) = guard.as_ref()
+                && !scope.ns.exited()?
+            {
+                scope.retire(&Targets::new()).await?;
+                cleanup(&scope.ns).await?;
+            }
+            if let Some(scope) = guard.take() {
+                scope.stop().await;
+            }
+            routes.lock().await.remove(&name);
+        }
+        let mut namespaces = HashMap::<u64, usize>::new();
+        if desired.keys().any(|name| !name.is_empty()) {
+            namespaces.insert(std::fs::metadata("/proc/self/ns/net")?.ino(), 1);
+            for ns in cache.live_docker_namespaces() {
+                *namespaces.entry(ns.file.metadata()?.ino()).or_default() += 1;
+            }
+        }
+        for (name, owners) in desired {
+            let entry = routes.lock().await.entry(name.clone()).or_default().clone();
+            let mut guard = entry.lock().await;
+
+            if let Some(scope) = guard.as_ref()
+                && *scope.owners == owners
+                && scope.egress == egress
+                && !scope.ns.exited()?
+                && (name.is_empty() || namespaces.get(&scope.ns.file.metadata()?.ino()) == Some(&1))
+                && !scope.task.is_finished()
+                && !scope.events.is_finished()
+            {
+                continue;
+            }
+            let ns = if name.is_empty() {
+                EndpointNamespace::root().await?
+            } else {
+                let ns = cache.namespace(&name).await.map_err(io::Error::other)?;
+                if namespaces.get(&ns.file.metadata()?.ino()) != Some(&1) {
+                    return Err(io::Error::other(format!(
+                        "shared network namespace for {name}"
+                    )));
+                }
+                ns
+            };
+            let mut targets = Targets::new();
+            if let Some(old) = guard.as_ref()
+                && !old.ns.exited()?
+            {
+                targets = old.targets.clone();
+                targets.retain(|slot, _| owners.contains_key(slot));
+                old.retire(&targets).await?;
+            }
+            if let Some(old) = guard.take() {
+                old.stop().await;
+            }
+            let events = crate::conntrack::source_events(&ns.file)?;
+            let queue = bind(&ns, QUEUE)?;
+            let host = name.is_empty();
+            restore(&ns, &rules(&owners, &targets, host, egress)).await?;
+            hooks(&ns, true).await?;
+            let owners = Arc::new(owners);
+            let events = tokio::spawn(watch(
+                events,
+                self.ctx.grpc.clone(),
+                self.egress.pending.clone(),
+                ns.clone(),
+                name.clone(),
+                owners.clone(),
+            ));
+            let task = tokio::spawn(serve(
+                queue,
+                self.ctx.clone(),
+                self.egress.clone(),
+                name.clone(),
+                owners.clone(),
+            ));
+            *guard = Some(Scope {
+                ns,
+                host,
+                egress,
+                owners,
+                targets,
+                task,
+                events,
+            });
+        }
+        inventory.publish(sources, &self.marks)
+    }
+}
+
+async fn serve(
+    mut queue: AsyncFd<Queue>,
+    ctx: ListenerCtx,
+    egress: EgressCtx,
+    container: String,
+    owners: Arc<Owners>,
+) -> io::Result<()> {
+    let mut pending = JoinSet::<Message>::new();
+    loop {
+        tokio::select! {
+            Some(result) = pending.join_next(), if !pending.is_empty() => {
+                queue.get_mut().verdict(result.map_err(io::Error::other)?)?;
+            }
+            ready = queue.readable_mut(), if pending.len() < 128 => {
+                let mut ready = ready?;
+                let Ok(result) = ready.try_io(|queue| queue.get_mut().recv()) else { continue };
+                let mut msg = result?;
+                let owners = owners.clone();
+                let ctx = ctx.clone();
+                let egress = egress.clone();
+                let container = container.clone();
+                pending.spawn(async move {
+                    let mut verdict = Verdict::Drop;
+                    if let Some(flow) = ipv4_flow(msg.get_payload()) {
+                        let mark = msg.get_nfmark();
+                        if flow.dst_port != 0
+                            && let Some(service) = owners.get(&(mark, flow.dst_port))
+                            && let Ok(_permit) = ctx.semaphore.acquire().await
+                        {
+                            verdict = decide_verdict(
+                                &ctx, &container, flow.dst_port, flow.src_ip,
+                                service, &key(&container, service),
+                            ).await;
+                        } else if let Some(service) = owners.get(&(mark, 0))
+                            && !crate::commands::egress::is_internal_dst(flow.dst_ip)
+                        {
+                            verdict = task_verdict(&egress, &key(&container, service), flow).await;
+                            msg.set_nfmark(outgoing(mark));
+                        }
+                    }
+                    msg.set_verdict(verdict);
+                    msg
+                });
+            }
+        }
+    }
+}
+
+type Slot = (u32, u16);
+fn slot(mark: u32, port: u16) -> Slot {
+    if mark & 0x01000000 == 0 {
+        (mark | 0x01000000, 0)
+    } else {
+        (mark, port)
+    }
+}
+
+async fn watch(
+    socket: netlink_sys::TokioSocket,
+    grpc: nullnet_grpc_lib::NullnetGrpcInterface,
+    pending: super::egress_listener::PendingDsts,
+    ns: Arc<EndpointNamespace>,
+    container: String,
+    owners: Arc<Owners>,
+) -> io::Result<()> {
+    use crate::conntrack::{self, Change, OpenFlows, Transition};
+    use netlink_sys::AsyncSocketExt;
+    let mut flows = OpenFlows::new();
+    let mut repair = tokio::time::interval(conntrack::RECONCILE_INTERVAL);
+    loop {
+        let mut changes: Vec<Change<Slot>> = Vec::new();
+        tokio::select! {
+            event = socket.recv_from_full() => {
+                match event {
+                    Ok((bytes, _)) => conntrack::visit_batch(&bytes, |kind, body| {
+                        let Some((mark, flow)) = conntrack::marked_flow(body) else { return };
+                        let slot = slot(mark, flow.dst_port);
+                        if !owners.contains_key(&slot) { return; }
+                        match kind {
+                            0 => changes.push(flows.insert(slot, flow)),
+                            2 => changes.push(flows.remove(&flow)),
+                            _ => {}
+                        }
+                    }),
+                    Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => repair.reset_immediately(),
+                    Err(error) => return Err(error),
+                }
+            }
+            _ = repair.tick() => {
+                let Ok(snapshot) = crate::commands::marked_flows(ns.clone()).await else { continue };
+                let mut live = HashMap::<_, Vec<_>>::new();
+                for (mark, flow) in snapshot {
+                    let owner = slot(mark, flow.dst_port);
+                    if owners.contains_key(&owner) {
+                        live.entry(owner).or_default().push(flow);
+                    }
+                }
+                for &owner in owners.keys() {
+                    let was = flows.is_active(&owner);
+                    let mut change = flows.reconcile(owner, live.remove(&owner).unwrap_or_default());
+                    if !was && flows.is_active(&owner) {
+                        change.owner = Some(Transition::Active(owner));
+                    }
+                    changes.push(change);
+                }
+            }
+        }
+        for change in changes {
+            let Some(owner) = change.owner_key else {
+                continue;
+            };
+            let service = &owners[&owner];
+            if owner.1 == 0 {
+                super::egress_listener::mark_dst_liveness(
+                    &pending,
+                    &key(&container, service),
+                    &change.dsts,
+                );
+            }
+            if let Some(transition) = change.owner {
+                let active = matches!(transition, Transition::Active(_));
+                if owner.1 == 0 {
+                    conntrack::report_liveness(&grpc, key(&container, service), active).await;
+                } else {
+                    conntrack::report_backend_liveness(
+                        &grpc,
+                        service.clone(),
+                        container.clone(),
+                        owner.1,
+                        active,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::UdpSocket, time::Duration};
+
+    const MARK: u32 = 0x2d000001;
+
+    fn binding(inventory: &mut Inventory, pid: u32, name: &str) -> SourceBinding {
+        let task = inventory
+            .snapshot(&HashMap::new())
+            .unwrap()
+            .into_iter()
+            .find(|p| p.pid == pid)
+            .unwrap();
+        SourceBinding {
+            pid: task.pid,
+            start_boottime_ns: task.start_boottime_ns,
+            exec_id: task.exec_id,
+            cgroup_id: task.cgroup_id,
+            container: None,
+            service_name: name.into(),
+        }
+    }
+
+    async fn fixture() -> (Inventory, Arc<EndpointNamespace>, AsyncFd<Queue>) {
+        let mut inventory = Inventory::load().unwrap();
+        let source = binding(&mut inventory, std::process::id(), "app");
+        inventory
+            .publish(vec![source], &HashMap::from([("app".to_owned(), MARK)]))
+            .unwrap();
+        let ns = EndpointNamespace::root().await.unwrap();
+        let queue = bind(&ns, QUEUE).unwrap();
+        (inventory, ns, queue)
+    }
+
+    fn pin(inventory: &mut Inventory, scripts: &mut [&mut String]) {
+        for (name, path) in [("source_matches", MATCH), ("source_known", KNOWN)] {
+            let pin = format!("{path}-test-{}", std::process::id());
+            inventory
+                .pin_matcher(name, std::path::Path::new(&pin))
+                .unwrap();
+            for script in scripts.iter_mut() {
+                **script = script.replace(path, &pin);
+            }
+        }
+    }
+
+    fn unpin() {
+        for path in [MATCH, KNOWN] {
+            std::fs::remove_file(format!("{path}-test-{}", std::process::id())).unwrap();
+        }
+    }
+
+    async fn next_packet(queue: &mut AsyncFd<Queue>, mark: u32) -> Message {
+        let mut ready = tokio::time::timeout(Duration::from_secs(2), queue.readable_mut())
+            .await
+            .unwrap()
+            .unwrap();
+        let msg = ready.get_inner_mut().recv().unwrap();
+        ready.clear_ready();
+        assert_eq!(msg.get_nfmark(), mark);
+        msg
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a fresh network namespace, root, bpffs and loopback up"]
+    async fn output_checks_socket_before_and_after_dnat() {
+        let (mut inventory, ns, mut queue) = fixture().await;
+        let mark = MARK;
+        let receiver = UdpSocket::bind("127.0.0.2:0").unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        let target = Ipv4Addr::new(127, 0, 0, 2);
+        let peer = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 3), port)).unwrap();
+        let owners = Owners::from([
+            ((mark, port), "app".into()),
+            ((mark + 1, port), "worker".into()),
+        ]);
+        let targets = Targets::from([
+            ((mark, port), (1, target)),
+            ((mark + 1, port), (2, Ipv4Addr::new(127, 0, 0, 3))),
+        ]);
+        let mut script = rules(&owners, &targets, true, false);
+        pin(&mut inventory, &mut [&mut script]);
+        let result = restore(&ns, &script).await;
+        unpin();
+        result.unwrap();
+        hooks(&ns, true).await.unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let destination = (Ipv4Addr::LOCALHOST, port);
+        sender.send_to(b"first", destination).unwrap();
+        let mut msg = next_packet(&mut queue, mark).await;
+        msg.set_verdict(Verdict::Accept);
+        queue.get_mut().verdict(msg).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut buf = [0; 32];
+        assert_eq!(receiver.recv(&mut buf).unwrap(), 5);
+        sender.send_to(b"again", destination).unwrap();
+        assert_eq!(receiver.recv(&mut buf).unwrap(), 5);
+        use std::{
+            io::{BufRead, BufReader, Write},
+            process::{Command, Stdio},
+        };
+        let mut child=Command::new("python3").args(["-u","-c",&format!(
+            "import socket; s=socket.socket(2,2); print('ready'); input(); s.sendto(b'worker',('127.0.0.1',{port}))"
+        )]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "ready");
+        let parent = binding(&mut inventory, std::process::id(), "app");
+        let worker = binding(&mut inventory, child.id(), "worker");
+        inventory
+            .publish(
+                vec![parent, worker],
+                &HashMap::from([("app".into(), mark), ("worker".into(), mark + 1)]),
+            )
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        let mut msg = next_packet(&mut queue, mark + 1).await;
+        msg.set_verdict(Verdict::Accept);
+        queue.get_mut().verdict(msg).unwrap();
+        assert!(child.wait().unwrap().success());
+        peer.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        assert_eq!(peer.recv(&mut buf).unwrap(), 6);
+        inventory.replace_sources(vec![]).unwrap();
+        let _ = sender.send_to(b"revoked", destination);
+        assert!(receiver.recv(&mut buf).is_err());
+        cleanup(&ns).await.unwrap();
+    }
+    #[tokio::test]
+    #[ignore = "requires isolated veth gateway fixture with br_101_c"]
+    async fn output_egress_uses_service_route() {
+        let (mut inventory, ns, mut queue) = fixture().await;
+        let mark = MARK;
+        let owners = Owners::from([((mark, 0), "app".into())]);
+        let gateway = Ipv4Addr::new(10, 0, 3, 42);
+        let mut script = rules(&owners, &Targets::new(), true, true);
+        let mut active = rules(
+            &owners,
+            &Targets::from([((mark, 0), (101, gateway))]),
+            true,
+            true,
+        );
+        pin(&mut inventory, &mut [&mut script, &mut active]);
+        restore(&ns, &script).await.unwrap();
+        hooks(&ns, true).await.unwrap();
+        let sender = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let destination = "198.51.100.10:11111";
+        sender.send_to(b"first", destination).unwrap();
+        let mut msg = next_packet(&mut queue, mark).await;
+        egress_routes::process_route(&ns.handle, outgoing(mark), Some(("br_101_c", gateway)))
+            .await
+            .unwrap();
+        let result = restore(&ns, &active).await;
+        unpin();
+        result.unwrap();
+        msg.set_nfmark(outgoing(mark));
+        msg.set_verdict(Verdict::Accept);
+        queue.get_mut().verdict(msg).unwrap();
+        sender
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut buf = [0; 32];
+        assert_eq!(sender.recv(&mut buf).unwrap(), 5);
+        sender.send_to(b"again", destination).unwrap();
+        assert_eq!(sender.recv(&mut buf).unwrap(), 5);
+        assert!(
+            crate::commands::marked_flows(ns.clone())
+                .await
+                .unwrap()
+                .iter()
+                .any(|(m, f)| *m == outgoing(mark) && f.dst_port == 11111)
+        );
+        inventory.replace_sources(vec![]).unwrap();
+        let _ = sender.send_to(b"revoked", destination);
+        assert!(sender.recv(&mut buf).is_err());
+        egress_routes::clear_process_routes(&ns.handle)
+            .await
+            .unwrap();
+        cleanup(&ns).await.unwrap();
+    }
+}

@@ -118,11 +118,51 @@ pub(crate) async fn clear_task(handle: &Handle, unicast_only: bool) -> io::Resul
 }
 
 pub(crate) async fn task_rule(handle: &Handle, mark: u32, add: bool) -> io::Result<()> {
+    marked_rule(handle, mark, TASK_TABLE, add).await
+}
+
+pub(crate) async fn clear_process_routes(handle: &Handle) -> io::Result<()> {
+    for rule in rules(handle).await? {
+        for attr in &rule.attributes {
+            if let RuleAttribute::FwMark(mark) = attr
+                && mark & 0xff000000 == 0x2c000000
+                && rule.attributes.contains(&RuleAttribute::Table(*mark))
+                && rule.attributes.contains(&RuleAttribute::Protocol(PROTOCOL))
+                && rule.attributes.contains(&RuleAttribute::Priority(PRIORITY))
+            {
+                marked_rule(handle, *mark, *mark, false).await?;
+            }
+        }
+    }
+    flush_routes(handle, |table, route| {
+        table & 0xff000000 == 0x2c000000 && route.header.protocol == PROTOCOL
+    })
+    .await
+}
+
+pub(crate) async fn process_route(
+    handle: &Handle,
+    mark: u32,
+    target: Option<(&str, Ipv4Addr)>,
+) -> io::Result<()> {
+    if let Some((device, gateway)) = target {
+        marked_rule(handle, mark, mark, true).await?;
+        default_route(handle, device, gateway, mark, true).await
+    } else {
+        marked_rule(handle, mark, mark, false).await?;
+        flush_routes(handle, |table, route| {
+            table == mark && route.header.protocol == PROTOCOL
+        })
+        .await
+    }
+}
+
+async fn marked_rule(handle: &Handle, mark: u32, table: u32, add: bool) -> io::Result<()> {
     if add {
         let unreachable = RouteMessageBuilder::<Ipv4Addr>::new()
             .kind(RouteType::Unreachable)
             .priority(32767)
-            .table_id(TASK_TABLE)
+            .table_id(table)
             .protocol(PROTOCOL)
             .build();
         handle
@@ -133,7 +173,7 @@ pub(crate) async fn task_rule(handle: &Handle, mark: u32, add: bool) -> io::Resu
             .await
             .map_err(io::Error::other)?;
     }
-    let mut request = rule(handle, PRIORITY, TASK_TABLE).fw_mark(mark);
+    let mut request = rule(handle, PRIORITY, table).fw_mark(mark);
     let expected = request.message_mut();
     let installed = rules(handle).await?.into_iter().find(|r| {
         r.header.action == RuleAction::ToTable

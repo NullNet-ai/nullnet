@@ -158,6 +158,8 @@ pub struct VxlanSetup {
     /// Gateway-local egress with task OUTPUT interception on this server revision.
     #[prost(bool, tag = "19")]
     pub task_egress: bool,
+    #[prost(string, optional, tag = "20")]
+    pub source_service: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -254,6 +256,10 @@ pub struct ServicesListResponse {
     >,
     #[prost(message, repeated, tag = "5")]
     pub sources: ::prost::alloc::vec::Vec<SourceBinding>,
+    #[prost(string, repeated, tag = "6")]
+    pub process_containers: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(bool, tag = "7")]
+    pub process_egress: bool,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -280,8 +286,7 @@ pub struct ServiceTrigger {
     pub ports: ::prost::alloc::vec::Vec<u32>,
     /// Real container names hosting this service on the receiving node — the same
     /// string space as the client's bridge-IP cache and as Container.real_name.
-    /// Scopes the trigger to its own replicas; empty means a server that predates
-    /// this field, and the client then falls back to matching any container.
+    /// Empty selects a host process. It never authorizes a container.
     #[prost(string, repeated, tag = "3")]
     pub containers: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
@@ -420,7 +425,7 @@ pub struct HttpRouteBundle {
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct EgressLivenessReport {
     /// Docker container of the initiator, empty for a host process. Together with
-    /// the sender's IP this is the same key EgressTrigger builds the edge under.
+    /// the sender's IP and service_name this identifies the egress edge.
     #[prost(string, tag = "1")]
     pub initiator_container: ::prost::alloc::string::String,
     /// true  = first connection opened (0 -> 1)
@@ -430,6 +435,8 @@ pub struct EgressLivenessReport {
     /// which peer hung up first.
     #[prost(bool, tag = "2")]
     pub active: bool,
+    #[prost(string, tag = "3")]
+    pub service_name: ::prost::alloc::string::String,
 }
 /// Backend chain liveness, reported only on transitions — not per flow. Keyed
 /// per trigger port, not per initiator: one replica may hold several trigger
@@ -442,9 +449,7 @@ pub struct BackendLivenessReport {
     /// The trigger port whose chain this reports on, matching BackendTriggerRequest.
     #[prost(uint32, tag = "2")]
     pub port: u32,
-    /// Real Docker container name of the initiator replica. Never empty: the
-    /// NFQUEUE trigger path passes host traffic straight through, so only
-    /// containers can ever open one of these chains.
+    /// Empty only for a host process.
     #[prost(string, tag = "3")]
     pub initiator_container: ::prost::alloc::string::String,
     /// true  = first connection opened (0 -> 1)
@@ -463,17 +468,13 @@ pub struct BackendTriggerRequest {
     /// service's configured triggers (one chain per port).
     #[prost(uint32, tag = "2")]
     pub port: u32,
-    /// Real Docker container name of the initiator replica that fired the
-    /// trigger. Empty when the initiator is a host process (no docker context),
-    /// in which case the server falls back to picking the first replica matching
-    /// sender_ip. With docker, this disambiguates the replica when multiple
-    /// replicas of the same service live on the same host.
+    /// Match this exact container on the sending node. Empty selects host processes only.
     #[prost(string, tag = "3")]
     pub initiator_container: ::prost::alloc::string::String,
 }
 /// Egress trigger — fired by the client on the first NEW flow from a registered
 /// service to an external (non-nullnet) destination. The server builds (or reuses)
-/// a single per-host egress VXLAN edge to the proxy; the destination is preserved
+/// a per-service, per-endpoint egress VXLAN edge to the proxy; the destination is preserved
 /// in-band, so one edge serves all of that service's external destinations.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -494,7 +495,7 @@ pub struct EgressTriggerRequest {
 /// Egress destination report — a periodic batch flush from the client. Each entry
 /// is one external destination with a client-side running connection count and the
 /// latest contact time. The server keys each entry to the service's egress edge by
-/// (sender_ip, initiator_container) and stores the client-provided values verbatim
+/// (sender_ip, initiator_container, service_name) and stores the client-provided values verbatim
 /// (the client is the sole reporter for its own edge).
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -525,6 +526,8 @@ pub struct EgressDestinationEntry {
     /// without waiting for the whole edge — one edge multiplexes many of them.
     #[prost(bool, tag = "6")]
     pub active: bool,
+    #[prost(string, tag = "7")]
+    pub service_name: ::prost::alloc::string::String,
 }
 /// Egress country-policy check for one held first-packet: which registered
 /// replica wants to reach which external destination.
@@ -536,6 +539,8 @@ pub struct EgressPolicyCheck {
     pub initiator_container: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub dst_ip: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub service_name: ::prost::alloc::string::String,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1151,7 +1156,7 @@ pub mod nullnet_grpc_client {
             self.inner.unary(req, path, codec).await
         }
         /// Host report — the client sends its raw local observations (running
-        /// containers + listening processes); the server joins them against the
+        /// containers + running processes); the server joins them against the
         /// per-stack service config. The response carries the trigger ports the
         /// caller should observe locally for the services it was matched to.
         pub async fn services_list(
@@ -1567,7 +1572,7 @@ pub mod nullnet_grpc_server {
             request: tonic::Request<super::Empty>,
         ) -> std::result::Result<tonic::Response<super::FirewallPolicy>, tonic::Status>;
         /// Host report — the client sends its raw local observations (running
-        /// containers + listening processes); the server joins them against the
+        /// containers + running processes); the server joins them against the
         /// per-stack service config. The response carries the trigger ports the
         /// caller should observe locally for the services it was matched to.
         async fn services_list(

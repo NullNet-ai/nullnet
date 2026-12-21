@@ -9,7 +9,7 @@ service NullnetGrpc {
   rpc GetFirewallPolicy(Empty) returns (FirewallPolicy);
 
   // Host report — the client sends its raw local observations (running
-  // containers + listening processes); the server joins them against the
+  // containers + running processes); the server joins them against the
   // per-stack service config. The response carries the trigger ports the
   // caller should observe locally for the services it was matched to.
   rpc ServicesList(ServiceReport) returns (ServicesListResponse);
@@ -205,6 +205,7 @@ message VxlanSetup {
   reserved 18;
   // Gateway-local egress with task OUTPUT interception on this server revision.
   bool task_egress = 19;
+  optional string source_service = 20;
 }
 
 message VxlanTeardown {
@@ -263,6 +264,8 @@ message ServicesListResponse {
   repeated uint32 ingress_allow_udp_ports = 3;
   repeated string local_encrypted_egress_containers = 4;
   repeated SourceBinding sources = 5;
+  repeated string process_containers = 6;
+  bool process_egress = 7;
 }
 
 message SourceBinding {
@@ -279,8 +282,7 @@ message ServiceTrigger {
   repeated uint32 ports = 2;
   // Real container names hosting this service on the receiving node — the same
   // string space as the client's bridge-IP cache and as Container.real_name.
-  // Scopes the trigger to its own replicas; empty means a server that predates
-  // this field, and the client then falls back to matching any container.
+  // Empty selects a host process. It never authorizes a container.
   repeated string containers = 3;
 }
 
@@ -387,7 +389,7 @@ message HttpRouteBundle {
 // Egress edge liveness, reported only on transitions — not per flow.
 message EgressLivenessReport {
   // Docker container of the initiator, empty for a host process. Together with
-  // the sender's IP this is the same key EgressTrigger builds the edge under.
+  // the sender's IP and service_name this identifies the egress edge.
   string initiator_container = 1;
   // true  = first connection opened (0 -> 1)
   // false = last connection closed (1 -> 0), and the flows are provably gone,
@@ -395,6 +397,7 @@ message EgressLivenessReport {
   //         reaping, because how promptly conntrack reports a close depends on
   //         which peer hung up first.
   bool active = 2;
+  string service_name = 3;
 }
 
 // Backend chain liveness, reported only on transitions — not per flow. Keyed
@@ -404,9 +407,7 @@ message BackendLivenessReport {
   string service_name = 1;
   // The trigger port whose chain this reports on, matching BackendTriggerRequest.
   uint32 port = 2;
-  // Real Docker container name of the initiator replica. Never empty: the
-  // NFQUEUE trigger path passes host traffic straight through, so only
-  // containers can ever open one of these chains.
+  // Empty only for a host process.
   string initiator_container = 3;
   // true  = first connection opened (0 -> 1)
   // false = last connection closed (1 -> 0), provably gone rather than idle.
@@ -420,17 +421,13 @@ message BackendTriggerRequest {
   // The trigger port observed by the client. Picks one chain among the
   // service's configured triggers (one chain per port).
   uint32 port = 2;
-  // Real Docker container name of the initiator replica that fired the
-  // trigger. Empty when the initiator is a host process (no docker context),
-  // in which case the server falls back to picking the first replica matching
-  // sender_ip. With docker, this disambiguates the replica when multiple
-  // replicas of the same service live on the same host.
+  // Match this exact container on the sending node. Empty selects host processes only.
   string initiator_container = 3;
 }
 
 // Egress trigger — fired by the client on the first NEW flow from a registered
 // service to an external (non-nullnet) destination. The server builds (or reuses)
-// a single per-host egress VXLAN edge to the proxy; the destination is preserved
+// a per-service, per-endpoint egress VXLAN edge to the proxy; the destination is preserved
 // in-band, so one edge serves all of that service's external destinations.
 message EgressTriggerRequest {
   string service_name = 1;
@@ -446,7 +443,7 @@ message EgressTriggerRequest {
 // Egress destination report — a periodic batch flush from the client. Each entry
 // is one external destination with a client-side running connection count and the
 // latest contact time. The server keys each entry to the service's egress edge by
-// (sender_ip, initiator_container) and stores the client-provided values verbatim
+// (sender_ip, initiator_container, service_name) and stores the client-provided values verbatim
 // (the client is the sole reporter for its own edge).
 message EgressDestinationReport {
   repeated EgressDestinationEntry entries = 1;
@@ -467,6 +464,7 @@ message EgressDestinationEntry {
   // per the client's conntrack view. False ends the destination's session
   // without waiting for the whole edge — one edge multiplexes many of them.
   bool active = 6;
+  string service_name = 7;
 }
 
 // Egress country-policy check for one held first-packet: which registered
@@ -475,6 +473,7 @@ message EgressPolicyCheck {
   // Real Docker container name of the initiator replica (as in EgressTrigger).
   string initiator_container = 1;
   string dst_ip = 2;
+  string service_name = 3;
 }
 
 message EgressPolicyVerdict {

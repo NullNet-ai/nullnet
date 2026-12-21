@@ -15,11 +15,8 @@ use crate::commands::egress::is_internal_dst;
 use crate::nfqueue::egress_listener::{PendingDsts, mark_dst_liveness, new_pending_dsts};
 use crate::nfqueue::parse::{Flow, IPPROTO_TCP, IPPROTO_UDP};
 use crate::nfqueue::{TriggerOwners, service_for, watched_ports};
-#[cfg(test)]
 use netlink_sys::Socket;
-use netlink_sys::{
-    AsyncSocket, AsyncSocketExt, SocketAddr, TokioSocket, protocols::NETLINK_NETFILTER,
-};
+use netlink_sys::{AsyncSocketExt, SocketAddr, TokioSocket, protocols::NETLINK_NETFILTER};
 use nullnet_grpc_lib::NullnetGrpcInterface;
 use nullnet_grpc_lib::nullnet_grpc::{
     AgentConntrackSubscribeFailed, AgentEvent, agent_event::Event as AgentEventKind,
@@ -124,6 +121,23 @@ pub(crate) fn parse_orig_tuple(body: &[u8]) -> Option<Flow> {
 /// several messages back to back.
 pub fn parse_destroy_batch(buf: &[u8]) -> Vec<Flow> {
     let mut out = Vec::new();
+    visit_batch(buf, |kind, body| {
+        if kind == IPCTNL_MSG_CT_DELETE
+            && let Some(flow) = parse_orig_tuple(body)
+        {
+            out.push(flow);
+        }
+    });
+    out
+}
+
+pub(crate) fn marked_flow(body: &[u8]) -> Option<(u32, Flow)> {
+    const CTA_MARK: u16 = 8;
+    let mark = u32::from_be_bytes(find(body, CTA_MARK)?.try_into().ok()?);
+    Some((mark, parse_orig_tuple(body)?))
+}
+
+pub(crate) fn visit_batch(buf: &[u8], mut visit: impl FnMut(u16, &[u8])) {
     let mut off = 0usize;
     while off + NLMSG_HDR_LEN <= buf.len() {
         let len = u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
@@ -131,17 +145,12 @@ pub fn parse_destroy_batch(buf: &[u8]) -> Vec<Flow> {
         if len < NLMSG_HDR_LEN || off + len > buf.len() {
             break;
         }
-        if ty & 0xff == IPCTNL_MSG_CT_DELETE {
-            let body_start = off + NLMSG_HDR_LEN + NFGENMSG_LEN;
-            if body_start <= off + len
-                && let Some(flow) = parse_orig_tuple(&buf[body_start..off + len])
-            {
-                out.push(flow);
-            }
+        let body_start = off + NLMSG_HDR_LEN + NFGENMSG_LEN;
+        if body_start <= off + len && ty >> 8 == 1 {
+            visit(ty & 0xff, &buf[body_start..off + len]);
         }
         off += nla_align(len);
     }
-    out
 }
 
 /// Receive buffer for the event socket. Bigger means fewer drops under churn;
@@ -151,6 +160,10 @@ const RX_BUF_BYTES: usize = 1 << 21;
 /// Blocking twin of [`destroy_socket_async`], used by the live tests.
 #[cfg(test)]
 pub fn destroy_socket(rx_buf_bytes: usize) -> std::io::Result<Socket> {
+    event_socket(rx_buf_bytes)
+}
+
+fn event_socket(rx_buf_bytes: usize) -> std::io::Result<Socket> {
     let mut socket = Socket::new(NETLINK_NETFILTER)?;
     socket.bind(&SocketAddr::new(0, 0))?;
     let _ = socket.set_rx_buf_sz(rx_buf_bytes);
@@ -164,12 +177,29 @@ pub fn destroy_socket(rx_buf_bytes: usize) -> std::io::Result<Socket> {
 /// drops events either way, and we want to be told, because the cheapest correct
 /// response is an immediate reconcile rather than waiting for the periodic one.
 fn destroy_socket_async() -> std::io::Result<TokioSocket> {
-    let mut socket = TokioSocket::new(NETLINK_NETFILTER)?;
-    let inner = socket.socket_mut();
-    inner.bind(&SocketAddr::new(0, 0))?;
-    let _ = inner.set_rx_buf_sz(RX_BUF_BYTES);
-    inner.add_membership(libc::NFNLGRP_CONNTRACK_DESTROY as u32)?;
-    Ok(socket)
+    into_async(event_socket(RX_BUF_BYTES)?)
+}
+
+fn into_async(socket: Socket) -> std::io::Result<TokioSocket> {
+    use std::os::fd::{FromRawFd, IntoRawFd};
+    socket.set_non_blocking(true)?;
+    Ok(unsafe { TokioSocket::from_raw_fd(socket.into_raw_fd()) })
+}
+
+pub(crate) fn source_events(ns: &std::fs::File) -> std::io::Result<TokioSocket> {
+    use std::os::fd::AsRawFd;
+    let ns = ns.try_clone()?;
+    let socket = std::thread::spawn(move || {
+        if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let socket = event_socket(RX_BUF_BYTES)?;
+        socket.add_membership(libc::NFNLGRP_CONNTRACK_NEW as u32)?;
+        Ok(socket)
+    })
+    .join()
+    .map_err(|_| std::io::Error::other("source event thread panicked"))??;
+    into_async(socket)
 }
 
 /// Tell the server an initiator's open-connection count crossed 0<->1.
@@ -178,7 +208,11 @@ fn destroy_socket_async() -> std::io::Result<TokioSocket> {
 /// blocking the event loop on the control channel would stall every other
 /// container's events behind one slow RPC.
 pub async fn report_liveness(grpc: &NullnetGrpcInterface, container: String, active: bool) {
-    if let Err(e) = grpc.egress_liveness(container.clone(), active).await {
+    let (docker, service) = crate::nfqueue::source::split(&container);
+    if let Err(e) = grpc
+        .egress_liveness(service.into(), docker.into(), active)
+        .await
+    {
         eprintln!("[conntrack] egress_liveness({container}, active={active}) failed: {e}");
     }
 }
@@ -615,7 +649,6 @@ impl<K: Eq + std::hash::Hash + Clone> OpenFlows<K> {
         }
     }
 
-    #[cfg(test)]
     pub fn is_active(&self, owner: &K) -> bool {
         self.per_owner.contains_key(owner)
     }
@@ -1051,7 +1084,7 @@ mod tests {
 }
 
 /// How often to re-dump conntrack and correct drift from dropped events.
-const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Reconcile one owner's union from the shared snapshot; newer events win.
 async fn reconcile_container(

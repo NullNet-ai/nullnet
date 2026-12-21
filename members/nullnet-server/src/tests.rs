@@ -1333,35 +1333,16 @@ async fn backend_trigger_unknown_container_errors_without_ip_fallback() {
     assert_net_ids_in_use(&server, 0).await;
 }
 
-/// No container (host process / pre-NFQUEUE caller) keeps the IP-only path:
-/// the first replica on the sender IP is chosen.
 #[tokio::test]
-async fn backend_trigger_without_container_falls_back_to_ip_only() {
+async fn host_trigger_cannot_claim_a_colocated_container() {
     let server = backend_disambiguation_setup().await;
-
-    server
-        .handle_backend_trigger("A", 5555, ip(1, 1, 1, 1), None)
-        .await
-        .expect("IP-only trigger should succeed");
-
-    let guard = server.services().read().await;
-    let ServiceInfo::Registered(reg_c) = &stack_view(&guard)["C"] else {
-        panic!("C should be registered");
-    };
-    // a1 is inserted first, so the IP-only find resolves to it.
-    let a1_client = crate::services::clients::Client::new_service(
-        "A".to_string(),
-        ip(1, 1, 1, 1),
-        Some("a1".to_string()),
-    );
     assert!(
-        reg_c.is_client_setup(&a1_client).is_some(),
-        "IP-only resolution should pick the first replica (a1)"
+        server
+            .handle_backend_trigger("A", 5555, ip(1, 1, 1, 1), None)
+            .await
+            .is_err()
     );
-    assert_eq!(reg_c.client_count(), 1);
-    drop(guard);
-
-    assert_net_ids_in_use(&server, 1).await;
+    assert_net_ids_in_use(&server, 0).await;
 }
 
 // ===========================================================================
@@ -1989,16 +1970,15 @@ async fn trigger_lists_every_colocated_replica() {
     );
 }
 
-/// A bare-process service's trigger can never fire — the NFQUEUE path resolves
-/// an initiator container and passes host traffic straight through. Shipping it
-/// would claim the port with an owner matching every container instead of none,
-/// which is exactly the bug being fixed.
 #[tokio::test]
-async fn bare_process_service_ships_no_trigger() {
+async fn host_trigger_has_no_container_owners() {
     let services = load_fixture(TRIGGER_SCOPING).await;
     let declared = declared_by_stack(vec![("HostSvc", 4000, None)]);
-
-    assert!(build_service_triggers(&services, &declared).is_empty());
+    let triggers = build_service_triggers(&services, &declared);
+    assert_eq!(triggers.len(), 1);
+    assert_eq!(triggers[0].service_name, "HostSvc");
+    assert_eq!(triggers[0].ports, [8932]);
+    assert!(triggers[0].containers.is_empty());
 }
 
 /// A node hosting neither declares nothing.

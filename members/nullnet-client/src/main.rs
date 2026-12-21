@@ -131,9 +131,7 @@ async fn main() -> Result<(), Error> {
         check_kernel,
     } = Args::parse();
     if check_kernel {
-        inventory::Inventory::load()
-            .and_then(|mut inventory| inventory.snapshot(&HashMap::new()))
-            .handle_err(location!())?;
+        inventory::Inventory::check_kernel().handle_err(location!())?;
         commands::nat::check_kernel().handle_err(location!())?;
         if let Err(error) = commands::policy::check_kernel().await {
             eprintln!("Fatal: kernel does not support mandatory encrypted edges: {error}");
@@ -444,8 +442,9 @@ async fn declare_services(
     firewall_allow_ports: Arc<std::sync::Mutex<ebpf::FirewallAllowPorts>>,
     bridge_cache: nfqueue::BridgeIpCache,
     rtnetlink: RtNetLinkHandle,
-    mut task_queues: nfqueue::task_egress::TaskQueues,
+    queues: (nfqueue::task_egress::TaskQueues, nfqueue::source::Queues),
 ) -> Result<(), Error> {
+    let (mut task_queues, mut source_queues) = queues;
     let mut inventory = inventory::Inventory::load().handle_err(location!())?;
     let mut last_snapshot: Vec<String> = Vec::new();
     let mut missing_namespaces = HashMap::<String, bool>::new();
@@ -454,6 +453,7 @@ async fn declare_services(
     let mut last_root_error = None;
     let mut last_rpc_error = None;
     let mut last_task_queue_error = None;
+    let mut last_source_error = None;
     let mut cached_root_conflicts: Option<(u64, Vec<String>)> = None;
     loop {
         // Report raw local observations; the server joins them against its
@@ -464,6 +464,9 @@ async fn declare_services(
                 containers
             }
             Err(error) => {
+                inventory
+                    .replace_sources(Vec::new())
+                    .handle_err(location!())?;
                 report_services_list_failure(
                     &grpc_server,
                     &mut last_docker_error,
@@ -587,6 +590,9 @@ async fn declare_services(
         // attached to the services the server matched us to.
         match grpc_server.services_list(report).await {
             Err(e) => {
+                inventory
+                    .replace_sources(Vec::new())
+                    .handle_err(location!())?;
                 report_services_list_failure(&grpc_server, &mut last_rpc_error, e, num_services)
                     .await;
             }
@@ -640,12 +646,33 @@ async fn declare_services(
                         });
                     }
                 }
-                if let Err(error) = task_queues
+                if let Err(error) = source_queues
                     .reconcile(
-                        &bridge_cache,
-                        &response.local_encrypted_egress_containers,
-                        &trigger_owners,
+                        &mut inventory,
+                        response.sources,
+                        &response.process_containers,
+                        response.process_egress,
+                        &mut trigger_owners,
                     )
+                    .await
+                {
+                    inventory
+                        .replace_sources(Vec::new())
+                        .handle_err(location!())?;
+                    report_services_list_failure(
+                        &grpc_server,
+                        &mut last_source_error,
+                        format!("Process source interception: {error}"),
+                        num_services,
+                    )
+                    .await;
+                } else {
+                    last_source_error = None;
+                }
+                let mut local = response.local_encrypted_egress_containers;
+                local.retain(|name| !response.process_containers.contains(name));
+                if let Err(error) = task_queues
+                    .reconcile(&bridge_cache, &local, &trigger_owners)
                     .await
                 {
                     report_services_list_failure(

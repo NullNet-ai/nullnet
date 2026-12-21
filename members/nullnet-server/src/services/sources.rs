@@ -36,6 +36,7 @@ pub(crate) type Endpoints = HashMap<String, Vec<(String, Option<u16>, Option<Str
 pub(crate) struct Discovery {
     pub endpoints: Endpoints,
     pub sources: Vec<SourceBinding>,
+    pub process_containers: Vec<String>,
 }
 
 pub(crate) fn discover(index: &MatchIndex, node: IpAddr, report: &ServiceReport) -> Discovery {
@@ -55,6 +56,10 @@ pub(crate) fn discover(index: &MatchIndex, node: IpAddr, report: &ServiceReport)
     }
 
     let mut discovery = Discovery::default();
+    let scoped: HashSet<_> = by_selector
+        .keys()
+        .filter_map(|(container, process)| process.and(*container))
+        .collect();
     let mut endpoints = HashSet::new();
     let mut register = |key: Selector<'_>, container: Option<&str>| {
         let &(stack, entry) = by_selector.get(&key)?;
@@ -70,6 +75,9 @@ pub(crate) fn discover(index: &MatchIndex, node: IpAddr, report: &ServiceReport)
 
     let mut containers = HashMap::new();
     for c in &report.containers {
+        if scoped.contains(c.match_key.as_str()) {
+            discovery.process_containers.push(c.real_name.clone());
+        }
         containers.insert(c.real_name.as_str(), c.match_key.as_str());
         register((Some(&c.match_key), None), Some(&c.real_name));
     }

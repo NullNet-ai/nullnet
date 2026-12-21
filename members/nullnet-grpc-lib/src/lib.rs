@@ -290,6 +290,7 @@ impl NullnetGrpcInterface {
     #[allow(clippy::missing_errors_doc)]
     pub async fn egress_liveness(
         &self,
+        service_name: String,
         initiator_container: String,
         active: bool,
     ) -> Result<(), String> {
@@ -297,6 +298,7 @@ impl NullnetGrpcInterface {
             self.client
                 .clone()
                 .egress_liveness(Request::new(EgressLivenessReport {
+                    service_name,
                     initiator_container,
                     active,
                 })),
@@ -411,6 +413,7 @@ impl NullnetGrpcInterface {
     #[allow(clippy::missing_errors_doc)]
     pub async fn check_egress_destination(
         &self,
+        service_name: String,
         initiator_container: String,
         dst_ip: String,
     ) -> Result<bool, TriggerFailure> {
@@ -418,6 +421,7 @@ impl NullnetGrpcInterface {
             self.client
                 .clone()
                 .check_egress_destination(Request::new(EgressPolicyCheck {
+                    service_name,
                     initiator_container,
                     dst_ip,
                 })),

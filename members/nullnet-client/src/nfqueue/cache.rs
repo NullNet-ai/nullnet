@@ -22,6 +22,7 @@ const SANDBOX_PREFIX_LEN: usize = 12;
 /// additional addresses installed directly inside container namespaces.
 #[derive(Clone, Default)]
 pub struct BridgeIpCache {
+    pub(crate) source_routes: super::source::Routes,
     pub(crate) task_routes: super::task_egress::TaskRoutes,
     inner: Arc<RwLock<AddressOwners>>,
     namespaces: Arc<RwLock<HashMap<String, Arc<EndpointNamespace>>>>,

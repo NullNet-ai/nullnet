@@ -14,5 +14,6 @@ unshare --net -- sh -ec '
   tc qdisc add dev nncheck clsact
   test -f /sys/fs/cgroup/cgroup.controllers
   iptables -w -t mangle -A OUTPUT -m cgroup --path / -j NFQUEUE --queue-num 240
+  iptables -w -t mangle -A OUTPUT -m bpf --bytecode "1,6 0 0 1" -j NFQUEUE --queue-num 241
   iptables -w -A INPUT -p udp --dport 4791 -m u32 --u32 "0>>22&0x3c@26&0xffff=0x88b5" -j DROP
 '

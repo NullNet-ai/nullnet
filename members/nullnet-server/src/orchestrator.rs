@@ -47,9 +47,9 @@ fn endpoint_route_conflicts<'a>(
     }
 }
 
-/// Initiator replica identity keying an egress edge: (node IP, docker container).
+/// Egress identity includes the service even for a host process.
 /// One edge per initiator replica multiplexes all of its external destinations.
-type EgressKey = (IpAddr, Option<String>);
+type EgressKey = (IpAddr, Option<String>, String);
 
 /// Identity of one autonomous backend edge: the initiator replica plus the
 /// trigger port. One replica can hold several edges that go quiet independently.
@@ -357,7 +357,7 @@ impl Orchestrator {
         self.teardown_egress_edges_for_node(client_ip).await;
     }
 
-    /// Ensure a single egress edge exists from `(initiator_ip, initiator_docker)`
+    /// Ensure a single egress edge exists from `(initiator_ip, initiator_docker, service)`
     /// to the proxy. Returns `Ok(true)` if a new edge was built, `Ok(false)` if
     /// one already exists (idempotent — one edge per initiator replica serves all
     /// external destinations). Race-safe: the slot is reserved under the write
@@ -370,7 +370,7 @@ impl Orchestrator {
         initiator_docker: Option<String>,
         proxy_ip: IpAddr,
     ) -> Result<bool, RoutingFailure> {
-        let key = (initiator_ip, initiator_docker.clone());
+        let key = (initiator_ip, initiator_docker.clone(), service.to_owned());
         let generation = Uuid::new_v4();
         // Set when this call reclaimed a stranded reservation; emitted after the
         // write lock is dropped.
@@ -466,6 +466,7 @@ impl Orchestrator {
             dstport,
             EgressRole::Intercept,
             None,
+            None,
         );
         let init_res = self.send_net_setup(
             initiator_ip,
@@ -478,6 +479,7 @@ impl Orchestrator {
             dstport,
             EgressRole::Steer,
             None,
+            Some(service.to_owned()),
         );
         let (proxy_ok, init_ok) = tokio::join!(proxy_res, init_res);
 
@@ -576,7 +578,7 @@ impl Orchestrator {
     }
 
     /// Record a client-reported external destination on the edge keyed by
-    /// `(initiator_ip, initiator_docker)` — the SAME key `ensure_egress_edge` uses,
+    /// `(initiator_ip, initiator_docker, service)` — the SAME key `ensure_egress_edge` uses,
     /// so the report lands on the correct edge. `count`/`last_seen` are the
     /// client's authoritative values and stored verbatim. No-op if no edge exists
     /// (the client re-sends on its next flush once the edge is up). Bounded by
@@ -586,13 +588,14 @@ impl Orchestrator {
         &self,
         initiator_ip: IpAddr,
         initiator_docker: Option<String>,
+        service: String,
         dst_ip: Ipv4Addr,
         count: u64,
         last_seen: u64,
         blocked: bool,
         active: bool,
     ) {
-        let key = (initiator_ip, initiator_docker);
+        let key = (initiator_ip, initiator_docker, service);
         let mut edges = self.egress_edges.write().await;
         let persist = {
             let Some(edge) = edges.get_mut(&key) else {
@@ -779,9 +782,10 @@ impl Orchestrator {
         &self,
         initiator_ip: IpAddr,
         initiator_docker: Option<String>,
+        service: String,
         active: bool,
     ) {
-        let key: EgressKey = (initiator_ip, initiator_docker);
+        let key: EgressKey = (initiator_ip, initiator_docker, service);
         let mut edges = self.egress_edges.write().await;
         if let Some(edge) = edges.get_mut(&key) {
             edge.idle_since = (!active).then(Instant::now);
@@ -859,7 +863,8 @@ impl Orchestrator {
         self.egress_edges
             .read()
             .await
-            .contains_key(&(ip, Some(container.to_string())))
+            .keys()
+            .any(|(node, docker, _)| *node == ip && docker.as_deref() == Some(container))
     }
 
     /// Called under the services lock, before any edge can be reserved.
@@ -1047,20 +1052,15 @@ impl Orchestrator {
         }
     }
 
-    /// Tear down egress edges on `node_ip` whose initiator container is no longer
-    /// in `live` (container died / dereg'd with the node still up). Host-process
-    /// edges (no container) are left alone.
-    pub(crate) async fn teardown_egress_edges_for_missing_containers(
+    pub(crate) async fn teardown_missing_egress_sources(
         &self,
         node_ip: IpAddr,
-        live: &std::collections::HashSet<String>,
+        live: &std::collections::HashSet<(String, Option<String>)>,
     ) {
         let removed = self
             .remove_egress_edges(|_, e| {
                 e.initiator_ip == node_ip
-                    && e.initiator_docker
-                        .as_ref()
-                        .is_some_and(|c| !live.contains(c))
+                    && !live.contains(&(e.service.clone(), e.initiator_docker.clone()))
             })
             .await;
         for e in removed {
@@ -1068,7 +1068,7 @@ impl Orchestrator {
                 continue;
             }
             eprintln!(
-                "[egress] reaping edge for gone container {:?} on {}",
+                "[egress] reaping edge for departed source {:?} on {}",
                 e.initiator_docker, e.initiator_ip
             );
             self.send_net_teardown(
@@ -1095,9 +1095,10 @@ impl Orchestrator {
         dstport: Option<u32>,
         egress: EgressRole,
         group_transport: Option<GroupTransport>,
+        source_service: Option<String>,
     ) -> Option<Ipv4Addr> {
         self.send_control(dest, |msg_id| {
-            net::vxlan_setup(
+            let (ip, mut message) = net::vxlan_setup(
                 msg_id.id,
                 dest,
                 remote_server_name,
@@ -1109,7 +1110,11 @@ impl Orchestrator {
                 dstport.unwrap_or(u32::from(crate::net_id_pool::DEFAULT_VXLAN_DSTPORT)),
                 egress,
                 group_transport,
-            )
+            )?;
+            if let Some(net_message::Message::VxlanSetup(setup)) = &mut message.message {
+                setup.source_service = source_service;
+            }
+            Some((ip, message))
         })
         .await
     }
@@ -2019,7 +2024,7 @@ mod egress_liveness_tests {
         let orch = Orchestrator::new();
         let initiator = ip(10, 0, 0, 1);
         let proxy = ip(10, 0, 0, 9);
-        let key = (initiator, Some("c1".to_string()));
+        let key = (initiator, Some("c1".to_string()), "svc".to_string());
         orch.register_fake_client(initiator).await;
         orch.register_fake_container(initiator, "c1");
         let (log, gate) = orch.register_gated_client(proxy).await;
@@ -2036,7 +2041,7 @@ mod egress_liveness_tests {
         })
         .await
         .unwrap();
-        orch.teardown_egress_edges_for_missing_containers(initiator, &Default::default())
+        orch.teardown_missing_egress_sources(initiator, &Default::default())
             .await;
         insert_reservation(&orch, key.clone(), Duration::ZERO).await;
         gate.add_permits(64);
@@ -2057,7 +2062,7 @@ mod egress_liveness_tests {
         let mut events = orch.events.subscribe();
         let initiator = ip(10, 0, 0, 1);
         let proxy = ip(10, 0, 0, 9);
-        let key = (initiator, Some("c1".to_string()));
+        let key = (initiator, Some("c1".to_string()), "svc".to_string());
         orch.register_fake_client(initiator).await;
         orch.register_fake_container(initiator, "c1");
         let (log, gate) = orch.register_gated_client(proxy).await;
@@ -2074,7 +2079,7 @@ mod egress_liveness_tests {
         })
         .await
         .unwrap();
-        orch.teardown_egress_edges_for_missing_containers(initiator, &Default::default())
+        orch.teardown_missing_egress_sources(initiator, &Default::default())
             .await;
         insert_reservation(&orch, key.clone(), Duration::ZERO).await;
         orch.pending.lock().await.clear();
@@ -2149,7 +2154,7 @@ mod egress_liveness_tests {
     #[tokio::test]
     async fn a_stale_egress_reservation_is_reclaimed_but_a_fresh_one_is_not() {
         let orch = Orchestrator::new();
-        let key = (ip(10, 0, 0, 1), Some("c1".to_string()));
+        let key = (ip(10, 0, 0, 1), Some("c1".to_string()), "svc".to_string());
 
         insert_reservation(&orch, key.clone(), Duration::from_secs(1)).await;
         let fresh = orch
@@ -2189,7 +2194,13 @@ mod egress_liveness_tests {
     async fn a_half_built_edge_does_not_drive_the_sleep_to_zero() {
         let orch = Orchestrator::new();
         let debounce = Duration::from_secs(30);
-        insert_edge(&orch, (ip(10, 0, 0, 1), None), 0, Duration::from_secs(600)).await;
+        insert_edge(
+            &orch,
+            (ip(10, 0, 0, 1), None, "svc".to_string()),
+            0,
+            Duration::from_secs(600),
+        )
+        .await;
 
         assert_eq!(
             orch.nearest_egress_expiry(debounce).await,
@@ -2212,7 +2223,7 @@ mod egress_liveness_tests {
         let debounce = Duration::from_secs(30);
         insert_edge(
             &orch,
-            (ip(10, 0, 0, 2), None),
+            (ip(10, 0, 0, 2), None, "svc".to_string()),
             101,
             Duration::from_secs(600),
         )
@@ -2534,12 +2545,13 @@ mod session_history_tests {
     #[tokio::test]
     async fn destinations_seen_during_a_reservation_are_written_at_promotion() {
         let (orch, db) = orch_with_db().await;
-        let key = (ip(10, 0, 0, 1), Some("c1".to_string()));
+        let key = (ip(10, 0, 0, 1), Some("c1".to_string()), "api".to_string());
         insert_edge(&orch, key.clone(), 0, Duration::ZERO).await;
 
         orch.record_egress_destination(
             key.0,
             key.1.clone(),
+            key.2.clone(),
             Ipv4Addr::new(8, 8, 8, 8),
             1,
             100,
@@ -2587,6 +2599,7 @@ mod session_history_tests {
         orch.record_egress_destination(
             key.0,
             key.1.clone(),
+            key.2.clone(),
             Ipv4Addr::new(8, 8, 8, 8),
             2,
             110,
@@ -2610,17 +2623,35 @@ mod session_history_tests {
     #[tokio::test]
     async fn a_destination_ends_while_the_edge_keeps_carrying_the_others() {
         let (orch, db) = orch_with_db().await;
-        let key = (ip(10, 0, 0, 1), Some("c1".to_string()));
+        let key = (ip(10, 0, 0, 1), Some("c1".to_string()), "api".to_string());
         insert_edge(&orch, key.clone(), 9, Duration::ZERO).await;
 
         let (done, busy) = (Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(1, 1, 1, 1));
         for dst in [done, busy] {
-            orch.record_egress_destination(key.0, key.1.clone(), dst, 1, 100, false, true)
-                .await;
+            orch.record_egress_destination(
+                key.0,
+                key.1.clone(),
+                key.2.clone(),
+                dst,
+                1,
+                100,
+                false,
+                true,
+            )
+            .await;
         }
         // The client's conntrack view: everything to `done` has closed.
-        orch.record_egress_destination(key.0, key.1.clone(), done, 1, 150, false, false)
-            .await;
+        orch.record_egress_destination(
+            key.0,
+            key.1.clone(),
+            key.2.clone(),
+            done,
+            1,
+            150,
+            false,
+            false,
+        )
+        .await;
 
         orch.sessions.flush().await;
 
@@ -2643,8 +2674,17 @@ mod session_history_tests {
         assert!(closed[0].ended_at.unwrap() >= closed[0].started_at);
 
         // Contacted again later: a new period, so a new row, not a revival.
-        orch.record_egress_destination(key.0, key.1.clone(), done, 2, 200, false, true)
-            .await;
+        orch.record_egress_destination(
+            key.0,
+            key.1.clone(),
+            key.2.clone(),
+            done,
+            2,
+            200,
+            false,
+            true,
+        )
+        .await;
         orch.sessions.flush().await;
         let rows = db
             .sessions()
@@ -2662,7 +2702,7 @@ mod session_history_tests {
     #[tokio::test]
     async fn a_denied_destination_folds_into_one_already_ended_row() {
         let (orch, db) = orch_with_db().await;
-        let key = (ip(10, 0, 0, 1), Some("c1".to_string()));
+        let key = (ip(10, 0, 0, 1), Some("c1".to_string()), "api".to_string());
         insert_edge(&orch, key.clone(), 11, Duration::ZERO).await;
         let dst = Ipv4Addr::new(5, 5, 5, 5);
 
@@ -2670,6 +2710,7 @@ mod session_history_tests {
             orch.record_egress_destination(
                 key.0,
                 key.1.clone(),
+                key.2.clone(),
                 dst,
                 count,
                 last_seen,
@@ -2692,8 +2733,17 @@ mod session_history_tests {
         assert_eq!(rows[0].ended_at, Some(110));
 
         // Traffic that actually connects is a new period, so it opens a row.
-        orch.record_egress_destination(key.0, key.1.clone(), dst, 21, 120, false, true)
-            .await;
+        orch.record_egress_destination(
+            key.0,
+            key.1.clone(),
+            key.2.clone(),
+            dst,
+            21,
+            120,
+            false,
+            true,
+        )
+        .await;
         orch.sessions.flush().await;
         let open = db
             .sessions()
@@ -2707,12 +2757,21 @@ mod session_history_tests {
     #[tokio::test]
     async fn a_short_flow_on_a_reused_egress_network_has_its_own_history() {
         let (orch, db) = orch_with_db().await;
-        let key = (ip(10, 0, 0, 1), Some("c1".to_string()));
+        let key = (ip(10, 0, 0, 1), Some("c1".to_string()), "api".to_string());
         let dst = Ipv4Addr::new(5, 5, 5, 5);
         for seen in [100, 200] {
             insert_edge(&orch, key.clone(), 11, Duration::ZERO).await;
-            orch.record_egress_destination(key.0, key.1.clone(), dst, 1, seen, false, false)
-                .await;
+            orch.record_egress_destination(
+                key.0,
+                key.1.clone(),
+                key.2.clone(),
+                dst,
+                1,
+                seen,
+                false,
+                false,
+            )
+            .await;
             orch.sessions.flush().await;
         }
         let rows = db
@@ -2733,7 +2792,7 @@ mod session_history_tests {
     #[tokio::test]
     async fn destinations_get_one_row_each_and_close_together_on_reap() {
         let (orch, db) = orch_with_db().await;
-        let key = (ip(10, 0, 0, 1), Some("c1".to_string()));
+        let key = (ip(10, 0, 0, 1), Some("c1".to_string()), "api".to_string());
         insert_edge(&orch, key.clone(), 7, Duration::from_secs(600)).await;
 
         for (dst, last_seen, blocked) in [
@@ -2741,8 +2800,17 @@ mod session_history_tests {
             (Ipv4Addr::new(8, 8, 8, 8), 150, false),
             (Ipv4Addr::new(1, 1, 1, 1), 120, false),
         ] {
-            orch.record_egress_destination(key.0, key.1.clone(), dst, 1, last_seen, blocked, true)
-                .await;
+            orch.record_egress_destination(
+                key.0,
+                key.1.clone(),
+                key.2.clone(),
+                dst,
+                1,
+                last_seen,
+                blocked,
+                true,
+            )
+            .await;
         }
 
         orch.sessions.flush().await;
@@ -2772,6 +2840,7 @@ mod session_history_tests {
         orch.record_egress_destination(
             key.0,
             key.1.clone(),
+            key.2.clone(),
             Ipv4Addr::new(8, 8, 8, 8),
             1,
             300,
@@ -2795,21 +2864,26 @@ mod session_history_tests {
     #[tokio::test]
     async fn a_dead_container_closes_its_destination_rows() {
         let (orch, db) = orch_with_db().await;
-        let dead = (ip(10, 0, 0, 1), Some("gone".to_string()));
-        let alive = (ip(10, 0, 0, 1), Some("still-here".to_string()));
+        let dead = (ip(10, 0, 0, 1), Some("gone".to_string()), "api".to_string());
+        let alive = (
+            ip(10, 0, 0, 1),
+            Some("still-here".to_string()),
+            "api".to_string(),
+        );
         insert_edge(&orch, dead.clone(), 21, Duration::ZERO).await;
         insert_edge(&orch, alive.clone(), 22, Duration::ZERO).await;
         for (k, dst) in [
             (&dead, Ipv4Addr::new(8, 8, 8, 8)),
             (&alive, Ipv4Addr::new(9, 9, 9, 9)),
         ] {
-            orch.record_egress_destination(k.0, k.1.clone(), dst, 1, 100, false, true)
+            orch.record_egress_destination(k.0, k.1.clone(), k.2.clone(), dst, 1, 100, false, true)
                 .await;
         }
 
-        let live: std::collections::HashSet<String> =
-            ["still-here".to_string()].into_iter().collect();
-        orch.teardown_egress_edges_for_missing_containers(ip(10, 0, 0, 1), &live)
+        let live = [("api".into(), Some("still-here".into()))]
+            .into_iter()
+            .collect();
+        orch.teardown_missing_egress_sources(ip(10, 0, 0, 1), &live)
             .await;
 
         orch.sessions.flush().await;
@@ -2827,13 +2901,14 @@ mod session_history_tests {
     #[tokio::test]
     async fn a_node_teardown_closes_that_nodes_destination_rows() {
         let (orch, db) = orch_with_db().await;
-        let gone = (ip(10, 0, 0, 1), Some("c1".to_string()));
-        let survivor = (ip(10, 0, 0, 2), Some("c2".to_string()));
+        let gone = (ip(10, 0, 0, 1), Some("c1".to_string()), "api".to_string());
+        let survivor = (ip(10, 0, 0, 2), Some("c2".to_string()), "api".to_string());
         insert_edge(&orch, gone.clone(), 11, Duration::ZERO).await;
         insert_edge(&orch, survivor.clone(), 12, Duration::ZERO).await;
         orch.record_egress_destination(
             gone.0,
             gone.1.clone(),
+            gone.2.clone(),
             Ipv4Addr::new(8, 8, 8, 8),
             1,
             100,
@@ -2844,6 +2919,7 @@ mod session_history_tests {
         orch.record_egress_destination(
             survivor.0,
             survivor.1.clone(),
+            survivor.2.clone(),
             Ipv4Addr::new(9, 9, 9, 9),
             1,
             100,

@@ -111,7 +111,7 @@ pub(super) struct EgressCtx {
     triggers_state: Arc<TriggersState>,
     semaphore: Arc<Semaphore>,
     /// Contacted destinations accumulated locally; the flush task drains this.
-    pending: PendingDsts,
+    pub(super) pending: PendingDsts,
     /// Cached egress country-policy verdicts (server-decided).
     verdicts: Arc<PolicyVerdicts>,
     /// Which connections each container currently has open. Distinct from
@@ -122,14 +122,14 @@ pub(super) struct EgressCtx {
 
 /// Spawn the egress-trigger recv loop (queue 1). Shares the bridge-IP cache, the
 /// gRPC handle, and the `TriggersState` used by the backend listener.
-pub fn spawn_egress_recv_thread(
+pub(super) fn spawn_egress_recv_thread(
     grpc: NullnetGrpcInterface,
     cache: BridgeIpCache,
     triggers_state: Arc<TriggersState>,
     verdicts: Arc<PolicyVerdicts>,
     open_flows: EgressOpenFlows,
     pending: PendingDsts,
-) -> super::task_egress::TaskQueues {
+) -> (super::task_egress::TaskQueues, EgressCtx) {
     spawn_flush_task(grpc.clone(), pending.clone());
     let ctx = EgressCtx {
         grpc,
@@ -143,6 +143,7 @@ pub fn spawn_egress_recv_thread(
         open_flows,
     };
     let queues = super::task_egress::TaskQueues::new(ctx.clone());
+    let egress = ctx.clone();
     let grpc = ctx.grpc.clone();
     spawn_queue_loop(
         &grpc,
@@ -154,7 +155,7 @@ pub fn spawn_egress_recv_thread(
             handle_packet(msg, ctx, verdict_tx)
         },
     );
-    queues
+    (queues, egress)
 }
 
 async fn handle_packet(mut msg: Message, ctx: EgressCtx, verdict_tx: Sender<Message>) {
@@ -256,8 +257,11 @@ pub(super) async fn task_verdict(ctx: &EgressCtx, container: &str, flow: Flow) -
     let Ok(_permit) = ctx.semaphore.acquire().await else {
         return Verdict::Drop;
     };
-    if !policy_allows(ctx, container, flow.dst_ip).await {
-        record_destination(ctx, container, flow.dst_ip, true);
+    let allowed = policy_allows(ctx, container, flow.dst_ip).await;
+    if !allowed || container.starts_with('/') {
+        record_destination(ctx, container, flow.dst_ip, !allowed);
+    }
+    if !allowed {
         return Verdict::Drop;
     }
     ensure_edge(ctx, container, flow).await
@@ -294,8 +298,8 @@ async fn ensure_edge(ctx: &EgressCtx, container: &str, flow: Flow) -> Verdict {
             let res = timeout(
                 TRIGGER_TIMEOUT,
                 ctx.grpc.egress_trigger(
-                    String::new(),
-                    container.to_owned(),
+                    super::source::split(container).1.to_owned(),
+                    super::source::split(container).0.to_owned(),
                     dst_ip.to_string(),
                     u32::from(dst_port),
                 ),
@@ -360,8 +364,11 @@ async fn policy_allows(ctx: &EgressCtx, container: &str, dst_ip: Ipv4Addr) -> bo
     }
     let res = timeout(
         POLICY_TIMEOUT,
-        ctx.grpc
-            .check_egress_destination(container.to_string(), dst_ip.to_string()),
+        ctx.grpc.check_egress_destination(
+            super::source::split(container).1.to_owned(),
+            super::source::split(container).0.to_owned(),
+            dst_ip.to_string(),
+        ),
     )
     .await;
     match res {
@@ -491,7 +498,8 @@ fn spawn_flush_task(grpc: NullnetGrpcInterface, pending: PendingDsts) {
                         a.dirty = false;
                         sent.push((container.clone(), *dst_ip));
                         EgressDestinationEntry {
-                            initiator_container: container.clone(),
+                            initiator_container: super::source::split(container).0.into(),
+                            service_name: super::source::split(container).1.into(),
                             dst_ip: dst_ip.to_string(),
                             count: a.count,
                             last_seen: a.last_seen,

@@ -136,6 +136,7 @@ pub(crate) fn vxlan_setup(
                 host_mapping,
                 docker_container,
                 dnat_port,
+                source_service: None,
                 encryption_key: encryption_key.to_vec(),
                 dstport,
                 task_egress: dest == remote

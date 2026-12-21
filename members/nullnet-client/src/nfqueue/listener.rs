@@ -43,9 +43,7 @@ const ACTIVE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone)]
 pub struct TriggerOwner {
     pub service: String,
-    /// Real container names, matching the bridge-IP cache's string space. Empty
-    /// means a server predating `ServiceTrigger.containers`, in which case the
-    /// owner matches any container — the old port-only behaviour.
+    /// An empty list denotes a host service, never a wildcard.
     pub containers: Vec<String>,
 }
 
@@ -98,9 +96,7 @@ fn resolve_owner<'a>(
     if scoped.next().is_some() {
         return Err(());
     }
-    Ok(owner
-        .or_else(|| owners.iter().find(|o| o.containers.is_empty()))
-        .map(|o| o.service.as_str()))
+    Ok(owner.map(|o| o.service.as_str()))
 }
 
 /// State shared by every per-packet handler. Cloned freely across tokio tasks.
@@ -177,7 +173,7 @@ async fn handle_packet(mut msg: Message, ctx: ListenerCtx, verdict_tx: Sender<Me
         }
     };
 
-    let verdict = decide_verdict(&ctx, &container, dst_port, src_ip, &service).await;
+    let verdict = decide_verdict(&ctx, &container, dst_port, src_ip, &service, &container).await;
     // Release the packet before reporting: the verdict is what unblocks the
     // connection, and the liveness RPC must never sit in front of it.
     msg.set_verdict(verdict);
@@ -199,14 +195,15 @@ async fn handle_packet(mut msg: Message, ctx: ListenerCtx, verdict_tx: Sender<Me
     }
 }
 
-async fn decide_verdict(
+pub(super) async fn decide_verdict(
     ctx: &ListenerCtx,
     container: &str,
     dst_port: u16,
     src_ip: std::net::Ipv4Addr,
     service: &str,
+    key: &str,
 ) -> Verdict {
-    match ctx.triggers_state.claim(container, dst_port, src_ip) {
+    match ctx.triggers_state.claim(key, dst_port, src_ip) {
         TriggerClaim::Active => Verdict::Accept,
         TriggerClaim::Pending(notify) => {
             // Register before checking readiness so a concurrent NetReady
@@ -215,7 +212,7 @@ async fn decide_verdict(
             tokio::pin!(notified);
             if notified.as_mut().enable()
                 || matches!(
-                    ctx.triggers_state.state(container, dst_port),
+                    ctx.triggers_state.state(key, dst_port),
                     TriggerState::Active
                 )
             {
@@ -238,7 +235,7 @@ async fn decide_verdict(
             tokio::pin!(notified);
             if notified.as_mut().enable()
                 || matches!(
-                    ctx.triggers_state.state(container, dst_port),
+                    ctx.triggers_state.state(key, dst_port),
                     TriggerState::Active
                 )
             {
@@ -282,14 +279,14 @@ async fn decide_verdict(
                     if let nullnet_grpc_lib::TriggerFailure::Other(e) = e {
                         report_trigger_send_failed(&ctx.grpc, service, dst_port, e);
                     }
-                    after_failed_trigger(ctx, container, dst_port, &notify)
+                    after_failed_trigger(ctx, key, dst_port, &notify)
                 }
                 Err(_) => {
                     eprintln!(
                         "[nfqueue] backend_trigger timeout '{service}' port {dst_port} container {container}"
                     );
                     if matches!(
-                        ctx.triggers_state.state(container, dst_port),
+                        ctx.triggers_state.state(key, dst_port),
                         TriggerState::Active
                     ) {
                         Verdict::Accept
@@ -434,23 +431,10 @@ mod tests {
         assert_eq!(super::resolve_owner(&map, "other", 5432), Ok(None));
     }
 
-    /// A server predating `ServiceTrigger.containers` sends none, and must keep
-    /// behaving exactly as before: any container matches.
     #[test]
-    fn container_less_owner_matches_anything() {
-        let map: TriggerMap = TriggerMap::from([(8932, vec![owner("service", &[])])]);
-        assert_eq!(owner_for(&map, "anything", 8932), Some("service"));
-    }
-
-    /// Mixed fleet: a scoped owner must win over a legacy catch-all for its own
-    /// container, and the catch-all still covers everyone else.
-    #[test]
-    fn scoped_owner_wins_over_legacy_catch_all() {
-        let map: TriggerMap = TriggerMap::from([(
-            8932,
-            vec![owner("legacy", &[]), owner("scoped", &["scoped_c1"])],
-        )]);
-        assert_eq!(owner_for(&map, "scoped_c1", 8932), Some("scoped"));
-        assert_eq!(owner_for(&map, "someone_else", 8932), Some("legacy"));
+    fn host_trigger_never_claims_container_traffic() {
+        let map = TriggerMap::from([(8932, vec![owner("host", &[]), owner("scoped", &["app"])])]);
+        assert_eq!(owner_for(&map, "app", 8932), Some("scoped"));
+        assert_eq!(owner_for(&map, "other", 8932), None);
     }
 }

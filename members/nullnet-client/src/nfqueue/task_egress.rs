@@ -37,7 +37,10 @@ fn in_namespace(ns: &EndpointNamespace, program: &str) -> io::Result<Command> {
     Ok(command)
 }
 
-async fn command(ns: &EndpointNamespace, args: &[&str]) -> io::Result<std::process::Output> {
+pub(super) async fn command(
+    ns: &EndpointNamespace,
+    args: &[&str],
+) -> io::Result<std::process::Output> {
     in_namespace(ns, args[0])?.args(&args[1..]).output().await
 }
 
@@ -54,7 +57,7 @@ async fn checked(ns: &EndpointNamespace, args: &[&str]) -> io::Result<()> {
     }
 }
 
-async fn jump(
+pub(super) async fn jump(
     ns: &EndpointNamespace,
     table: &str,
     parent: &str,
@@ -152,24 +155,7 @@ async fn hooks(ns: &EndpointNamespace, admission: Option<&Admission>) -> io::Res
             rules.push_str(&format!("-A {CHAIN} -p {protocol} -j DROP\n"));
         }
         rules.push_str("COMMIT\n");
-        let mut child = in_namespace(ns, "iptables-restore")?
-            .args(["--wait", "--noflush"])
-            .stdin(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
-        use tokio::io::AsyncWriteExt;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(rules.as_bytes())
-            .await?;
-        let out = child.wait_with_output().await?;
-        if !out.status.success() {
-            return Err(io::Error::other(
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            ));
-        }
+        restore(ns, &rules).await?;
     }
     egress_routes::task_rule(&ns.handle, MARK, add).await?;
     if add {
@@ -184,6 +170,28 @@ async fn hooks(ns: &EndpointNamespace, admission: Option<&Admission>) -> io::Res
         checked(ns, &["iptables", "-w", "-t", "mangle", "-X", CHAIN]).await?;
         egress_routes::clear_task(&ns.handle, false).await
     }
+}
+
+pub(super) async fn restore(ns: &EndpointNamespace, rules: &str) -> io::Result<()> {
+    let mut child = in_namespace(ns, "iptables-restore")?
+        .args(["--wait", "--noflush"])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    use tokio::io::AsyncWriteExt;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(rules.as_bytes())
+        .await?;
+    let out = child.wait_with_output().await?;
+    if !out.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ));
+    }
+    Ok(())
 }
 
 async fn block_namespace(ns: &EndpointNamespace) -> io::Result<()> {
@@ -388,7 +396,7 @@ impl TaskQueues {
                 if revoke {
                     block_namespace(&ns).await?;
                 }
-                let queue = Task::bind(&ns)?;
+                let queue = bind(&ns, QUEUE)?;
                 hooks(&ns, Some(&admission)).await?;
                 let listener = (self.listen)(queue, name.clone());
                 cache
@@ -421,24 +429,22 @@ impl TaskQueues {
     }
 }
 
-impl Task {
-    fn bind(ns: &EndpointNamespace) -> io::Result<AsyncFd<Queue>> {
-        let file = ns.file.try_clone()?;
-        let queue = std::thread::spawn(move || -> io::Result<Queue> {
-            if unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut q = Queue::open()?;
-            q.bind(QUEUE)?;
-            q.set_copy_range(QUEUE, 128)?;
-            q.set_nonblocking(true);
-            Ok(q)
-        })
-        .join()
-        .map_err(|_| io::Error::other("task queue thread panicked"))??;
-        // Queue owns this descriptor and never replaces it while registered.
-        unsafe { AsyncFd::register(queue) }.map_err(io::Error::from)
-    }
+pub(super) fn bind(ns: &EndpointNamespace, number: u16) -> io::Result<AsyncFd<Queue>> {
+    let file = ns.file.try_clone()?;
+    let queue = std::thread::spawn(move || -> io::Result<Queue> {
+        if unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut q = Queue::open()?;
+        q.bind(number)?;
+        q.set_copy_range(number, 128)?;
+        q.set_nonblocking(true);
+        Ok(q)
+    })
+    .join()
+    .map_err(|_| io::Error::other("task queue thread panicked"))??;
+    // Queue owns this descriptor and never replaces it while registered.
+    unsafe { AsyncFd::register(queue) }.map_err(io::Error::from)
 }
 
 async fn serve(mut queue: AsyncFd<Queue>, ctx: EgressCtx, name: String) -> io::Result<()> {
@@ -610,8 +616,8 @@ for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
                 .stdout
                 .is_empty()
         );
-        let q = Task::bind(&ns).unwrap();
-        assert!(Task::bind(&ns).is_err());
+        let q = bind(&ns, QUEUE).unwrap();
+        assert!(bind(&ns, QUEUE).is_err());
         drop(q);
         assert!(
             cache
