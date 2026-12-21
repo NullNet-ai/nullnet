@@ -2760,6 +2760,7 @@ pausable = true
 [[services]]
 name = "unchecked"
 docker_container = "shared"
+process_path = "/app/worker"
 port = 81
 "#,
     )
@@ -2943,6 +2944,7 @@ pausable = true
 [[services]]
 name = "second"
 docker_container = "shared"
+process_path = "/app/worker"
 port = 81
 pausable = true
 "#,

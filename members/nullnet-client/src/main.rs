@@ -24,7 +24,7 @@ use nullnet_grpc_lib::NullnetGrpcInterface;
 use nullnet_grpc_lib::nullnet_grpc::AgentServicesListUpdated;
 use nullnet_grpc_lib::nullnet_grpc::{
     AgentEvent, AgentFirewallRulesLoadFailed, AgentMssClampInstallFailed,
-    AgentServicesListUpdateFailed, Container, FirewallPolicy, Listener, ServiceReport,
+    AgentServicesListUpdateFailed, Container, FirewallPolicy, ProcessInstance, ServiceReport,
     agent_event::Event as AgentEventKind,
 };
 use nullnet_liberror::{Error, ErrorHandler, Location, location};
@@ -563,19 +563,25 @@ async fn declare_services(
         }
         let report = ServiceReport {
             containers,
-            listeners: paths.into_iter().map(|path| Listener { path }).collect(),
+            processes: paths
+                .into_iter()
+                .map(|path| ProcessInstance {
+                    path,
+                    ..Default::default()
+                })
+                .collect(),
             conflicting_cidrs,
         };
 
         routine_log!("Reporting to gRPC server: {report:?}");
-        let num_services = (report.containers.len() + report.listeners.len()) as u32;
+        let num_services = (report.containers.len() + report.processes.len()) as u32;
 
         // canonical snapshot for change detection (order-independent)
         let mut snapshot: Vec<String> = report
             .containers
             .iter()
             .map(|c| format!("c:{}|{}", c.match_key, c.real_name))
-            .chain(report.listeners.iter().map(|l| format!("l:{}", l.path)))
+            .chain(report.processes.iter().map(|l| format!("l:{}", l.path)))
             .collect();
         snapshot.sort_unstable();
 

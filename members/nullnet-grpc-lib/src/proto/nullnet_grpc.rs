@@ -200,7 +200,7 @@ pub struct ServiceReport {
     #[prost(message, repeated, tag = "1")]
     pub containers: ::prost::alloc::vec::Vec<Container>,
     #[prost(message, repeated, tag = "2")]
-    pub listeners: ::prost::alloc::vec::Vec<Listener>,
+    pub processes: ::prost::alloc::vec::Vec<ProcessInstance>,
     /// Existing IPv4 prefixes in the host namespace that overlap Nullnet's
     /// address pool. The server excludes intersecting NET IDs.
     #[prost(string, repeated, tag = "3")]
@@ -222,10 +222,19 @@ pub struct Container {
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct Listener {
-    /// /proc/<pid>/exe of the listening process; matched against process_path
+pub struct ProcessInstance {
     #[prost(string, tag = "1")]
     pub path: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "2")]
+    pub container: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(uint32, tag = "3")]
+    pub pid: u32,
+    #[prost(uint64, tag = "4")]
+    pub start_boottime_ns: u64,
+    #[prost(uint64, tag = "5")]
+    pub cgroup_id: u64,
+    #[prost(uint64, tag = "6")]
+    pub exec_id: u64,
 }
 /// Response to ServicesList: per-declared-service, the set of trigger ports
 /// the client should observe via eBPF. When traffic is observed on one of
@@ -243,6 +252,24 @@ pub struct ServicesListResponse {
     pub local_encrypted_egress_containers: ::prost::alloc::vec::Vec<
         ::prost::alloc::string::String,
     >,
+    #[prost(message, repeated, tag = "5")]
+    pub sources: ::prost::alloc::vec::Vec<SourceBinding>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SourceBinding {
+    #[prost(string, tag = "1")]
+    pub service_name: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "2")]
+    pub pid: u32,
+    #[prost(uint64, tag = "3")]
+    pub start_boottime_ns: u64,
+    #[prost(uint64, tag = "4")]
+    pub cgroup_id: u64,
+    #[prost(string, optional, tag = "5")]
+    pub container: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(uint64, tag = "6")]
+    pub exec_id: u64,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

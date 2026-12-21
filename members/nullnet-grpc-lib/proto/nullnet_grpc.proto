@@ -232,7 +232,7 @@ message MsgId {
 // match keys in the stack configuration. One observation may match many services.
 message ServiceReport {
   repeated Container containers = 1;
-  repeated Listener listeners = 2;
+  repeated ProcessInstance processes = 2;
   // Existing IPv4 prefixes in the host namespace that overlap Nullnet's
   // address pool. The server excludes intersecting NET IDs.
   repeated string conflicting_cidrs = 3;
@@ -245,8 +245,13 @@ message Container {
   repeated string conflicting_cidrs = 4;
 }
 
-message Listener {
-  string path = 1;  // /proc/<pid>/exe of the listening process; matched against process_path
+message ProcessInstance {
+  string path = 1;
+  optional string container = 2;
+  uint32 pid = 3;
+  uint64 start_boottime_ns = 4;
+  uint64 cgroup_id = 5;
+  uint64 exec_id = 6;
 }
 
 // Response to ServicesList: per-declared-service, the set of trigger ports
@@ -257,6 +262,16 @@ message ServicesListResponse {
   repeated uint32 ingress_allow_tcp_ports = 2;
   repeated uint32 ingress_allow_udp_ports = 3;
   repeated string local_encrypted_egress_containers = 4;
+  repeated SourceBinding sources = 5;
+}
+
+message SourceBinding {
+  string service_name = 1;
+  uint32 pid = 2;
+  uint64 start_boottime_ns = 3;
+  uint64 cgroup_id = 4;
+  optional string container = 5;
+  uint64 exec_id = 6;
 }
 
 message ServiceTrigger {

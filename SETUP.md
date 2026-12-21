@@ -318,14 +318,15 @@ old clients before replacing the server, and start all clients on the matching r
   the service proxy-reachable; otherwise it is optional. A portless service can initiate
   backend/egress traffic, but a portless entry in `backends` has no runtime trigger and cannot be
   reached that way. Clients hold no service file: each reports
-  its raw local observations and the server matches them against these keys. A container/process
-  may match several services across stacks; every match registers a replica:
-  - `docker_container` — the Swarm service label (`com.docker.swarm.service.name`) or, standalone,
-    the container name; matched against a running container
-  - `process_path` — a listening process's exe path (`/proc/<pid>/exe`); matched against a host
-    (non-Docker) service
-- `host_ip` optionally limits either match to one node's control-channel IPv4 address
-  (for example, `host_ip = "192.168.1.103"` for that host's SSH service). Omit it to match all hosts.
+  its raw local observations and the server matches them against these keys.
+  - `docker_container` matches a Swarm service label (`com.docker.swarm.service.name`) or standalone container name.
+  - `process_path` alone matches a host executable. With `docker_container`, it matches the
+    executable inside the specified container. Combined matches require an agent reporting container processes.
+  - `host_ip` optionally pins any of the three forms to the node's control-channel IPv4 address.
+    A process match takes precedence over a container default. For otherwise identical selectors,
+    a matching host pin wins. Duplicate selectors with the same pin are invalid across stacks.
+- **Development status** — process discovery does not yet isolate outgoing traffic between
+  processes. Do not deploy this branch to enforce process-specific access policies.
 - `pausable = true` opts a Docker service into pausing when idle (the Config checkbox).
   It defaults to `false`, including existing DB rows. Backend services follow the same setting.
   Live chains and egress sessions keep containers running; disabling pause starts an asynchronous resume of a paused replica.

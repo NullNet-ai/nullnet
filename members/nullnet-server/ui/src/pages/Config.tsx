@@ -16,7 +16,6 @@ import type {
 // A service is only ever discoverable via a host match — `build_match_entries`
 // (server-side) never registers a replica for a service without one. There is
 // no third "no match" option.
-type MatchKind = 'docker' | 'process';
 type ProtocolKind = 'http' | 'tcp' | 'udp';
 
 // Traffic filter (issue #143) form state — mirrors `FilterPolicyJson`, but
@@ -232,8 +231,8 @@ const CUSTOM_STEP = '\u0000custom';
 
 interface ServiceFormState {
   name: string;
-  matchKind: MatchKind;
-  matchValue: string;
+  dockerContainer: string;
+  processPath: string;
   hostIp: string;
   pausable: boolean;
   port: string;
@@ -249,8 +248,8 @@ interface ServiceFormState {
 
 const EMPTY_FORM: ServiceFormState = {
   name: '',
-  matchKind: 'docker',
-  matchValue: '',
+  dockerContainer: '',
+  processPath: '',
   hostIp: '',
   pausable: false,
   port: '',
@@ -310,8 +309,8 @@ function serviceToForm(s: ServiceConfigJson): ServiceFormState {
     // before this option was removed, or via a hand-edited TOML import)
     // falls back to 'docker' — its match value stays blank, so the form
     // won't validate until a real host match is filled in.
-    matchKind: s.process_path ? 'process' : 'docker',
-    matchValue: s.docker_container ?? s.process_path ?? '',
+    dockerContainer: s.docker_container ?? '',
+    processPath: s.process_path ?? '',
     hostIp: s.host_ip ?? '',
     pausable: s.pausable ?? false,
     port: s.port != null ? String(s.port) : '',
@@ -331,10 +330,10 @@ function formToService(f: ServiceFormState): ServiceConfigJson {
   // but nothing typed into the text box it dropped to) counts as unset.
   return {
     name: f.name.trim(),
-    docker_container: f.matchKind === 'docker' ? f.matchValue.trim() : null,
-    process_path: f.matchKind === 'process' ? f.matchValue.trim() : null,
+    docker_container: f.dockerContainer.trim() || null,
+    process_path: f.processPath.trim() || null,
     host_ip: f.hostIp.trim() || null,
-    pausable: f.matchKind === 'docker' && f.pausable,
+    pausable: !!f.dockerContainer.trim() && f.pausable,
     port: f.port.trim() !== '' ? Number(f.port) : null,
     timeout: f.reachable ? Number(f.timeout || '0') : null,
     backends: f.backends.map(peer => peer === CUSTOM_STEP ? '' : peer.trim()),
@@ -347,9 +346,8 @@ function formToService(f: ServiceFormState): ServiceConfigJson {
 }
 
 function matchLabel(s: ServiceConfigJson): string {
-  if (s.docker_container) return `docker: ${s.docker_container}${s.host_ip ? ` @ ${s.host_ip}` : ''}`;
-  if (s.process_path) return `process: ${s.process_path}${s.host_ip ? ` @ ${s.host_ip}` : ''}`;
-  return '—';
+  const target = [s.docker_container, s.process_path].filter(Boolean).join(' → ');
+  return target ? target + (s.host_ip ? ` @ ${s.host_ip}` : '') : '—';
 }
 
 function protocolLabel(s: ServiceConfigJson): string {
@@ -551,7 +549,7 @@ export default function Config() {
 
   const formValid = form.name.trim() !== ''
     && (!form.reachable || form.port.trim() !== '')
-    && form.matchValue.trim() !== '';
+    && (form.dockerContainer.trim() !== '' || form.processPath.trim() !== '');
 
   const createErrorLine = createError && (
     <span className="cfg-err">
@@ -737,23 +735,23 @@ export default function Config() {
           </label>
 
           <label className="modal-field">
-            <span>Host match</span>
-            <select
-              value={form.matchKind}
-              onChange={e => setForm(f => ({ ...f, matchKind: e.target.value as MatchKind }))}
-            >
-              <option value="docker">Docker container / Swarm service</option>
-              <option value="process">Non-Docker process path</option>
-            </select>
-          </label>
-          <label className="modal-field">
-            <span>{form.matchKind === 'docker' ? 'Container / service name' : 'Process exe path'}</span>
+            <span>Docker container or Swarm service</span>
             <input
-              value={form.matchValue}
-              onChange={e => setForm(f => ({ ...f, matchValue: e.target.value }))}
-              placeholder={form.matchKind === 'docker' ? 'my-app_color' : '/usr/local/bin/metrics-exporter'}
+              value={form.dockerContainer}
+              onChange={e => setForm(f => ({ ...f, dockerContainer: e.target.value }))}
+              placeholder="my-app_color"
               spellCheck={false}
             />
+          </label>
+          <label className="modal-field">
+            <span>Executable path</span>
+            <input
+              value={form.processPath}
+              onChange={e => setForm(f => ({ ...f, processPath: e.target.value }))}
+              placeholder="/usr/local/bin/metrics-exporter"
+              spellCheck={false}
+            />
+            <small>Enter either field or both. A path alone matches a host process. With a container, it matches a process inside that container.</small>
           </label>
           <label className="modal-field">
             <span>Host IP (optional)</span>
@@ -776,7 +774,7 @@ export default function Config() {
             <small>Required for proxy reachability. Portless backend links remain configured but cannot trigger an edge.</small>
           </label>
 
-          {form.matchKind === 'docker' && (
+          {form.dockerContainer.trim() !== '' && (
             <label className="scope-check">
               <input
                 type="checkbox"

@@ -80,12 +80,27 @@ pub fn watched_ports(owners: &TriggerOwners, container: &str) -> Vec<u16> {
 /// the owner by container is what keeps a co-located container's traffic from
 /// being attributed to — and rejected by — someone else's trigger.
 pub(super) fn owner_for<'a>(map: &'a TriggerMap, container: &str, port: u16) -> Option<&'a str> {
-    let owners = map.get(&port)?;
-    owners
+    resolve_owner(map, container, port).ok().flatten()
+}
+
+fn resolve_owner<'a>(
+    map: &'a TriggerMap,
+    container: &str,
+    port: u16,
+) -> Result<Option<&'a str>, ()> {
+    let Some(owners) = map.get(&port) else {
+        return Ok(None);
+    };
+    let mut scoped = owners
         .iter()
-        .find(|o| o.containers.iter().any(|c| c == container))
+        .filter(|o| o.containers.iter().any(|c| c == container));
+    let owner = scoped.next();
+    if scoped.next().is_some() {
+        return Err(());
+    }
+    Ok(owner
         .or_else(|| owners.iter().find(|o| o.containers.is_empty()))
-        .map(|o| o.service.as_str())
+        .map(|o| o.service.as_str()))
 }
 
 /// State shared by every per-packet handler. Cloned freely across tokio tasks.
@@ -146,16 +161,20 @@ async fn handle_packet(mut msg: Message, ctx: ListenerCtx, verdict_tx: Sender<Me
         return;
     };
 
-    let service = owner_for(&ctx.trigger_owners.read().unwrap(), &container, dst_port)
-        .map(ToString::to_string);
-    let Some(service) = service else {
-        // Either the port is watched for some other service's containers — this
-        // container just happens to talk to it, and attributing the packet would
-        // get it rejected server-side and dropped — or the port left the set
-        // between the rule check and recv. Pass through either way.
-        msg.set_verdict(Verdict::Accept);
-        let _ = verdict_tx.send(msg);
-        return;
+    let owner = resolve_owner(&ctx.trigger_owners.read().unwrap(), &container, dst_port)
+        .map(|service| service.map(str::to_owned));
+    let service = match owner {
+        Ok(Some(service)) => service,
+        other => {
+            // An ambiguous source cannot inherit either service's active DNAT mapping.
+            msg.set_verdict(if other.is_err() {
+                Verdict::Drop
+            } else {
+                Verdict::Accept
+            });
+            let _ = verdict_tx.send(msg);
+            return;
+        }
     };
 
     let verdict = decide_verdict(&ctx, &container, dst_port, src_ip, &service).await;
@@ -403,6 +422,16 @@ mod tests {
         assert_eq!(owner_for(&map, "svc_c1", 8932), Some("service"));
         assert_eq!(owner_for(&map, "other_c1", 8932), Some("other"));
         assert_eq!(owner_for(&map, "stranger_c1", 8932), None);
+    }
+
+    #[test]
+    fn ambiguous_container_port_has_no_default_owner() {
+        let map = TriggerMap::from([(
+            5432,
+            vec![owner("api", &["app"]), owner("worker", &["app"])],
+        )]);
+        assert!(super::resolve_owner(&map, "app", 5432).is_err());
+        assert_eq!(super::resolve_owner(&map, "other", 5432), Ok(None));
     }
 
     /// A server predating `ServiceTrigger.containers` sends none, and must keep

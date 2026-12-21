@@ -87,13 +87,16 @@ pub(super) async fn save_handler(
     //    Validated against a clone: `validate_new_services` consumes its
     //    input (it builds a `ServiceInfo` map out of it), but the original
     //    `ServiceToml` list is what gets persisted in step 3.
-    let (parsed, _match_entries, parsed_routes) =
+    let (parsed, match_entries, parsed_routes) =
         match ServicesToml::validate_new_services(&state.db, &stack, body.services.clone()).await {
             Ok(p) => p,
             Err(e) => return rejected(StatusCode::UNPROCESSABLE_ENTITY, e.to_str().to_string()),
         };
 
     // 2. Cross-stack port/name/route conflicts — same pre-check the route editor uses.
+    if let Err(message) = check_sources(&state, &stack, &match_entries).await {
+        return rejected(StatusCode::UNPROCESSABLE_ENTITY, message);
+    }
     let mut candidate = state.services.read().await.clone();
     candidate.insert(stack.clone(), parsed);
     if let Some(msg) = port_conflict_message(&candidate, &stack) {
@@ -239,12 +242,15 @@ pub(super) async fn import_handler(
     }
 
     // 1. Syntax + semantic validation, against this TOML's own routes.
-    let (parsed, _match_entries, parsed_routes) = match validate_stack_toml(&body) {
+    let (parsed, match_entries, parsed_routes) = match validate_stack_toml(&body) {
         Ok(p) => p,
         Err(e) => return rejected(StatusCode::UNPROCESSABLE_ENTITY, e),
     };
 
     // 2. Cross-stack port/name/route conflicts — same pre-check the widget editor uses.
+    if let Err(message) = check_sources(&state, &stack, &match_entries).await {
+        return rejected(StatusCode::UNPROCESSABLE_ENTITY, message);
+    }
     let mut candidate = state.services.read().await.clone();
     candidate.insert(stack.clone(), parsed);
     if let Some(msg) = port_conflict_message(&candidate, &stack) {
@@ -284,4 +290,17 @@ pub(super) async fn import_handler(
     }
 
     saved_ok()
+}
+
+async fn check_sources(
+    state: &AppState,
+    stack: &str,
+    entries: &[crate::services::input::MatchEntry],
+) -> Result<(), String> {
+    let index = state.match_index.read().await;
+    let others = index
+        .iter()
+        .filter(|(name, _)| name.as_str() != stack)
+        .flat_map(|(_, entries)| entries);
+    crate::services::sources::check_selectors(others.chain(entries))
 }

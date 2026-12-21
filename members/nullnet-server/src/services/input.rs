@@ -244,6 +244,7 @@ fn build_match_entries(services: &[ServiceToml]) -> Result<Vec<MatchEntry>, Erro
             host_ip,
         });
     }
+    super::sources::check_selectors(&entries).handle_err(location!())?;
     Ok(entries)
 }
 
@@ -288,6 +289,7 @@ impl ServicesToml {
             routes.insert(stack_name.clone(), route_entries);
             stacks.insert(stack_name, services);
         }
+        super::sources::check_selectors(index.values().flatten()).handle_err(location!())?;
         Ok((stacks, index, routes))
     }
 
