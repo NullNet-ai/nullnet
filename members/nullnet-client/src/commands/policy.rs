@@ -58,6 +58,7 @@ static ROOT_DELIVERY: OnceCell<Arc<Attachment>> = OnceCell::const_new();
 static ATTACH_ID: AtomicU32 = AtomicU32::new(1);
 type AttachmentKey = (u64, u64);
 type AttachmentCell = Arc<OnceCell<Arc<Attachment>>>;
+static HOST_APP: LazyLock<AsyncMutex<AttachmentCell>> = LazyLock::new(Default::default);
 static ATTACHMENTS: LazyLock<Mutex<HashMap<AttachmentKey, AttachmentCell>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -159,6 +160,18 @@ impl GroupEdge {
 }
 
 impl Attachment {
+    async fn delete(&self) -> Result<(), String> {
+        match self.namespace.handle.link().del(self.inner).execute().await {
+            Ok(()) => Ok(()),
+            Err(rtnetlink::Error::NetlinkError(e))
+                if e.code.map(std::num::NonZeroI32::get) == Some(-libc::ENODEV) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(format!("retire ingress attachment · {e}")),
+        }
+    }
+
     fn dedicated_app_ip(peer: u32, client: bool) -> u32 {
         (peer & !7) + if client { 6 } else { 5 }
     }
@@ -716,24 +729,12 @@ pub(crate) async fn prune_exited_attachments(
             continue;
         }
         let mut routes = attachment.routes.lock().await;
-        match attachment
-            .namespace
-            .handle
-            .link()
-            .del(attachment.inner)
-            .execute()
-            .await
-        {
-            Ok(()) => {}
-            Err(rtnetlink::Error::NetlinkError(e))
-                if e.code.map(std::num::NonZeroI32::get) == Some(-libc::ENODEV) => {}
-            Err(error) => {
-                eprintln!(
-                    "Could not retire policy veth {} in namespace {}: {error}",
-                    attachment.inner, key.1
-                );
-                continue;
-            }
+        if let Err(error) = attachment.delete().await {
+            eprintln!(
+                "Could not retire policy veth {} in namespace {}: {error}",
+                attachment.inner, key.1
+            );
+            continue;
         }
         // Link removal also removes its routes. Late edge teardown still
         // clears its map entries and may safely release its route reference.
@@ -810,6 +811,8 @@ async fn attachment(
         .map_err(|e| format!("validate namespace · {e}"))?;
     let cell = if dedicated.is_some() {
         Arc::new(OnceCell::new())
+    } else if container.is_none() {
+        HOST_APP.lock().await.clone()
     } else {
         let metadata = namespace.file.metadata().map_err(error)?;
         let key = (metadata.dev(), metadata.ino());
@@ -889,6 +892,21 @@ async fn attachment(
     })
     .await
     .cloned()
+}
+
+// Setup holds a cell reference until it owns an attachment reference.
+// Holding the host slot prevents a new lookup racing deletion of nnp_app.
+pub(crate) async fn retire_idle_host() -> Result<(), String> {
+    let mut slot = HOST_APP.lock().await;
+    let Some(app) = Arc::get_mut(&mut slot)
+        .and_then(OnceCell::get_mut)
+        .and_then(Arc::get_mut)
+    else {
+        return Ok(());
+    };
+    app.delete().await?;
+    *slot = AttachmentCell::default();
+    Ok(())
 }
 
 async fn root_delivery(
@@ -1506,6 +1524,7 @@ pub(crate) async fn destroy_all(rtnetlink: &RtNetLinkHandle) -> Result<(), Strin
     recover(&rtnetlink.handle).await?;
     let mut current = ENGINE.lock().await;
     *current = None;
+    *HOST_APP.lock().await = AttachmentCell::default();
     ATTACHMENTS.lock().unwrap().clear();
     Ok(())
 }
@@ -2135,6 +2154,11 @@ mod tests {
         assert!(!retire("ns_192_c", &cache).await.unwrap());
         assert!(get_link_by_name(&handle.handle, "nnp_g1").await.is_err());
         assert!(get_link_by_name(&handle.handle, "nnp_g2").await.is_ok());
+        retire_idle_host().await.unwrap();
+        assert!(get_link_by_name(&handle.handle, APP_NAME).await.is_ok());
+        drop(second);
+        retire_idle_host().await.unwrap();
+        assert!(get_link_by_name(&handle.handle, APP_NAME).await.is_err());
         destroy_all(&handle).await.unwrap();
         assert!(get_link_by_name(&handle.handle, "keep_me").await.is_ok());
         assert!(get_link_by_name(&handle.handle, "nnp_g1").await.is_err());

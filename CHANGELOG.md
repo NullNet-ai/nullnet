@@ -70,6 +70,7 @@ All Nullnet releases with the relative changes are documented in this file.
 - Remove proxy dependency configuration and multi-hop ingress setup; service-to-service connectivity now uses direct `backends` exclusively([#228](https://github.com/NullNet-ai/nullnet/pull/228)).
 ### Fixed
 - Allow policy-approved host process egress on the gateway node and retire process routes after failed setup, teardown and restart.
+- Release the shared host ingress interface on non-proxy nodes when the last user disconnects.
 - Split aggregated packets in the kernel before dedicated edge encryption to prevent stalled TCP downloads ([#259](https://github.com/NullNet-ai/nullnet/pull/259)).
 - Prevent concurrent egress teardown from leaving host routing rules behind or removing internal-network bypasses used by a replacement edge ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).
 - Preserve backend DNAT ownership and active connections during failed replacements and stale teardowns, and isolate individual conntrack deletion errors within a batch ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).

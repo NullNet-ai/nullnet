@@ -179,6 +179,7 @@ pub(crate) async fn control_channel(
                 lifecycle.spawn(vxlan_teardown.vxlan_id, async move {
                     handle_vxlan_teardown(
                         vxlan_teardown,
+                        egress_gateway,
                         rtnetlink_handle,
                         triggers_state,
                         outbound,
@@ -722,6 +723,7 @@ async fn handle_vxlan_setup(
 #[allow(clippy::too_many_arguments)]
 async fn handle_vxlan_teardown(
     message: VxlanTeardown,
+    egress_gateway: bool,
     rtnetlink_handle: RtNetLinkHandle,
     triggers_state: Arc<TriggersState>,
     outbound: Sender<MsgId>,
@@ -734,8 +736,16 @@ async fn handle_vxlan_teardown(
 ) {
     let ack_id = message.msg_id.clone();
     let group_cleanup_ok = if message.group {
-        match crate::commands::policy::retire(&message.ns_name, &bridge_cache).await {
-            Ok(_) => true,
+        let result = async {
+            crate::commands::policy::retire(&message.ns_name, &bridge_cache).await?;
+            if !egress_gateway {
+                crate::commands::policy::retire_idle_host().await?;
+            }
+            Ok::<_, String>(())
+        }
+        .await;
+        match result {
+            Ok(()) => true,
             Err(error) => {
                 eprintln!("Group revocation failed: {error}");
                 false
@@ -1160,6 +1170,7 @@ mod failure_tests {
                 dstport: u32::from(crate::DEFAULT_VXLAN_DSTPORT),
                 ..Default::default()
             },
+            false,
             RtNetLinkHandle::disconnected(),
             Arc::default(),
             outbound,
