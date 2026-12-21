@@ -36,6 +36,9 @@ The component instructions below also support manual installation.
 The setup scripts use APT to install packages and systemd to manage services.
 Client builds require Clang with a BPF target (select the binary with `BPF_CLANG`).
 Process discovery requires cgroup v2, kernel BTF and the BPF task iterator.
+Source attribution also needs BPF socket storage and fentry support for TCP and UDP
+connect and send operations and `__ip_local_out`. The client preflight verifies a
+loopback UDP send against the process inventory.
 
 Linux client kernels must load the supplied TC classifiers, including bounded BPF loops, BTF-typed spin locks and hash-of-maps policy shards. Cross-host ingress needs metadata VXLAN with VNI filtering and GBP. Gateway-local task interception needs cgroup v2, the iptables cgroup path matcher and NFQUEUE. The client also uses the iptables u32 matcher. Kernel version alone does not establish compatibility.
 
@@ -327,8 +330,19 @@ old clients before replacing the server, and start all clients on the matching r
   - `host_ip` optionally pins any of the three forms to the node's control-channel IPv4 address.
     A process match takes precedence over a container default. For otherwise identical selectors,
     a matching host pin wins. Duplicate selectors with the same pin are invalid across stacks.
-- **Development status** — process discovery does not yet isolate outgoing traffic between
-  processes. Do not deploy this branch to enforce process-specific access policies.
+- **Process sources (experimental)** — deploy matching server and client builds. Backend
+  triggers still select destinations by port. For IPv4 TCP and UDP, each registered executable
+  can use its own backend and egress policy. Workers of the same service on the same host
+  or in the same container share its edges. A socket used by a different process or executable
+  loses its attribution until close.
+  - Use a dedicated network namespace for each process-selected container. The client needs
+    kernel BTF, eBPF tracing and socket storage, bpffs, and the iptables BPF match.
+    Reserve NFQUEUE 241 and packet and connection marks `0x2c000000/0xfe000000`.
+  - Attribution begins after attachment and a successful service refresh. Short-lived
+    processes can miss registration. Unregistered host traffic may use ordinary host routes.
+    When proxy egress is enabled, process-selected containers drop unclassified external
+    TCP and UDP traffic once their rules are installed. Use a container default for other workers.
+    Do not rely on this branch for process isolation until end-to-end verification is complete.
 - `pausable = true` opts a Docker service into pausing when idle (the Config checkbox).
   It defaults to `false`, including existing DB rows. Backend services follow the same setting.
   Live chains and egress sessions keep containers running; disabling pause starts an asynchronous resume of a paused replica.

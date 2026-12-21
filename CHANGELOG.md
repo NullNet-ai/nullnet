@@ -4,6 +4,7 @@ All Nullnet releases with the relative changes are documented in this file.
 
 ## [UNRELEASED]
 ### Added
+- Route backend and egress connections by the originating service on hosts and inside containers using eBPF socket attribution.
 - Match a service by container and executable together, with optional node pinning and a container default.
 - Run [Nullnet installer E2E](https://github.com/NullNet-ai/nullnet/actions/workflows/installer-e2e.yml) manually to test a fresh two-node installation, SSH recovery and a second run ([#261](https://github.com/NullNet-ai/nullnet/pull/261)).
 - Run `./setup.sh` on the manager to install Nullnet across hosts with automatic CA distribution, SSH recovery and a final success or failure summary ([#260](https://github.com/NullNet-ai/nullnet/pull/260)).
