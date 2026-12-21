@@ -3329,3 +3329,39 @@ async fn non_entry_point_lookup_is_quiet_and_backend_bail_reports_once() {
     ));
     assert!(rx.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn switching_source_mode_releases_only_that_initiators_backend_hold() {
+    use crate::services::changes::{ServiceChange, apply_changes};
+    let server = backend_liveness_setup().await;
+    let other = ip(4, 4, 4, 4);
+    register_services(&server, &HashMap::from([("D", other)]), 8080).await;
+    trigger_backend_edge(&server, "D", other, 5555).await;
+    let mut services = server.services().write().await;
+    assert_eq!(client_count_of(&services, "B"), 2);
+    apply_changes(
+        vec![ServiceChange::SourceModeChanged {
+            name: "A".into(),
+            ip: ip(1, 1, 1, 1),
+            docker_container: None,
+        }],
+        services.get_mut(TEST_STACK).unwrap(),
+        None,
+        server.orchestrator(),
+        TEST_STACK,
+    )
+    .await;
+    assert_eq!(client_count_of(&services, "B"), 1);
+    assert!(
+        !server
+            .orchestrator()
+            .holds_backend_session(&("A".into(), ip(1, 1, 1, 1), None, 5555))
+            .await
+    );
+    assert!(
+        server
+            .orchestrator()
+            .holds_backend_session(&("D".into(), other, None, 5555))
+            .await
+    );
+}

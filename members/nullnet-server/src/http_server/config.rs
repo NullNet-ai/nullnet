@@ -13,6 +13,7 @@ use crate::services::input::{
     detect_port_conflicts, detect_route_conflicts,
 };
 use crate::services::service_info::ServiceInfo;
+use crate::services::sources::process_containers;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use nullnet_liberror::Error;
@@ -181,24 +182,58 @@ pub(super) async fn apply_loaded(
     {
         let mut services_mut = state.services.write().await;
         apply_config_update(&mut services_mut, loaded_services, &state.orchestrator).await;
+        let mut scopes = std::collections::HashMap::new();
         for (stack, entries) in &loaded_index {
             let stack_map = services_mut.get_mut(stack).unwrap();
             let mut changes = Vec::new();
             for entry in entries {
-                if let Some(ServiceInfo::Registered(reg)) = stack_map.get_mut(&entry.name) {
-                    reg.set_replica_port(entry.port);
-                }
-                if let Some(host_ip) = entry.host_ip
-                    && let Some(ServiceInfo::Registered(reg)) = stack_map.get(&entry.name)
-                {
-                    for replica in reg.replicas() {
-                        if replica.ip() != std::net::IpAddr::V4(host_ip) {
-                            changes.push(ServiceChange::ReplicaRemoved {
-                                name: entry.name.clone(),
-                                ip: replica.ip(),
-                                docker_container: replica.docker_container().map(str::to_string),
+                let Some(ServiceInfo::Registered(reg)) = stack_map.get_mut(&entry.name) else {
+                    continue;
+                };
+                reg.set_replica_port(entry.port);
+                let old = index
+                    .get(stack)
+                    .and_then(|v| v.iter().find(|e| e.name == entry.name));
+                for replica in reg.replicas() {
+                    let ip = replica.ip();
+                    let replaced = entry
+                        .host_ip
+                        .is_some_and(|pin| ip != std::net::IpAddr::V4(pin))
+                        || old.is_some_and(|e| {
+                            e.process_path != entry.process_path
+                                || e.docker_container != entry.docker_container
+                        });
+                    // The same container default can acquire or lose a process-specific sibling.
+                    let changed = entry.process_path.is_none()
+                        && entry.docker_container.as_deref().is_some_and(|key| {
+                            let (before, after) = scopes.entry(ip).or_insert_with(|| {
+                                (
+                                    process_containers(&index, ip),
+                                    process_containers(&loaded_index, ip),
+                                )
                             });
-                        }
+                            before.contains(key) != after.contains(key)
+                        });
+                    if replaced || changed {
+                        let name = entry.name.clone();
+                        let docker_container = replica.docker_container().map(str::to_string);
+                        state
+                            .orchestrator
+                            .teardown_source_egress(&name, ip, docker_container.as_deref())
+                            .await;
+                        changes.push(if replaced {
+                            ServiceChange::ReplicaRemoved {
+                                name,
+                                ip,
+                                docker_container,
+                            }
+                        } else {
+                            ServiceChange::SourceModeChanged {
+                                name,
+                                ip,
+                                docker_container,
+                            }
+                        });
                     }
                 }
             }

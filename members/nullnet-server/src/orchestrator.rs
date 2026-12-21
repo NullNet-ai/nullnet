@@ -754,9 +754,24 @@ impl Orchestrator {
 
     /// Tear down every egress edge anchored on `node_ip` (as initiator or proxy).
     async fn teardown_egress_edges_for_node(&self, node_ip: IpAddr) {
-        let removed = self
-            .remove_egress_edges(|_, e| e.initiator_ip == node_ip || e.proxy_ip == node_ip)
+        self.teardown_egress_where(|_, e| e.initiator_ip == node_ip || e.proxy_ip == node_ip)
             .await;
+    }
+
+    pub(crate) async fn teardown_source_egress(
+        &self,
+        name: &str,
+        ip: IpAddr,
+        container: Option<&str>,
+    ) {
+        self.teardown_egress_where(|(node, docker, service), _| {
+            *node == ip && docker.as_deref() == container && service == name
+        })
+        .await;
+    }
+
+    async fn teardown_egress_where(&self, pred: impl Fn(&EgressKey, &EgressEdge) -> bool) {
+        let removed = self.remove_egress_edges(pred).await;
         for e in removed {
             // Skip reservations that never completed (net_id still 0).
             if e.net_id == 0 {
@@ -1057,29 +1072,11 @@ impl Orchestrator {
         node_ip: IpAddr,
         live: &std::collections::HashSet<(String, Option<String>)>,
     ) {
-        let removed = self
-            .remove_egress_edges(|_, e| {
-                e.initiator_ip == node_ip
-                    && !live.contains(&(e.service.clone(), e.initiator_docker.clone()))
-            })
-            .await;
-        for e in removed {
-            if e.net_id == 0 {
-                continue;
-            }
-            eprintln!(
-                "[egress] reaping edge for departed source {:?} on {}",
-                e.initiator_docker, e.initiator_ip
-            );
-            self.send_net_teardown(
-                e.initiator_ip,
-                e.initiator_docker,
-                e.proxy_ip,
-                None,
-                e.net_id,
-            )
-            .await;
-        }
+        self.teardown_egress_where(|_, e| {
+            e.initiator_ip == node_ip
+                && !live.contains(&(e.service.clone(), e.initiator_docker.clone()))
+        })
+        .await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2018,6 +2015,21 @@ mod policy_group_tests {
 #[cfg(test)]
 mod egress_liveness_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn replacing_a_source_preserves_sibling_egress_reservations() {
+        let orch = Orchestrator::new();
+        let node = ip(10, 0, 0, 1);
+        let old = (node, Some("task".into()), "default".into());
+        let sibling = (node, Some("task".into()), "worker".into());
+        insert_reservation(&orch, old.clone(), Duration::ZERO).await;
+        insert_reservation(&orch, sibling.clone(), Duration::ZERO).await;
+        orch.teardown_source_egress("default", node, Some("task"))
+            .await;
+        let edges = orch.egress_edges.read().await;
+        assert!(!edges.contains_key(&old));
+        assert!(edges.contains_key(&sibling));
+    }
 
     #[tokio::test]
     async fn trigger_atomic_old_egress_build_cannot_promote_replacement() {

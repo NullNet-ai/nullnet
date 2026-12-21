@@ -39,6 +39,15 @@ pub(crate) struct Discovery {
     pub process_containers: Vec<String>,
 }
 
+pub(crate) fn process_containers(index: &MatchIndex, node: IpAddr) -> HashSet<&str> {
+    index
+        .values()
+        .flatten()
+        .filter(|e| e.host_ip.is_none_or(|ip| node == IpAddr::V4(ip)))
+        .filter_map(|e| e.process_path.as_ref().and(e.docker_container.as_deref()))
+        .collect()
+}
+
 pub(crate) fn discover(index: &MatchIndex, node: IpAddr, report: &ServiceReport) -> Discovery {
     let mut by_selector = HashMap::new();
     for (stack, entries) in index {
@@ -56,10 +65,7 @@ pub(crate) fn discover(index: &MatchIndex, node: IpAddr, report: &ServiceReport)
     }
 
     let mut discovery = Discovery::default();
-    let scoped: HashSet<_> = by_selector
-        .keys()
-        .filter_map(|(container, process)| process.and(*container))
-        .collect();
+    let scoped = process_containers(index, node);
     let mut endpoints = HashSet::new();
     let mut register = |key: Selector<'_>, container: Option<&str>| {
         let &(stack, entry) = by_selector.get(&key)?;
@@ -163,6 +169,7 @@ host_ip = "192.0.2.1"
             conflicting_cidrs: vec![],
         };
         let local = discover(&index, "192.0.2.1".parse().unwrap(), &report);
+        assert_eq!(local.process_containers, ["app.1"]);
         assert_eq!(local.endpoints["stack"].len(), 3);
         let actual: Vec<_> = local
             .sources
@@ -174,6 +181,7 @@ host_ip = "192.0.2.1"
             [(11, "api"), (12, "api"), (13, "default"), (14, "host")]
         );
         let remote = discover(&index, "192.0.2.2".parse().unwrap(), &report);
+        assert!(remote.process_containers.is_empty());
         assert!(remote.sources.is_empty() && remote.endpoints.is_empty());
     }
 
