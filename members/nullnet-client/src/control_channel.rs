@@ -8,7 +8,7 @@ use crate::egress_state::{EgressRecord, EgressState};
 use crate::host_mappings::{
     HOSTS_MARKER, HostMappingsState, edit_container_hosts, hosts_file_lock, write_hosts_file,
 };
-use crate::nfqueue::BridgeIpCache;
+use crate::nfqueue::{BridgeIpCache, source::Target};
 use crate::triggers::TriggersState;
 use ipnetwork::Ipv4Network;
 use nullnet_grpc_lib::NullnetGrpcInterface;
@@ -443,7 +443,17 @@ async fn handle_vxlan_setup(
             let result = if let Some(gw) = proxy_gw {
                 bridge_cache
                     .source_routes
-                    .install(&triggers_state, source_container, service, 0, vxlan_id, gw)
+                    .install(
+                        &triggers_state,
+                        source_container,
+                        service,
+                        0,
+                        Target {
+                            id: vxlan_id,
+                            ip: gw,
+                            local_output: local_gateway && message.docker_container.is_none(),
+                        },
+                    )
                     .await
             } else {
                 Ok(false)
@@ -624,8 +634,11 @@ async fn handle_vxlan_setup(
                     container_key,
                     service,
                     dnat_port,
-                    vxlan_id,
-                    overlay_ip,
+                    Target {
+                        id: vxlan_id,
+                        ip: overlay_ip,
+                        local_output: false,
+                    },
                 )
                 .await
             {

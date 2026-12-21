@@ -6,7 +6,7 @@ pub(crate) mod edge_crypto;
 pub(crate) mod egress;
 pub(crate) mod egress_routes;
 mod endpoint_io;
-pub(crate) use endpoint_io::{clear_source, dump_flows, marked_flows};
+pub(crate) use endpoint_io::{clear_host_egress, clear_source, dump_flows, marked_flows};
 pub(crate) mod endpoint_namespace;
 mod endpoint_tc;
 pub(crate) mod nat;

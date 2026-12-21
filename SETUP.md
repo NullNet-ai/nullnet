@@ -338,6 +338,9 @@ old clients before replacing the server, and start all clients on the matching r
   - Use a dedicated network namespace for each process-selected container. The client needs
     kernel BTF, eBPF tracing and socket storage, bpffs, and the iptables BPF match.
     Reserve NFQUEUE 241 and packet and connection marks `0x2c000000/0xfe000000`.
+  - A host process on the proxy node already shares the gateway network namespace.
+    Its egress uses the gateway's normal output route after the policy verdict and
+    socket check. Containers on that node still use their encrypted gateway edge.
   - Attribution begins after attachment and a successful service refresh. Short-lived
     processes can miss registration. Unregistered host traffic may use ordinary host routes.
     When proxy egress is enabled, process-selected containers drop unclassified external

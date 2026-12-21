@@ -37,7 +37,14 @@ const HOOKS: [(&str, &str, &str); 4] = [
 ];
 
 type Owners = BTreeMap<(u32, u16), String>;
-type Targets = BTreeMap<(u32, u16), (u32, Ipv4Addr)>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub id: u32,
+    pub ip: Ipv4Addr,
+    pub local_output: bool,
+}
+
+type Targets = BTreeMap<(u32, u16), Target>;
 
 // Docker names never contain a slash. Preserve the service suffix verbatim.
 pub(crate) fn split(key: &str) -> (&str, &str) {
@@ -71,9 +78,18 @@ fn rules(owners: &Owners, targets: &Targets, host: bool, egress: bool) -> String
         "*mangle\n:NN_SOURCE_GUARD - [0:0]\n:NN_ADMIT - [0:0]\n-A NN_ADMIT -j CONNMARK --save-mark\n-A NN_ADMIT -j MARK --set-mark 0\n",
     );
     let mut nat = String::from("*nat\n:NN_SOURCE_DNAT - [0:0]\n:NN_SOURCE_SNAT - [0:0]\n");
-    for (&(mark, port), &(net, ip)) in targets {
+    let mut local = String::new();
+    for (&(mark, port), target) in targets {
+        let ip = target.ip;
+        // A host process on the gateway already uses its output namespace.
+        // Check the socket after policy approval and all overlay guards.
+        if target.local_output {
+            let mark = outgoing(mark);
+            writeln!(local, "-A NN_SOURCE_GUARD -m mark --mark {mark} -m bpf --object-pinned {MATCH} -g NN_ADMIT").unwrap();
+            continue;
+        }
         if port == 0 {
-            let device = device(host, net);
+            let device = device(host, target.id);
             let mark = outgoing(mark);
             let check = format!("-o {device} -m mark --mark {mark} -m bpf --object-pinned {MATCH}");
             writeln!(
@@ -106,6 +122,7 @@ fn rules(owners: &Owners, targets: &Targets, host: bool, egress: bool) -> String
         )
         .unwrap();
     }
+    rules.push_str(&local);
     writeln!(rules,"-A NN_SOURCE_GUARD -m mark --mark {RESERVED} -j DROP\n-A NN_SOURCE_GUARD -m connmark --mark {RESERVED} -j DROP\nCOMMIT\n{nat}COMMIT").unwrap();
     rules.push_str("*mangle\n:NN_SOURCE - [0:0]\n:NN_CLASSIFY - [0:0]\n");
     writeln!(rules,"-A NN_SOURCE -m connmark --mark {RESERVED} -j CONNMARK --restore-mark\n-A NN_SOURCE -m connmark --mark {RESERVED} -j RETURN").unwrap();
@@ -211,8 +228,13 @@ impl Scope {
     }
 
     async fn retire(&self, retained: &Targets) -> io::Result<()> {
-        for &(mark, port) in self.targets.keys() {
-            if port == 0 && !retained.contains_key(&(mark, port)) {
+        for (&(mark, port), target) in &self.targets {
+            if port != 0 || retained.contains_key(&(mark, port)) {
+                continue;
+            }
+            if target.local_output {
+                crate::commands::clear_host_egress(Some(outgoing(mark))).await?;
+            } else {
                 egress_routes::process_route(&self.ns.handle, outgoing(mark), None).await?;
             }
         }
@@ -227,14 +249,17 @@ pub(crate) struct Routes(Arc<Mutex<HashMap<String, ScopeEntry>>>);
 type ScopeEntry = Arc<Mutex<Option<Scope>>>;
 
 impl Routes {
+    pub(crate) async fn has_host_sources(&self) -> bool {
+        self.0.lock().await.contains_key("")
+    }
+
     pub(crate) async fn install(
         &self,
         state: &TriggersState,
         container: &str,
         service: &str,
         port: u16,
-        id: u32,
-        ip: Ipv4Addr,
+        target: Target,
     ) -> io::Result<bool> {
         let Some(entry) = self.0.lock().await.get(container).cloned() else {
             return Ok(false);
@@ -254,16 +279,19 @@ impl Routes {
             return Err(io::Error::other("process trigger no longer pending"));
         }
         let mut next = scope.targets.clone();
-        if next
-            .insert(slot, (id, ip))
-            .is_some_and(|old| old != (id, ip))
-        {
+        let previous = next.insert(slot, target);
+        if previous.is_some_and(|old| old != target) {
             return Err(io::Error::other("process trigger already installed"));
         }
-        if port == 0 {
-            let device = device(scope.host, id);
-            egress_routes::process_route(&scope.ns.handle, outgoing(slot.0), Some((&device, ip)))
-                .await?;
+        let route = port == 0 && !target.local_output && previous.is_none();
+        if route {
+            let device = device(scope.host, target.id);
+            egress_routes::process_route(
+                &scope.ns.handle,
+                outgoing(slot.0),
+                Some((&device, target.ip)),
+            )
+            .await?;
         }
         if let Err(error) = restore(
             &scope.ns,
@@ -271,7 +299,7 @@ impl Routes {
         )
         .await
         {
-            if port == 0 {
+            if route {
                 egress_routes::process_route(&scope.ns.handle, outgoing(slot.0), None).await?;
             }
             restore(
@@ -282,7 +310,7 @@ impl Routes {
             return Err(error);
         }
         scope.targets = next;
-        state.mark_prepared(&key, port, id, ip, source);
+        state.mark_prepared(&key, port, target.id, target.ip, source);
         Ok(true)
     }
 
@@ -295,7 +323,7 @@ impl Routes {
             return Ok(());
         };
         let mut next = scope.targets.clone();
-        next.retain(|_, (net, _)| *net != id);
+        next.retain(|_, target| target.id != id);
         if next.len() != scope.targets.len() {
             if !scope.ns.exited()? {
                 restore(
@@ -392,8 +420,8 @@ impl Queues {
                 for ns in live {
                     let old = command(&ns, &["iptables", "-w", "-t", "mangle", "-S", "NN_SOURCE"])
                         .await?;
+                    egress_routes::clear_process_routes(&ns.handle).await?;
                     if old.status.success() {
-                        egress_routes::clear_process_routes(&ns.handle).await?;
                         cleanup(&ns).await?;
                     }
                 }
@@ -420,7 +448,10 @@ impl Queues {
             if let Some(scope) = guard.as_ref()
                 && !scope.ns.exited()?
             {
-                scope.retire(&Targets::new()).await?;
+                egress_routes::clear_process_routes(&scope.ns.handle).await?;
+                if scope.host {
+                    crate::commands::clear_host_egress(None).await?;
+                }
                 cleanup(&scope.ns).await?;
             }
             if let Some(scope) = guard.take() {
@@ -721,8 +752,22 @@ mod tests {
             ((mark + 1, port), "worker".into()),
         ]);
         let targets = Targets::from([
-            ((mark, port), (1, target)),
-            ((mark + 1, port), (2, Ipv4Addr::new(127, 0, 0, 3))),
+            (
+                (mark, port),
+                Target {
+                    id: 1,
+                    ip: target,
+                    local_output: false,
+                },
+            ),
+            (
+                (mark + 1, port),
+                Target {
+                    id: 2,
+                    ip: Ipv4Addr::new(127, 0, 0, 3),
+                    local_output: false,
+                },
+            ),
         ]);
         let mut script = rules(&owners, &targets, true, false);
         pin(&mut inventory, &mut [&mut script]);
@@ -777,55 +822,95 @@ mod tests {
         cleanup(&ns).await.unwrap();
     }
     #[tokio::test]
+    #[ignore = "requires a private network namespace with 198.18.255.241 on loopback and bpffs"]
+    async fn gateway_host_egress_checks_socket_and_revocation() {
+        let local = UdpSocket::bind("198.18.255.241:0").unwrap();
+        exercise_egress(Some(local)).await;
+    }
+
+    #[tokio::test]
     #[ignore = "requires isolated veth gateway fixture with br_101_c"]
     async fn output_egress_uses_service_route() {
+        exercise_egress(None).await;
+    }
+
+    async fn exercise_egress(local: Option<UdpSocket>) {
         let (mut inventory, ns, mut queue) = fixture().await;
-        let mark = MARK;
-        let owners = Owners::from([((mark, 0), "app".into())]);
-        let gateway = Ipv4Addr::new(10, 0, 3, 42);
+        let owners = Owners::from([((MARK, 0), "app".into())]);
+        let gateway = Target {
+            id: 101,
+            ip: Ipv4Addr::new(10, 0, 3, 42),
+            local_output: local.is_some(),
+        };
         let mut script = rules(&owners, &Targets::new(), true, true);
-        let mut active = rules(
-            &owners,
-            &Targets::from([((mark, 0), (101, gateway))]),
-            true,
-            true,
-        );
+        let targets = Targets::from([((MARK, 0), gateway)]);
+        let mut active = rules(&owners, &targets, true, true);
         pin(&mut inventory, &mut [&mut script, &mut active]);
         restore(&ns, &script).await.unwrap();
         hooks(&ns, true).await.unwrap();
         let sender = UdpSocket::bind("0.0.0.0:0").unwrap();
-        let destination = "198.51.100.10:11111";
+        let destination = match &local {
+            Some(socket) => socket.local_addr().unwrap(),
+            None => "198.51.100.10:11111".parse().unwrap(),
+        };
         sender.send_to(b"first", destination).unwrap();
-        let mut msg = next_packet(&mut queue, mark).await;
-        egress_routes::process_route(&ns.handle, outgoing(mark), Some(("br_101_c", gateway)))
-            .await
-            .unwrap();
+        let mut msg = next_packet(&mut queue, MARK).await;
+        let mark = outgoing(MARK);
+        if !gateway.local_output {
+            egress_routes::process_route(&ns.handle, mark, Some(("br_101_c", gateway.ip)))
+                .await
+                .unwrap();
+        }
         let result = restore(&ns, &active).await;
         unpin();
         result.unwrap();
-        msg.set_nfmark(outgoing(mark));
+        msg.set_nfmark(mark);
         msg.set_verdict(Verdict::Accept);
         queue.get_mut().verdict(msg).unwrap();
-        sender
+        let receiver = local.as_ref().unwrap_or(&sender);
+        receiver
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
         let mut buf = [0; 32];
-        assert_eq!(sender.recv(&mut buf).unwrap(), 5);
+        assert_eq!(receiver.recv(&mut buf).unwrap(), 5);
         sender.send_to(b"again", destination).unwrap();
-        assert_eq!(sender.recv(&mut buf).unwrap(), 5);
-        assert!(
+        assert_eq!(receiver.recv(&mut buf).unwrap(), 5);
+        let tracked = async || {
             crate::commands::marked_flows(ns.clone())
                 .await
                 .unwrap()
                 .iter()
-                .any(|(m, f)| *m == outgoing(mark) && f.dst_port == 11111)
-        );
+                .any(|(m, f)| *m == mark && f.dst_port == destination.port())
+        };
+        assert!(tracked().await);
         inventory.replace_sources(vec![]).unwrap();
         let _ = sender.send_to(b"revoked", destination);
-        assert!(sender.recv(&mut buf).is_err());
-        egress_routes::clear_process_routes(&ns.handle)
-            .await
-            .unwrap();
+        assert!(receiver.recv(&mut buf).is_err());
+        if gateway.local_output {
+            let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = other.local_addr().unwrap();
+            other.send_to(b"unrelated", addr).unwrap();
+            assert_eq!(other.recv(&mut buf).unwrap(), 9);
+            crate::commands::clear_host_egress(Some(mark + 1))
+                .await
+                .unwrap();
+            assert!(tracked().await);
+            crate::commands::clear_host_egress(Some(mark))
+                .await
+                .unwrap();
+            assert!(!tracked().await);
+            assert!(
+                crate::commands::dump_flows()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.src_ip.is_loopback() && f.src_port == addr.port())
+            );
+        } else {
+            egress_routes::clear_process_routes(&ns.handle)
+                .await
+                .unwrap();
+        }
         cleanup(&ns).await.unwrap();
     }
 }
