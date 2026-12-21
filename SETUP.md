@@ -34,6 +34,8 @@ The component instructions below also support manual installation.
   ```
 
 The setup scripts use APT to install packages and systemd to manage services.
+Client builds require Clang with a BPF target (select the binary with `BPF_CLANG`).
+Process discovery requires cgroup v2, kernel BTF and the BPF task iterator.
 
 Linux client kernels must load the supplied TC classifiers, including bounded BPF loops, BTF-typed spin locks and hash-of-maps policy shards. Cross-host ingress needs metadata VXLAN with VNI filtering and GBP. Gateway-local task interception needs cgroup v2, the iptables cgroup path matcher and NFQUEUE. The client also uses the iptables u32 matcher. Kernel version alone does not establish compatibility.
 
@@ -321,7 +323,7 @@ old clients before replacing the server, and start all clients on the matching r
   its raw local observations and the server matches them against these keys.
   - `docker_container` matches a Swarm service label (`com.docker.swarm.service.name`) or standalone container name.
   - `process_path` alone matches a host executable. With `docker_container`, it matches the
-    executable inside the specified container. Combined matches require an agent reporting container processes.
+    executable inside the specified container. Processes need no listening port for discovery.
   - `host_ip` optionally pins any of the three forms to the node's control-channel IPv4 address.
     A process match takes precedence over a container default. For otherwise identical selectors,
     a matching host pin wins. Duplicate selectors with the same pin are invalid across stacks.

@@ -18,6 +18,7 @@ All Nullnet releases with the relative changes are documented in this file.
 - Per-service egress/ingress traffic filters: arbitrary AND/OR/group combinations of Country, Organization, Src IP (ingress), and Dst IP (egress) conditions, evaluated via `rpn-predicate-interpreter` — replaces the country-only egress/ingress policy ([#171](https://github.com/NullNet-ai/nullnet/pull/171) — fixes [#143](https://github.com/NullNet-ai/nullnet/issues/143))
 - Persist ingress and egress sessions to SQLite and show the full history on the Sessions page, filterable by status, service, direction, and policy verdict, with its own retention window ([#170](https://github.com/NullNet-ai/nullnet/pull/170) — fixes [#156](https://github.com/NullNet-ai/nullnet/issues/156))
 ### Changed
+- Discover host and Docker processes with an eBPF task iterator, including workers without listening sockets. Client builds require Clang with BPF support.
 - Batch Docker network inspections during client discovery and retry individual networks if a batch fails ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).
 - Use native gateway masquerading, batch backend conntrack cleanup and remove leftover interfaces after partial same-host edge setup ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).
 - Update backend DNAT and cross-host egress SNAT through native nftables maps, removing per-edge iptables processes for these translations. Existing clients need `libnftables1` before upgrading ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).
