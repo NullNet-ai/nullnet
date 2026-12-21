@@ -3365,3 +3365,35 @@ async fn switching_source_mode_releases_only_that_initiators_backend_hold() {
             .await
     );
 }
+
+#[tokio::test]
+async fn graph_uses_the_service_that_opened_each_shared_container_edge() {
+    use crate::{graphviz::render_graph_json, orchestrator::EgressEdgeInfo};
+    let mut services = load_fixture(BACKEND_LIVENESS).await;
+    let stack = stack_view_mut(&mut services);
+    let node = ip(1, 1, 1, 1);
+    let mut edges = Vec::new();
+    for (name, net_id) in [("A", 101), ("D", 102)] {
+        stack
+            .get_mut(name)
+            .unwrap()
+            .add_replica(node, 8080, Some("task".into()));
+        edges.push(EgressEdgeInfo {
+            service: name.into(),
+            setup_ms: 1,
+            net_id,
+            initiator_ip: node,
+            initiator_docker: Some("task".into()),
+            proxy_ip: ip(2, 2, 2, 2),
+            destinations: vec![],
+        });
+    }
+    let graph = serde_json::to_value(render_graph_json(stack, &edges, vec![])).unwrap();
+    let rows = graph["edges"].as_array().unwrap();
+    for edge in edges {
+        assert!(
+            rows.iter()
+                .any(|r| r["from"] == edge.service && r["net_id"] == edge.net_id)
+        );
+    }
+}

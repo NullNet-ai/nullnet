@@ -151,6 +151,7 @@ pub(crate) struct EgressDestination {
 /// Read-only snapshot of a live egress edge, for topology rendering.
 #[derive(Debug, Clone)]
 pub(crate) struct EgressEdgeInfo {
+    pub(crate) service: String,
     pub(crate) setup_ms: u128,
     pub(crate) net_id: u32,
     pub(crate) initiator_ip: IpAddr,
@@ -566,6 +567,7 @@ impl Orchestrator {
                         .then(a.ip.cmp(&b.ip))
                 });
                 EgressEdgeInfo {
+                    service: e.service.clone(),
                     setup_ms: e.setup_ms,
                     net_id: e.net_id,
                     initiator_ip: e.initiator_ip,
