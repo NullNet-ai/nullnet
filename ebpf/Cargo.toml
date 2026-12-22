@@ -8,8 +8,8 @@ repository = "https://github.com/NullNet-ai/nullnet"
 
 [dependencies]
 aya-ebpf = "0.3.0"
-chacha20 = { version = "0.9", default-features = false }
-poly1305 = { version = "0.8", default-features = false }
+chacha20 = { version = "0.10", default-features = false }
+poly1305 = { version = "0.9", default-features = false }
 subtle = { version = "2", default-features = false }
 network-types = { git = "https://github.com/vadorovsky/network-types", rev = "695cd36" }
 
