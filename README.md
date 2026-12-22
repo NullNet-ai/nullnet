@@ -61,5 +61,6 @@ cd /root/nullnet
 
 - [Quick setup](SETUP-QUICK.md) covers SSH prerequisites, firewall defaults and first login.
 - After installation, [configure services with TOML](SERVICES.md) to expose an application,
-  connect backends and define traffic filters and HTTP routes.
+  connect backends and define traffic filters.
+- [Configure HTTP routes](ROUTES.md) to forward requests by hostname and path or redirect clients.
 - [Full setup](SETUP.md) covers manual installation, upgrades and environment variables.

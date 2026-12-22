@@ -250,9 +250,9 @@ old clients before replacing the server, and start all clients on the matching r
   explicitly if the server's address isn't in its own `.env` or differs from what clients use.
 
 - After installation, open **Config** in the admin UI to create a stack and add services.
-  See [Server service configuration (TOML)](SERVICES.md) for import and export instructions,
-  examples, field defaults, traffic filters and HTTP routes. The server stores each stack in
-  SQLite and applies changes live.
+  See [Service configuration](SERVICES.md) for TOML examples, field defaults and traffic
+  filters, and [HTTP routes](ROUTES.md) for path forwarding and redirects.
+  The server stores each stack in SQLite and applies changes live.
 
   **Upgrading from before v0.2?** The server no longer reads `./services/<stack>.toml`.
   Create each stack and use **Import from TOML** to load its file before sending traffic.
