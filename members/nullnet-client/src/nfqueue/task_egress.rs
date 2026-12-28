@@ -143,9 +143,16 @@ async fn hooks(ns: &EndpointNamespace, admission: Option<&Admission>) -> io::Res
         }
         for protocol in ["tcp", "udp"] {
             if let Some(Admission::Owner(_, ports)) = admission {
-                let path = ns.task_cgroup.as_ref().ok_or_else(|| {
-                    io::Error::other("no attributable cgroup v2 path for task egress")
-                })?;
+                let path = ns
+                    .task_cgroup
+                    .as_ref()
+                    .filter(|path| {
+                        path.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"/:._@-".contains(&b))
+                    })
+                    .ok_or_else(|| {
+                        io::Error::other("no attributable cgroup v2 path for task egress")
+                    })?;
                 let owner = format!("-A {CHAIN} -p {protocol} -m cgroup --path {path}");
                 for port in ports {
                     rules.push_str(&format!("{owner} --dport {port} -j RETURN\n"));

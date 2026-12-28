@@ -24,11 +24,15 @@ struct task_struct {
 
 struct meta { void *seq; };
 struct context { struct meta *meta; struct task_struct *task; };
+enum { MAX_DEPTH = 32 };
+struct candidate { u64 id; char name[80]; };
 struct observation {
     u64 start, cgroup, exec_id;
     u32 pid;
-    char container[80];
+    // Reload each iteration so the verifier need not track every candidate subset.
+    volatile u32 count;
     char path[4096];
+    struct candidate candidates[MAX_DEPTH];
 };
 #define SEC(s) __attribute__((section(s), used))
 static long (*read_str)(char *, u32, const char *) = (void *)115;
@@ -63,31 +67,40 @@ int inventory(struct context *ctx) {
     o->exec_id = generation;
     struct kernfs_node *kn = t->cgroups->dfl_cgrp->kn;
     o->cgroup = kn->id;
-    __builtin_memset(o->container, 0, sizeof(o->container));
+    o->count = 0;
     // CO-RE resolves offsets, but kernfs renamed parent to __parent.
     enum { BPF_FIELD_EXISTS = 2 };
     int renamed = __builtin_preserve_field_info(kn->__parent, BPF_FIELD_EXISTS);
-    // Docker uses <id> under cgroupfs and docker-<id>.scope under systemd.
-    for (int i = 0; i < 32; ++i) {
+    // Send possible Docker roots to userspace. A child can mimic a container ID.
+    for (int i = 0; i < MAX_DEPTH; ++i) {
         struct kernfs_node *parent = renamed ? kn->__parent : kn->parent;
-        if (!parent) {
-            o->container[0] = 0;
+        if (!parent)
             break;
-        }
-        long n = read_str(o->container, sizeof(o->container), kn->name);
+        u32 count = o->count;
+        if (count >= MAX_DEPTH)
+            return 0;
+        struct candidate *c = &o->candidates[count];
+        long n = read_str(c->name, sizeof(c->name), kn->name);
         if (n <= 0)
             return 0;
-        if (n == 65 || (n == 78 && o->container[0] == 'd'))
-            break;
+        if (n == 65 || (n == 78 && c->name[0] == 'd')) {
+            c->id = kn->id;
+            o->count = count + 1;
+        }
         kn = parent;
     }
-    if (!o->container[0])
-        __builtin_memset(o->container, 0, sizeof(o->container));
+    if (renamed ? kn->__parent : kn->parent)
+        return 0;
+    u32 count = o->count;
     long len = d_path(&exe->f_path, o->path, sizeof(o->path));
     if (len > 0 && len <= sizeof(o->path) &&
         generation == *(volatile u64 *)&t->self_exec_id) {
         u32 n = 1 + (((u32)len - 1) & (sizeof(o->path) - 1));
         seq_write(ctx->meta->seq, o, __builtin_offsetof(struct observation, path) + n);
+        if (count) {
+            u32 entries = 1 + ((count - 1) & (MAX_DEPTH - 1));
+            seq_write(ctx->meta->seq, o->candidates, entries * sizeof(struct candidate));
+        }
     }
     return 0;
 }

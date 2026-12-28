@@ -173,7 +173,7 @@ impl BridgeIpCache {
         self.conflict_revision.load(Ordering::Acquire)
     }
 
-    fn cached_namespace(&self, container: &str) -> Option<Arc<EndpointNamespace>> {
+    pub(crate) fn cached_namespace(&self, container: &str) -> Option<Arc<EndpointNamespace>> {
         let namespaces = self.namespaces.read().unwrap();
         let identifier = container.strip_prefix('/').unwrap_or(container);
         let namespace = if let Some(namespace) = namespaces.get(identifier) {
@@ -190,6 +190,7 @@ impl BridgeIpCache {
             }
             namespace.clone()
         };
+        drop(namespaces);
         namespace.validate().ok()?;
         Some(namespace)
     }

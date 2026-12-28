@@ -550,8 +550,10 @@ async fn declare_services(
                 vec!["10.0.0.0/8".to_string()]
             }
         };
+        let cache = bridge_cache.clone();
         let (reader, processes) = tokio::task::spawn_blocking(move || {
-            let result = inventory.snapshot(&ids);
+            let roots = inventory::container_roots(&cache, ids);
+            let result = inventory.snapshot(&roots);
             (inventory, result)
         })
         .await

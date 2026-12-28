@@ -2,6 +2,8 @@ use aya::{Btf, Ebpf, programs::Iter};
 use nullnet_grpc_lib::nullnet_grpc::{ProcessInstance, SourceBinding};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 // Same layout as struct actor in process.bpf.c.
 type Actor = [u64; 4];
@@ -174,7 +176,7 @@ impl Inventory {
 
     pub(crate) fn snapshot(
         &mut self,
-        containers: &HashMap<String, String>,
+        roots: &HashMap<u64, String>,
     ) -> io::Result<Vec<ProcessInstance>> {
         let program = self.program()?;
         let id = program.attach().map_err(io::Error::other)?;
@@ -183,7 +185,7 @@ impl Inventory {
             .map_err(io::Error::other)?
             .into_file()
             .map_err(io::Error::other)?;
-        decode(BufReader::new(file), containers)
+        decode(BufReader::new(file), roots)
     }
 }
 
@@ -198,14 +200,42 @@ fn self_binding(task: &ProcessInstance) -> SourceBinding {
     }
 }
 
+fn docker_id(name: &str) -> Option<&str> {
+    let id = name
+        .strip_prefix("docker-")
+        .and_then(|s| s.strip_suffix(".scope"))
+        .unwrap_or(name);
+    (id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
+}
+
+pub(crate) fn container_roots(
+    cache: &crate::nfqueue::BridgeIpCache,
+    ids: HashMap<String, String>,
+) -> HashMap<u64, String> {
+    ids.into_iter()
+        .filter_map(|(id, name)| {
+            let ns = cache.cached_namespace(&id)?;
+            let path = Path::new("/sys/fs/cgroup").join(ns.task_cgroup.as_ref()?);
+            // The init process may itself be in a child cgroup.
+            let root = path.ancestors().find(|dir| {
+                dir.file_name().and_then(|s| s.to_str()).and_then(docker_id) == Some(id.as_str())
+            })?;
+            let key = std::fs::metadata(root).ok()?.ino();
+            ns.validate().ok()?;
+            Some((key, name))
+        })
+        .collect()
+}
+
 fn decode(
     mut input: impl BufRead,
-    containers: &HashMap<String, String>,
+    roots: &HashMap<u64, String>,
 ) -> io::Result<Vec<ProcessInstance>> {
     let mut processes = Vec::new();
     let mut path = Vec::new();
     while !input.fill_buf()?.is_empty() {
-        let mut header = [0; 108];
+        // The iterator writes the fixed header, NUL-terminated executable and candidates.
+        let mut header = [0; 32];
         input.read_exact(&mut header)?;
         path.clear();
         input.read_until(0, &mut path)?;
@@ -215,24 +245,26 @@ fn decode(
                 "partial process record",
             ));
         }
+        let count = u32::from_ne_bytes(header[28..32].try_into().unwrap());
+        let mut container = None;
+        let mut unknown = false;
+        for _ in 0..count {
+            let mut candidate = [0; 88];
+            input.read_exact(&mut candidate)?;
+            let id = u64::from_ne_bytes(candidate[..8].try_into().unwrap());
+            if let Some(name) = roots.get(&id) {
+                container = Some(name.clone());
+            } else {
+                let name = candidate[8..].split(|b| *b == 0).next().unwrap();
+                unknown |= std::str::from_utf8(name).ok().and_then(docker_id).is_some();
+            }
+        }
+        // Never publish an undiscovered Docker task as a host process.
+        if unknown && container.is_none() {
+            continue;
+        }
         let Ok(path) = std::str::from_utf8(&path) else {
             continue;
-        };
-        let scope = header[28..].split(|b| *b == 0).next().unwrap();
-        let container = if scope.is_empty() {
-            None
-        } else {
-            let Ok(scope) = std::str::from_utf8(scope) else {
-                continue;
-            };
-            let id = scope
-                .strip_prefix("docker-")
-                .and_then(|id| id.strip_suffix(".scope"))
-                .unwrap_or(scope);
-            let Some(name) = containers.get(id) else {
-                continue;
-            };
-            Some(name.clone())
         };
         processes.push(ProcessInstance {
             path: path.to_owned(),
@@ -250,31 +282,47 @@ fn decode(
 mod tests {
     use super::*;
 
-    fn record(pid: u32, scope: &str) -> Vec<u8> {
-        let mut bytes = vec![0; 108];
+    fn record(pid: u32, candidates: &[(u64, &str)]) -> Vec<u8> {
+        let mut bytes = vec![0; 32];
+        bytes[8..16].copy_from_slice(&u64::from(pid).to_ne_bytes());
         bytes[24..28].copy_from_slice(&pid.to_ne_bytes());
-        bytes[28..28 + scope.len()].copy_from_slice(scope.as_bytes());
+        bytes[28..32].copy_from_slice(&(candidates.len() as u32).to_ne_bytes());
         bytes.extend_from_slice(b"/app/api\0");
+        for (id, name) in candidates {
+            bytes.extend_from_slice(&id.to_ne_bytes());
+            let mut buf = [0; 80];
+            buf[..name.len()].copy_from_slice(name.as_bytes());
+            bytes.extend_from_slice(&buf);
+        }
         bytes
     }
 
     #[test]
-    fn unknown_docker_tasks_are_never_host_processes() {
+    fn only_known_cgroup_roots_identify_containers() {
         let id = "a".repeat(64);
-        let tasks = HashMap::from([(id.clone(), "app.1".to_owned())]);
+        let scope = format!("docker-{id}.scope");
+        let roots = HashMap::from([(40, "app.1".to_owned()), (50, "other".to_owned())]);
         let input = [
-            record(1, ""),
-            record(2, &format!("docker-{id}.scope")),
-            record(3, &"b".repeat(64)),
-            record(4, &id),
+            record(1, &[]),
+            record(2, &[(2, &"z".repeat(64))]),
+            record(3, &[(3, &"d".repeat(77))]),
+            record(4, &[(4, &"b".repeat(64)), (40, &scope)]),
+            record(5, &[(50, &"b".repeat(64))]),
+            record(6, &[(6, &id)]),
+            record(7, &[(7, &scope)]),
+            record(8, &[]),
         ]
         .concat();
-        let got = decode(input.as_slice(), &tasks).unwrap();
-        assert_eq!(got.len(), 3);
-        assert!(got[0].container.is_none());
-        assert_eq!(got[1].container.as_deref(), Some("app.1"));
-        assert_eq!(got[2].pid, 4);
-        assert!(decode(&input[..109], &tasks).is_err());
+        let got = decode(input.as_slice(), &roots).unwrap();
+        assert_eq!(
+            got.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5, 8]
+        );
+        assert!(got[..3].iter().all(|p| p.container.is_none()));
+        assert_eq!(got[3].container.as_deref(), Some("app.1"));
+        assert_eq!(got[3].cgroup_id, 4);
+        assert_eq!(got[4].container.as_deref(), Some("other"));
+        assert!(decode(&input[..50], &roots).is_err());
     }
 
     #[test]
