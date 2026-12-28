@@ -500,23 +500,31 @@ impl<K: Eq + std::hash::Hash + Clone> OpenFlows<K> {
     /// any suppression: we know something real again.
     pub fn insert(&mut self, owner: K, flow: Flow) -> Change<K> {
         self.changed(&owner);
-        self.suppressed.remove(&owner);
+        let flushed = self.suppressed.remove(&owner).is_some();
         let by_dst = self.per_owner.entry(owner.clone()).or_default();
+        let mut dsts = Vec::new();
+        if flushed {
+            by_dst.retain(|dst, set| {
+                if set.is_empty() && *dst != flow.dst_ip {
+                    dsts.push((*dst, false));
+                }
+                !set.is_empty()
+            });
+        }
         let owner_was_empty = by_dst.is_empty();
         let set = by_dst.entry(flow.dst_ip).or_default();
         let dst_was_empty = set.is_empty();
-        if !set.insert(flow) {
+        if !set.insert(flow) && dsts.is_empty() {
             return Change::none();
         }
         self.owner_of.insert(flow, owner.clone());
+        if dst_was_empty {
+            dsts.push((flow.dst_ip, true));
+        }
         Change {
             owner_key: Some(owner.clone()),
             owner: owner_was_empty.then(|| Transition::Active(owner)),
-            dsts: if dst_was_empty {
-                vec![(flow.dst_ip, true)]
-            } else {
-                Vec::new()
-            },
+            dsts,
         }
     }
 
@@ -528,12 +536,17 @@ impl<K: Eq + std::hash::Hash + Clone> OpenFlows<K> {
             return Change::none();
         };
         self.changed(&owner);
+        let suppressed = self.is_suppressed(&owner);
         let Some(by_dst) = self.per_owner.get_mut(&owner) else {
             return Change::none();
         };
         let mut dst_idle = false;
         if let Some(set) = by_dst.get_mut(&flow.dst_ip) {
             set.remove(flow);
+            // Keep the destination until a trusted snapshot can report its close.
+            if suppressed {
+                return Change::none();
+            }
             if set.is_empty() {
                 by_dst.remove(&flow.dst_ip);
                 dst_idle = true;
@@ -542,11 +555,6 @@ impl<K: Eq + std::hash::Hash + Clone> OpenFlows<K> {
         let owner_idle = by_dst.is_empty();
         if owner_idle {
             self.per_owner.remove(&owner);
-        }
-        // A suppressed owner's emptiness is our own doing, not a real close —
-        // at either grain.
-        if self.is_suppressed(&owner) {
-            return Change::none();
         }
         Change {
             owner_key: Some(owner.clone()),
@@ -610,6 +618,14 @@ impl<K: Eq + std::hash::Hash + Clone> OpenFlows<K> {
             by_dst.entry(f.dst_ip).or_default().insert(f);
         }
         let now_empty = by_dst.is_empty();
+        if now_empty && self.is_suppressed(&owner) {
+            if was_active {
+                by_dst.extend(old_dsts.into_iter().map(|dst| (dst, FlowSet::new())));
+                self.per_owner.insert(owner, by_dst);
+            }
+            return Change::none();
+        }
+        self.suppressed.remove(&owner);
         // Both directions: a destination the dump reveals we missed needs its
         // session opened just as much as a vanished one needs closing.
         let mut dsts: Vec<(Ipv4Addr, bool)> = by_dst
@@ -619,32 +635,23 @@ impl<K: Eq + std::hash::Hash + Clone> OpenFlows<K> {
             .collect();
         if !now_empty {
             self.per_owner.insert(owner.clone(), by_dst);
-            // A non-empty dump is first-hand evidence again.
-            self.suppressed.remove(&owner);
         }
         // Report only a real 1->0. An owner that was already empty has nothing
         // to transition from, and reporting it would send one pointless RPC per
         // container per pass — every container on the host, forever.
-        //
-        // An empty dump during suppression is expected — we emptied the table
-        // ourselves — so that must not be reported either. Same for the
-        // destinations it took with it.
-        let suppressed = self.is_suppressed(&owner);
-        if !suppressed {
-            let gone = old_dsts
-                .iter()
-                .filter(|d| {
-                    !self
-                        .per_owner
-                        .get(&owner)
-                        .is_some_and(|m| m.contains_key(d))
-                })
-                .map(|d| (*d, false));
-            dsts.extend(gone);
-        }
+        let gone = old_dsts
+            .iter()
+            .filter(|d| {
+                !self
+                    .per_owner
+                    .get(&owner)
+                    .is_some_and(|m| m.contains_key(d))
+            })
+            .map(|d| (*d, false));
+        dsts.extend(gone);
         Change {
             owner_key: Some(owner.clone()),
-            owner: (was_active && now_empty && !suppressed).then_some(Transition::Idle(owner)),
+            owner: (was_active && now_empty).then_some(Transition::Idle(owner)),
             dsts,
         }
     }
@@ -804,6 +811,41 @@ mod tests {
             change.dsts.is_empty(),
             "nor may its destinations be read as finished"
         );
+    }
+
+    #[test]
+    fn idle_after_policy_flush_is_reported_once() {
+        for destroy_received in [false, true] {
+            let mut flows = OpenFlows::new();
+            let f = flow(1000, [198, 18, 255, 241], 18080);
+            flows.insert("billing", f);
+            flows.suppress_for("billing", Duration::from_secs(120));
+            if destroy_received {
+                assert_eq!(flows.remove(&f), Change::none());
+            }
+            assert_eq!(flows.reconcile("billing", []), Change::none());
+            assert_eq!(flows.flow_count(&"billing"), 0);
+            flows.suppress_for("billing", Duration::ZERO);
+            let change = flows.reconcile("billing", []);
+            assert_eq!(change.owner, Some(Transition::Idle("billing")));
+            assert_eq!(change.dsts, vec![(f.dst_ip, false)]);
+            assert_eq!(flows.reconcile("billing", []).owner, None);
+        }
+    }
+
+    #[test]
+    fn resumed_traffic_retires_only_other_flushed_destinations() {
+        let mut flows = OpenFlows::new();
+        let a = flow(1000, [192, 0, 2, 1], 443);
+        let b = flow(1001, [192, 0, 2, 2], 443);
+        flows.insert("app", a);
+        flows.insert("app", b);
+        flows.suppress_for("app", Duration::from_secs(120));
+        flows.remove(&a);
+        flows.remove(&b);
+        let change = flows.insert("app", b);
+        assert_eq!(change.dsts, vec![(a.dst_ip, false), (b.dst_ip, true)]);
+        assert_eq!(flows.remove(&b).owner, Some(Transition::Idle("app")));
     }
 
     /// Suppression is bounded: once the window lapses, emptiness is trusted
