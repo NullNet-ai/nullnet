@@ -435,7 +435,7 @@ pub(super) fn bind(ns: &EndpointNamespace, number: u16) -> io::Result<AsyncFd<Qu
         if unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let mut q = Queue::open()?;
+        let mut q = super::open_queue()?;
         q.bind(number)?;
         q.set_copy_range(number, 128)?;
         q.set_nonblocking(true);

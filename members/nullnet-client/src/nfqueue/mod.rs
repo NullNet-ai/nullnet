@@ -19,6 +19,7 @@ use listener::{HANDLER_CONCURRENCY, ListenerCtx, spawn_recv_thread};
 use nullnet_grpc_lib::NullnetGrpcInterface;
 use nullnet_grpc_lib::nullnet_grpc::AgentEvent;
 use std::collections::HashSet;
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -28,6 +29,15 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 static EVENT_TASKS: Semaphore = Semaphore::const_new(8);
 static EVENT_OVERFLOW_REPORTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn open_queue() -> std::io::Result<nfq::Queue> {
+    let queue = nfq::Queue::open()?;
+    // nfq 0.2 opens an inheritable socket. A helper retaining it prevents rebinding.
+    if unsafe { libc::fcntl(queue.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(queue)
+}
 
 fn fire_event(grpc: &NullnetGrpcInterface, event: AgentEvent) {
     let Ok(permit) = EVENT_TASKS.try_acquire() else {

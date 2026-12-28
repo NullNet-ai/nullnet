@@ -18,7 +18,7 @@ pub(super) fn segment_overlay() -> std::io::Result<nfq::Queue> {
 
     // NFQUEUE segments before checking capacity. A zero-length queue with
     // FAIL_OPEN resumes each segment in-kernel, before TC encryption.
-    let mut queue = nfq::Queue::open()?;
+    let mut queue = crate::nfqueue::open_queue()?;
     queue.bind(QUEUE)?;
     queue.set_recv_gso(QUEUE, false)?;
     queue.set_copy_range(QUEUE, 1)?;

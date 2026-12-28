@@ -698,6 +698,23 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "requires root and a fresh network namespace"]
+    async fn source_queue_rebinds_while_helper_is_running() {
+        let ns = EndpointNamespace::root().await.unwrap();
+        let queue = bind(&ns, QUEUE).unwrap();
+        let mut helper = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        drop(queue);
+        let replacement = bind(&ns, QUEUE);
+        assert!(helper.try_wait().unwrap().is_none());
+        helper.wait().await.unwrap();
+        replacement.unwrap();
+    }
+
     async fn fixture() -> (Inventory, Arc<EndpointNamespace>, AsyncFd<Queue>) {
         let mut inventory = Inventory::load().unwrap();
         let source = binding(&mut inventory, std::process::id(), "app");
