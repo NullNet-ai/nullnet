@@ -5,7 +5,11 @@ typedef unsigned int u32;
 struct path { void *mnt, *dentry; };
 struct file { struct path f_path; };
 struct mm_struct { struct file *exe_file; };
-struct kernfs_node { u64 id; const char *name; struct kernfs_node *parent; };
+struct kernfs_node {
+    u64 id;
+    const char *name;
+    struct kernfs_node *parent, *__parent;
+};
 struct cgroup { struct kernfs_node *kn; };
 struct css_set { struct cgroup *dfl_cgrp; };
 struct task_struct {
@@ -60,9 +64,13 @@ int inventory(struct context *ctx) {
     struct kernfs_node *kn = t->cgroups->dfl_cgrp->kn;
     o->cgroup = kn->id;
     __builtin_memset(o->container, 0, sizeof(o->container));
+    // CO-RE resolves offsets, but kernfs renamed parent to __parent.
+    enum { BPF_FIELD_EXISTS = 2 };
+    int renamed = __builtin_preserve_field_info(kn->__parent, BPF_FIELD_EXISTS);
     // Docker uses <id> under cgroupfs and docker-<id>.scope under systemd.
     for (int i = 0; i < 32; ++i) {
-        if (!kn || !kn->parent) {
+        struct kernfs_node *parent = renamed ? kn->__parent : kn->parent;
+        if (!parent) {
             o->container[0] = 0;
             break;
         }
@@ -71,7 +79,7 @@ int inventory(struct context *ctx) {
             return 0;
         if (n == 65 || (n == 78 && o->container[0] == 'd'))
             break;
-        kn = kn->parent;
+        kn = parent;
     }
     if (!o->container[0])
         __builtin_memset(o->container, 0, sizeof(o->container));
