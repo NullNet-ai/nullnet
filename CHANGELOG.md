@@ -69,10 +69,7 @@ All Nullnet releases with the relative changes are documented in this file.
 ### Removed
 - Remove proxy dependency configuration and multi-hop ingress setup; service-to-service connectivity now uses direct `backends` exclusively([#228](https://github.com/NullNet-ai/nullnet/pull/228)).
 ### Fixed
-- Match process sources against Docker cgroup IDs so a nested cgroup cannot impersonate another container ([#266](https://github.com/NullNet-ai/nullnet/pull/266)).
-- Preserve process steering across namespace refresh failures and recheck existing container connections after egress policy changes ([#266](https://github.com/NullNet-ai/nullnet/pull/266)).
 - Retire idle backend and egress connections after a policy reload clears their last tracked flow ([#266](https://github.com/NullNet-ai/nullnet/pull/266)).
-- Allow policy-approved host process egress on the gateway node and retire process routes after failed setup, teardown and restart ([#266](https://github.com/NullNet-ai/nullnet/pull/266)).
 - Release the shared host ingress interface on non-proxy nodes when the last user disconnects ([#266](https://github.com/NullNet-ai/nullnet/pull/266)).
 - Split aggregated packets in the kernel before dedicated edge encryption to prevent stalled TCP downloads ([#259](https://github.com/NullNet-ai/nullnet/pull/259)).
 - Prevent concurrent egress teardown from leaving host routing rules behind or removing internal-network bypasses used by a replacement edge ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).

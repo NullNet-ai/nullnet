@@ -150,10 +150,17 @@ fn rules(owners: &Owners, targets: &Targets, host: bool, egress: bool) -> String
                 writeln!(rules,"-A NN_CLASSIFY -p {proto} -j MARK --set-mark {mark}\n-A NN_CLASSIFY -p {proto} -m bpf --object-pinned {MATCH} -j NFQUEUE --queue-num {QUEUE}").unwrap();
             }
         }
-        if !host {
-            for cidr in INTERNAL_RANGES {
-                writeln!(rules, "-A NN_SOURCE -d {cidr} -j RETURN").unwrap();
-            }
+        // A host flow opened before discovery may already have a reply. It
+        // cannot acquire NAT retroactively. Require a fresh, admitted flow.
+        if host {
+            rules.push_str("-A NN_SOURCE -m conntrack ! --ctstate ESTABLISHED -j RETURN\n");
+        }
+        for cidr in INTERNAL_RANGES {
+            writeln!(rules, "-A NN_SOURCE -d {cidr} -j RETURN").unwrap();
+        }
+        if host {
+            writeln!(rules, "-A NN_SOURCE -m bpf --object-pinned {KNOWN} -j DROP").unwrap();
+        } else {
             for proto in ["tcp", "udp"] {
                 writeln!(rules, "-A NN_SOURCE -p {proto} -j DROP").unwrap();
             }
@@ -369,6 +376,20 @@ impl Routes {
             scope.targets = next;
         }
         Ok(())
+    }
+
+    // The trigger has already been consumed. Keep retrying this exact ID
+    // without holding the namespace lock while waiting.
+    pub(crate) async fn retry_remove(&self, key: &str, id: u32) {
+        use std::time::Duration;
+        let mut delay = Duration::from_millis(100);
+        loop {
+            tokio::time::sleep(delay).await;
+            if self.remove(key, id).await.is_ok() {
+                return;
+            }
+            delay = (delay * 2).min(Duration::from_secs(10));
+        }
     }
 }
 
@@ -858,9 +879,7 @@ mod tests {
         cleanup(&ns).await.unwrap();
     }
 
-    #[tokio::test]
-    #[ignore = "requires setns"]
-    async fn source_queue_rebinds_after_failed_replacement() {
+    async fn host_scope() -> Scope {
         let ns = EndpointNamespace::root().await.unwrap();
         let target = Target {
             id: 42,
@@ -868,16 +887,24 @@ mod tests {
             local_output: true,
         };
         let owners = Arc::new(Owners::from([((MARK, 0), "app".into())]));
-        let mut scope = Scope {
+        Scope {
             flows: Arc::new(std::sync::Mutex::new(crate::conntrack::OpenFlows::new())),
             ns,
             host: true,
             egress: true,
-            owners: owners.clone(),
+            owners,
             targets: Targets::from([((MARK, 0), target)]),
             task: tokio::spawn(std::future::pending()),
             events: tokio::spawn(std::future::pending()),
-        };
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires setns"]
+    async fn source_queue_rebinds_after_failed_replacement() {
+        let mut scope = host_scope().await;
+        let owners = scope.owners.clone();
+        let target = scope.targets[&(MARK, 0)];
         // Discard the first attempt as a failed bind or restore would.
         drop(scope.prepare_replacement(&owners).await.unwrap());
         assert!(scope.task.is_finished() && scope.events.is_finished());
@@ -889,6 +916,85 @@ mod tests {
                 .get(&(MARK, 0))
                 == Some(&target)
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated network namespace and private empty bpffs"]
+    async fn process_policy_retries_failed_removal() {
+        let routes = Routes::default();
+        let scope = host_scope().await;
+        let target = scope.targets[&(MARK, 0)];
+        let entry = Arc::new(Mutex::new(Some(scope)));
+        routes.0.lock().await.insert(String::new(), entry.clone());
+        let key = key("", "app");
+        // Missing matcher pins make the first iptables-restore fail.
+        assert!(routes.remove(&key, target.id).await.is_err());
+        let mut inventory = Inventory::load().unwrap();
+        inventory
+            .pin_matcher("source_matches", MATCH.as_ref())
+            .unwrap();
+        inventory
+            .pin_matcher("source_known", KNOWN.as_ref())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), routes.retry_remove(&key, target.id))
+            .await
+            .unwrap();
+
+        let state = TriggersState::default();
+        state.claim(&key, 0, Ipv4Addr::LOCALHOST);
+        let next = Target { id: 43, ..target };
+        assert!(routes.install(&state, "", "app", 0, next).await.unwrap());
+        routes.remove(&key, target.id).await.unwrap();
+        let mut guard = entry.lock().await;
+        let scope = guard.as_mut().unwrap();
+        assert_eq!(scope.targets[&(MARK, 0)].id, next.id);
+        scope.stop().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires private netns with 198.18.255.241 on loopback and bpffs"]
+    async fn process_policy_blocks_pre_discovery_host_flow() {
+        let (mut inventory, ns, mut queue) = fixture().await;
+        inventory.replace_sources(vec![]).unwrap();
+        let owners = Owners::from([((MARK, 0), "app".into())]);
+        let mut script = rules(&owners, &Targets::new(), true, true);
+        pin(&mut inventory, &mut [&mut script]);
+        restore(&ns, &script).await.unwrap();
+        unpin();
+        hooks(&ns, true).await.unwrap();
+
+        let peer = UdpSocket::bind("198.18.255.241:0").unwrap();
+        let dest = peer.local_addr().unwrap();
+        let sender = UdpSocket::bind("0.0.0.0:0").unwrap();
+        for socket in [&peer, &sender] {
+            socket
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+        }
+        let mut buf = [0; 32];
+        sender.send_to(b"before", dest).unwrap();
+        let (_, addr) = peer.recv_from(&mut buf).unwrap();
+        peer.send_to(b"reply", addr).unwrap();
+        sender.recv(&mut buf).unwrap();
+        sender.send_to(b"unmanaged", dest).unwrap();
+        assert_eq!(peer.recv(&mut buf).unwrap(), 9);
+
+        let app = binding(&mut inventory, std::process::id(), "app");
+        inventory
+            .publish(vec![app], &HashMap::from([("app".to_owned(), MARK)]))
+            .unwrap();
+        let _ = sender.send_to(b"after", dest);
+        assert_eq!(
+            peer.recv(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let fresh = UdpSocket::bind("0.0.0.0:0").unwrap();
+        fresh.send_to(b"fresh", dest).unwrap();
+        let mut msg = next_packet(&mut queue, MARK).await;
+        assert!(msg.get_payload().ends_with(b"fresh"));
+        msg.set_verdict(Verdict::Drop);
+        queue.get_mut().verdict(msg).unwrap();
+        cleanup(&ns).await.unwrap();
     }
 
     #[tokio::test]

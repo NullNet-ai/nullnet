@@ -781,6 +781,7 @@ async fn handle_vxlan_teardown(
     firewall_peers.remove(NetId(message.vxlan_id));
 
     // Process routes also own port zero (egress) in the originating namespace.
+    let mut retry_source = None;
     if !message.group
         && let Some((container, port, overlay_ip, container_ip)) =
             triggers_state.remove_by_vxlan(message.vxlan_id)
@@ -795,7 +796,11 @@ async fn handle_vxlan_teardown(
             dnat::remove(&sets, &container, port, overlay_ip, container_ip).await
         })
     {
-        local_cleanup_ok = false;
+        if container.starts_with('/') {
+            retry_source = Some(container);
+        } else {
+            local_cleanup_ok = false;
+        }
         fire_event(
             &grpc,
             AgentEventKind::DnatRemovalFailed(AgentDnatRemovalFailed {
@@ -843,6 +848,13 @@ async fn handle_vxlan_teardown(
         );
         if let Err(e) = &teardown_result {
             eprintln!("[vxlan_teardown] {}", e.to_str());
+        }
+    }
+
+    if let Some(key) = retry_source {
+        tokio::select! {
+            () = bridge_cache.source_routes.retry_remove(&key, net_id) => {}
+            () = outbound.closed() => return,
         }
     }
 
