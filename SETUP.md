@@ -408,6 +408,9 @@ Reserve queue 240, packet mark `0x4e6e0001`, conntrack mark bit `0x40000000`,
 routing table 51441 and chain `NN_TASK_EGRESS`
 inside those task namespaces. The hook remains while the task is registered. The route
 through the encrypted interface disappears when its egress network is retired.
+Give each container matched by `process_path` its own network namespace.
+Reserve NFQUEUE 241 and packet and connection marks `0x2c000000/0xfe000000`
+for process attribution on the host and in those namespaces.
 Reserve host NFQUEUE 244 and the bpffs pin `/sys/fs/bpf/nullnet-gso-v1` for
 dedicated edge segmentation. The iptables BPF matcher selects only GSO buffers.
 The kernel preflight verifies that Linux splits them before TC encryption without a userspace verdict.

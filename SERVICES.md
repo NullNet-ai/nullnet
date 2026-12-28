@@ -16,7 +16,7 @@ set both `port` and `timeout`.
 | `name` | Required | Service name, unique across all stacks. Also the default HTTP hostname. |
 | `docker_container` | Optional match key | Match the Swarm service label `com.docker.swarm.service.name` or the standalone container name. |
 | `process_path` | Optional match key | Match an executable path on the host or, with `docker_container`, inside that container. |
-| `host_ip` | Optional, all hosts | Restrict any of the three match forms to the node's IPv4 address as seen on the control channel. |
+| `host_ip` | Optional, all hosts | Restrict matching to the node's IPv4 address as seen on the control channel. |
 | `pausable` | Optional, `false` | Allow idle replicas to pause. Setting `true` requires `docker_container`. |
 | `port` | Required with `timeout`, otherwise optional | Workload listening port (1–65535). Also the destination port that triggers a backend connection. |
 | `timeout` | Optional, no proxy access | Per-client idle timeout in seconds. **`0` enables proxy access with no idle expiry.** |
@@ -29,43 +29,14 @@ set both `port` and `timeout`.
 
 ### Matching and idle replicas
 
-Clients report local workloads to the server. Choose a match for each service.
-
-| Match keys | What registers as a replica |
-| --- | --- |
-| `docker_container` | Each matching container. Its policy is the default for other processes in that container. |
-| `process_path` | Each matching host process outside Docker. |
-| Both keys | Each matching process inside a matching container. |
-
-Processes need no listening port for discovery. A process match takes precedence
-over a container default. For otherwise identical matches, a matching `host_ip`
-wins over an unpinned declaration. The server rejects identical match keys with
-the same host pin or with both pins omitted, even across stacks.
+Processes need no listening port. Inside a container, a matching `process_path`
+takes precedence over the container default. For identical match keys, a matching
+`host_ip` wins over an unpinned service. Duplicate matches with the same or no
+host pin are invalid, even across stacks.
 
 A shared container pauses only if all its services opt in.
 Active chains and egress sessions keep it running. Leave `pausable` off for workers
 that need to wake up on their own. Disabling it requests a resume for paused replicas.
-
-### Process sources (experimental)
-
-Deploy matching server and client builds. Each registered executable can use its
-own backend and egress policy for IPv4 TCP and UDP. Workers of the same service
-on one host or in one container share its network edges. If a different process
-or executable uses a socket, the socket loses attribution until it closes.
-Backend connections still select destinations by port.
-
-- Give each process-selected container its own network namespace. The client
-  needs kernel BTF, eBPF tracing and socket storage, bpffs and the iptables BPF
-  match. Reserve NFQUEUE 241 and packet and connection marks `0x2c000000/0xfe000000`.
-- Host processes on the proxy node use the gateway's normal output route after
-  the policy and socket checks. Containers there still use their encrypted gateway edge.
-- Attribution begins after attachment and a successful service refresh. Short-lived
-  processes can miss registration. Unregistered host traffic may use ordinary host
-  routes. With proxy egress enabled, process-selected containers drop unclassified
-  external TCP and UDP traffic once their rules are installed. Use a container
-  default for other workers.
-
-Do not rely on this branch for process isolation until end-to-end verification is complete.
 
 ### Backend connections
 
