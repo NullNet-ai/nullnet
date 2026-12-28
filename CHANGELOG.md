@@ -4,8 +4,8 @@ All Nullnet releases with the relative changes are documented in this file.
 
 ## [UNRELEASED]
 ### Added
-- Route backend and egress connections by the originating service on hosts and inside containers using eBPF socket attribution.
-- Match a service by container and executable together, with optional node pinning and a container default.
+- Route backend and egress connections by the originating service on hosts and inside containers using eBPF socket attribution ([#266](https://github.com/NullNet-ai/nullnet/pull/266)).
+- Match a service by container and executable together, with optional node pinning and a container default ([#266](https://github.com/NullNet-ai/nullnet/pull/266)).
 - Run [Nullnet installer E2E](https://github.com/NullNet-ai/nullnet/actions/workflows/installer-e2e.yml) manually to test a fresh two-node installation, SSH recovery and a second run ([#261](https://github.com/NullNet-ai/nullnet/pull/261)).
 - Run `./setup.sh` on the manager to install Nullnet across hosts with automatic CA distribution, SSH recovery and a final success or failure summary ([#260](https://github.com/NullNet-ai/nullnet/pull/260)).
 - Configure SendGrid delivery for persisted warning and error events from the Events page, with encrypted API-key storage ([#247](https://github.com/NullNet-ai/nullnet/pull/247)).
@@ -19,7 +19,7 @@ All Nullnet releases with the relative changes are documented in this file.
 - Per-service egress/ingress traffic filters: arbitrary AND/OR/group combinations of Country, Organization, Src IP (ingress), and Dst IP (egress) conditions, evaluated via `rpn-predicate-interpreter` — replaces the country-only egress/ingress policy ([#171](https://github.com/NullNet-ai/nullnet/pull/171) — fixes [#143](https://github.com/NullNet-ai/nullnet/issues/143))
 - Persist ingress and egress sessions to SQLite and show the full history on the Sessions page, filterable by status, service, direction, and policy verdict, with its own retention window ([#170](https://github.com/NullNet-ai/nullnet/pull/170) — fixes [#156](https://github.com/NullNet-ai/nullnet/issues/156))
 ### Changed
-- Discover host and Docker processes with an eBPF task iterator, including workers without listening sockets. Client builds require Clang with BPF support.
+- Discover host and Docker processes with an eBPF task iterator, including workers without listening sockets. Client builds require Clang with BPF support ([#266](https://github.com/NullNet-ai/nullnet/pull/266)).
 - Batch Docker network inspections during client discovery and retry individual networks if a batch fails ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).
 - Use native gateway masquerading, batch backend conntrack cleanup and remove leftover interfaces after partial same-host edge setup ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).
 - Update backend DNAT and cross-host egress SNAT through native nftables maps, removing per-edge iptables processes for these translations. Existing clients need `libnftables1` before upgrading ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).
@@ -69,9 +69,9 @@ All Nullnet releases with the relative changes are documented in this file.
 ### Removed
 - Remove proxy dependency configuration and multi-hop ingress setup; service-to-service connectivity now uses direct `backends` exclusively([#228](https://github.com/NullNet-ai/nullnet/pull/228)).
 ### Fixed
-- Retire idle backend and egress connections after a policy reload clears their last tracked flow.
-- Allow policy-approved host process egress on the gateway node and retire process routes after failed setup, teardown and restart.
-- Release the shared host ingress interface on non-proxy nodes when the last user disconnects.
+- Retire idle backend and egress connections after a policy reload clears their last tracked flow ([#266](https://github.com/NullNet-ai/nullnet/pull/266)).
+- Allow policy-approved host process egress on the gateway node and retire process routes after failed setup, teardown and restart ([#266](https://github.com/NullNet-ai/nullnet/pull/266)).
+- Release the shared host ingress interface on non-proxy nodes when the last user disconnects ([#266](https://github.com/NullNet-ai/nullnet/pull/266)).
 - Split aggregated packets in the kernel before dedicated edge encryption to prevent stalled TCP downloads ([#259](https://github.com/NullNet-ai/nullnet/pull/259)).
 - Prevent concurrent egress teardown from leaving host routing rules behind or removing internal-network bypasses used by a replacement edge ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).
 - Preserve backend DNAT ownership and active connections during failed replacements and stale teardowns, and isolate individual conntrack deletion errors within a batch ([#257](https://github.com/NullNet-ai/nullnet/pull/257)).
