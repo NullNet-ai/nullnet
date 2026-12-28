@@ -53,13 +53,14 @@ Three binaries coordinate over a gRPC control plane:
 
 ## Getting started
 
-Setup, configuration, and the full env-var / service-config reference live in
-**[SETUP.md](SETUP.md)**.
-
 ```bash
 git clone https://github.com/NullNet-ai/nullnet.git /root/nullnet
 cd /root/nullnet
 ./setup.sh  # once on the manager, as root
 ```
 
-See [Quick setup](SETUP-QUICK.md) for SSH prerequisites, firewall defaults and the first login.
+- [Quick setup](SETUP-QUICK.md) covers SSH prerequisites, firewall defaults and first login.
+- After installation, [configure services with TOML](SERVICES.md) to expose an application,
+  connect backends and define traffic filters.
+- [Configure HTTP routes](ROUTES.md) to forward requests by hostname and path or redirect clients.
+- [Full setup](SETUP.md) covers manual installation, upgrades and environment variables.
