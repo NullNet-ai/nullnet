@@ -253,12 +253,17 @@ fn delete_entry(socket: &mut NativeSocket, body: &[u8]) -> io::Result<()> {
 }
 
 pub(crate) async fn clear_source(source: Ipv4Addr) -> io::Result<()> {
-    clear_host_flows(move |body| crate::conntrack::original_source(body) == Some(source)).await
+    clear_flows_in(None, move |body| {
+        crate::conntrack::original_source(body) == Some(source)
+    })
+    .await
 }
 
-// Gateway-local host connections have no overlay address in either tuple.
-pub(crate) async fn clear_host_egress(mark: Option<u32>) -> io::Result<()> {
-    clear_host_flows(move |body| {
+pub(crate) async fn clear_process_egress(
+    ns: Arc<EndpointNamespace>,
+    mark: Option<u32>,
+) -> io::Result<()> {
+    clear_flows_in(Some(ns), move |body| {
         crate::conntrack::marked_flow(body).is_some_and(|(actual, _)| {
             actual & 0xff000000 == 0x2c000000 && mark.is_none_or(|m| m == actual)
         })
@@ -266,9 +271,16 @@ pub(crate) async fn clear_host_egress(mark: Option<u32>) -> io::Result<()> {
     .await
 }
 
-async fn clear_host_flows(select: impl Fn(&[u8]) -> bool + Send + 'static) -> io::Result<()> {
+async fn clear_flows_in(
+    ns: Option<Arc<EndpointNamespace>>,
+    select: impl Fn(&[u8]) -> bool + Send + 'static,
+) -> io::Result<()> {
     super::native_netlink::blocking(move || {
-        clear_matching(&mut conntrack_socket()?, |entry| {
+        let mut socket = match ns {
+            Some(ns) => EndpointIo::open(Some(&ns.file))?.conntrack,
+            None => conntrack_socket()?,
+        };
+        clear_matching(&mut socket, |entry| {
             let body = conntrack_body(entry)?;
             if !select(body) {
                 return Ok(None);

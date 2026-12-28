@@ -464,9 +464,6 @@ async fn declare_services(
                 containers
             }
             Err(error) => {
-                inventory
-                    .replace_sources(Vec::new())
-                    .handle_err(location!())?;
                 report_services_list_failure(
                     &grpc_server,
                     &mut last_docker_error,
@@ -590,9 +587,6 @@ async fn declare_services(
         // attached to the services the server matched us to.
         match grpc_server.services_list(report).await {
             Err(e) => {
-                inventory
-                    .replace_sources(Vec::new())
-                    .handle_err(location!())?;
                 report_services_list_failure(&grpc_server, &mut last_rpc_error, e, num_services)
                     .await;
             }
@@ -656,9 +650,6 @@ async fn declare_services(
                     )
                     .await
                 {
-                    inventory
-                        .replace_sources(Vec::new())
-                        .handle_err(location!())?;
                     report_services_list_failure(
                         &grpc_server,
                         &mut last_source_error,

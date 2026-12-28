@@ -210,7 +210,10 @@ COMMIT
     .await
 }
 
+type SourceFlows = Arc<std::sync::Mutex<crate::conntrack::OpenFlows<Slot>>>;
+
 struct Scope {
+    flows: SourceFlows,
     ns: Arc<EndpointNamespace>,
     host: bool,
     egress: bool,
@@ -221,10 +224,25 @@ struct Scope {
 }
 
 impl Scope {
-    async fn stop(self) {
-        self.task.abort();
-        self.events.abort();
-        let _ = tokio::join!(self.task, self.events);
+    async fn stop(&mut self) {
+        for task in [&mut self.task, &mut self.events] {
+            if !task.is_finished() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+
+    // Keep the original scope available for teardown and retry until replacement succeeds.
+    async fn prepare_replacement(&mut self, owners: &Owners) -> io::Result<Targets> {
+        let mut targets = Targets::new();
+        if !self.ns.exited()? {
+            targets = self.targets.clone();
+            targets.retain(|slot, _| owners.contains_key(slot));
+            self.retire(&targets).await?;
+        }
+        self.stop().await;
+        Ok(targets)
     }
 
     async fn retire(&self, retained: &Targets) -> io::Result<()> {
@@ -233,7 +251,8 @@ impl Scope {
                 continue;
             }
             if target.local_output {
-                crate::commands::clear_host_egress(Some(outgoing(mark))).await?;
+                crate::commands::clear_process_egress(self.ns.clone(), Some(outgoing(mark)))
+                    .await?;
             } else {
                 egress_routes::process_route(&self.ns.handle, outgoing(mark), None).await?;
             }
@@ -249,8 +268,22 @@ pub(crate) struct Routes(Arc<Mutex<HashMap<String, ScopeEntry>>>);
 type ScopeEntry = Arc<Mutex<Option<Scope>>>;
 
 impl Routes {
-    pub(crate) async fn has_host_sources(&self) -> bool {
-        self.0.lock().await.contains_key("")
+    pub(crate) async fn prepare_egress_flush(&self) -> Vec<(String, Arc<EndpointNamespace>)> {
+        let entries = self.0.lock().await.clone();
+        let mut namespaces = Vec::new();
+        for (name, entry) in entries {
+            let guard = entry.lock().await;
+            let Some(scope) = guard.as_ref().filter(|s| s.egress) else {
+                continue;
+            };
+            // Deleting conntrack entries must not report open sockets as idle.
+            let mut flows = scope.flows.lock().unwrap();
+            for &slot in scope.owners.keys().filter(|(_, port)| *port == 0) {
+                flows.suppress_for(slot, crate::egress_policy::FLUSH_SUPPRESSION);
+            }
+            namespaces.push((name, scope.ns.clone()));
+        }
+        namespaces
     }
 
     pub(crate) async fn install(
@@ -450,11 +483,11 @@ impl Queues {
             {
                 egress_routes::clear_process_routes(&scope.ns.handle).await?;
                 if scope.host {
-                    crate::commands::clear_host_egress(None).await?;
+                    crate::commands::clear_process_egress(scope.ns.clone(), None).await?;
                 }
                 cleanup(&scope.ns).await?;
             }
-            if let Some(scope) = guard.take() {
+            if let Some(mut scope) = guard.take() {
                 scope.stop().await;
             }
             routes.lock().await.remove(&name);
@@ -466,74 +499,118 @@ impl Queues {
                 *namespaces.entry(ns.file.metadata()?.ino()).or_default() += 1;
             }
         }
+        let mut failures = BTreeMap::new();
         for (name, owners) in desired {
-            let entry = routes.lock().await.entry(name.clone()).or_default().clone();
-            let mut guard = entry.lock().await;
-
-            if let Some(scope) = guard.as_ref()
-                && *scope.owners == owners
-                && scope.egress == egress
-                && !scope.ns.exited()?
-                && (name.is_empty() || namespaces.get(&scope.ns.file.metadata()?.ino()) == Some(&1))
-                && !scope.task.is_finished()
-                && !scope.events.is_finished()
-            {
-                continue;
+            if let Err(error) = self.apply(&name, owners, egress, &namespaces).await {
+                failures.insert(name, error);
             }
-            let ns = if name.is_empty() {
-                EndpointNamespace::root().await?
-            } else {
-                let ns = cache.namespace(&name).await.map_err(io::Error::other)?;
-                if namespaces.get(&ns.file.metadata()?.ino()) != Some(&1) {
-                    return Err(io::Error::other(format!(
-                        "shared network namespace for {name}"
-                    )));
-                }
-                ns
-            };
-            let mut targets = Targets::new();
-            if let Some(old) = guard.as_ref()
-                && !old.ns.exited()?
-            {
-                targets = old.targets.clone();
-                targets.retain(|slot, _| owners.contains_key(slot));
-                old.retire(&targets).await?;
-            }
-            if let Some(old) = guard.take() {
-                old.stop().await;
-            }
-            let events = crate::conntrack::source_events(&ns.file)?;
-            let queue = bind(&ns, QUEUE)?;
-            let host = name.is_empty();
-            restore(&ns, &rules(&owners, &targets, host, egress)).await?;
-            hooks(&ns, true).await?;
-            let owners = Arc::new(owners);
-            let events = tokio::spawn(watch(
-                events,
-                self.ctx.grpc.clone(),
-                self.egress.pending.clone(),
-                ns.clone(),
-                name.clone(),
-                owners.clone(),
-            ));
-            let task = tokio::spawn(serve(
-                queue,
-                self.ctx.clone(),
-                self.egress.clone(),
-                name.clone(),
-                owners.clone(),
-            ));
-            *guard = Some(Scope {
-                ns,
-                host,
-                egress,
-                owners,
-                targets,
-                task,
-                events,
-            });
         }
-        inventory.publish(sources, &self.marks)
+        publish_ready(inventory, sources, &self.marks, failures)
+    }
+
+    async fn apply(
+        &self,
+        name: &str,
+        owners: Owners,
+        egress: bool,
+        namespaces: &HashMap<u64, usize>,
+    ) -> io::Result<()> {
+        let cache = &self.ctx.cache;
+        let routes = &cache.source_routes.0;
+        let entry = routes
+            .lock()
+            .await
+            .entry(name.to_owned())
+            .or_default()
+            .clone();
+        let mut guard = entry.lock().await;
+
+        if let Some(scope) = guard.as_ref()
+            && *scope.owners == owners
+            && scope.egress == egress
+            && !scope.ns.exited()?
+            && (name.is_empty() || namespaces.get(&scope.ns.file.metadata()?.ino()) == Some(&1))
+            && !scope.task.is_finished()
+            && !scope.events.is_finished()
+        {
+            return Ok(());
+        }
+        let ns = if name.is_empty() {
+            EndpointNamespace::root().await?
+        } else {
+            let ns = cache.namespace(name).await.map_err(io::Error::other)?;
+            if namespaces.get(&ns.file.metadata()?.ino()) != Some(&1) {
+                return Err(io::Error::other(format!(
+                    "shared network namespace for {name}"
+                )));
+            }
+            ns
+        };
+        let targets = match guard.as_mut() {
+            Some(old) => old.prepare_replacement(&owners).await?,
+            None => Targets::new(),
+        };
+        let events = crate::conntrack::source_events(&ns.file)?;
+        let queue = bind(&ns, QUEUE)?;
+        let host = name.is_empty();
+        restore(&ns, &rules(&owners, &targets, host, egress)).await?;
+        hooks(&ns, true).await?;
+        let owners = Arc::new(owners);
+        let flows = Arc::new(std::sync::Mutex::new(crate::conntrack::OpenFlows::new()));
+        let events = tokio::spawn(watch(
+            flows.clone(),
+            events,
+            self.ctx.grpc.clone(),
+            self.egress.pending.clone(),
+            ns.clone(),
+            name.to_owned(),
+            owners.clone(),
+        ));
+        let task = tokio::spawn(serve(
+            queue,
+            self.ctx.clone(),
+            self.egress.clone(),
+            name.to_owned(),
+            owners.clone(),
+        ));
+        *guard = Some(Scope {
+            flows,
+            ns,
+            host,
+            egress,
+            owners,
+            targets,
+            task,
+            events,
+        });
+        Ok(())
+    }
+}
+
+fn publish_ready(
+    inventory: &mut Inventory,
+    mut sources: Vec<SourceBinding>,
+    marks: &HashMap<String, u32>,
+    failures: BTreeMap<String, io::Error>,
+) -> io::Result<()> {
+    // Preserve host interception even if a container cannot be reconciled.
+    sources.retain(|source| {
+        source
+            .container
+            .as_ref()
+            .is_none_or(|name| !failures.contains_key(name))
+    });
+    inventory.publish(sources, marks)?;
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            failures
+                .into_iter()
+                .map(|(name, e)| format!("namespace {name:?}: {e}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ))
     }
 }
 
@@ -595,6 +672,7 @@ fn slot(mark: u32, port: u16) -> Slot {
 }
 
 async fn watch(
+    flows: SourceFlows,
     socket: netlink_sys::TokioSocket,
     grpc: nullnet_grpc_lib::NullnetGrpcInterface,
     pending: super::egress_listener::PendingDsts,
@@ -602,9 +680,8 @@ async fn watch(
     container: String,
     owners: Arc<Owners>,
 ) -> io::Result<()> {
-    use crate::conntrack::{self, Change, OpenFlows, Transition};
+    use crate::conntrack::{self, Change, Transition};
     use netlink_sys::AsyncSocketExt;
-    let mut flows = OpenFlows::new();
     let mut repair = tokio::time::interval(conntrack::RECONCILE_INTERVAL);
     loop {
         let mut changes: Vec<Change<Slot>> = Vec::new();
@@ -615,6 +692,7 @@ async fn watch(
                         let Some((mark, flow)) = conntrack::marked_flow(body) else { return };
                         let slot = slot(mark, flow.dst_port);
                         if !owners.contains_key(&slot) { return; }
+                        let mut flows = flows.lock().unwrap();
                         match kind {
                             0 => changes.push(flows.insert(slot, flow)),
                             2 => changes.push(flows.remove(&flow)),
@@ -634,6 +712,7 @@ async fn watch(
                         live.entry(owner).or_default().push(flow);
                     }
                 }
+                let mut flows = flows.lock().unwrap();
                 for &owner in owners.keys() {
                     let was = flows.is_active(&owner);
                     let mut change = flows.reconcile(owner, live.remove(&owner).unwrap_or_default());
@@ -753,6 +832,63 @@ mod tests {
         ready.clear_ready();
         assert_eq!(msg.get_nfmark(), mark);
         msg
+    }
+
+    #[tokio::test]
+    #[ignore = "requires BPF tracing, bpffs and an isolated network namespace"]
+    async fn missing_container_preserves_host_classification() {
+        let (mut inventory, ns, mut queue) = fixture().await;
+        let source = binding(&mut inventory, std::process::id(), "app");
+        let failures = BTreeMap::from([("missing".into(), io::Error::other("no namespace"))]);
+        let marks = HashMap::from([("app".to_owned(), MARK)]);
+        assert!(publish_ready(&mut inventory, vec![source], &marks, failures).is_err());
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let owners = Owners::from([((MARK, addr.port()), "app".into())]);
+        let mut script = rules(&owners, &Targets::new(), true, false);
+        pin(&mut inventory, &mut [&mut script]);
+        let result = restore(&ns, &script).await;
+        unpin();
+        result.unwrap();
+        hooks(&ns, true).await.unwrap();
+        socket.send_to(b"test", addr).unwrap();
+        let mut msg = next_packet(&mut queue, MARK).await;
+        msg.set_verdict(Verdict::Drop);
+        queue.get_mut().verdict(msg).unwrap();
+        cleanup(&ns).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires setns"]
+    async fn source_queue_rebinds_after_failed_replacement() {
+        let ns = EndpointNamespace::root().await.unwrap();
+        let target = Target {
+            id: 42,
+            ip: Ipv4Addr::LOCALHOST,
+            local_output: true,
+        };
+        let owners = Arc::new(Owners::from([((MARK, 0), "app".into())]));
+        let mut scope = Scope {
+            flows: Arc::new(std::sync::Mutex::new(crate::conntrack::OpenFlows::new())),
+            ns,
+            host: true,
+            egress: true,
+            owners: owners.clone(),
+            targets: Targets::from([((MARK, 0), target)]),
+            task: tokio::spawn(std::future::pending()),
+            events: tokio::spawn(std::future::pending()),
+        };
+        // Discard the first attempt as a failed bind or restore would.
+        drop(scope.prepare_replacement(&owners).await.unwrap());
+        assert!(scope.task.is_finished() && scope.events.is_finished());
+        assert!(
+            scope
+                .prepare_replacement(&owners)
+                .await
+                .unwrap()
+                .get(&(MARK, 0))
+                == Some(&target)
+        );
     }
 
     #[tokio::test]
@@ -908,11 +1044,11 @@ mod tests {
             let addr = other.local_addr().unwrap();
             other.send_to(b"unrelated", addr).unwrap();
             assert_eq!(other.recv(&mut buf).unwrap(), 9);
-            crate::commands::clear_host_egress(Some(mark + 1))
+            crate::commands::clear_process_egress(ns.clone(), Some(mark + 1))
                 .await
                 .unwrap();
             assert!(tracked().await);
-            crate::commands::clear_host_egress(Some(mark))
+            crate::commands::clear_process_egress(ns.clone(), Some(mark))
                 .await
                 .unwrap();
             assert!(!tracked().await);
@@ -924,6 +1060,10 @@ mod tests {
                     .any(|f| f.src_ip.is_loopback() && f.src_port == addr.port())
             );
         } else {
+            crate::commands::clear_process_egress(ns.clone(), None)
+                .await
+                .unwrap();
+            assert!(!tracked().await);
             egress_routes::clear_process_routes(&ns.handle)
                 .await
                 .unwrap();
