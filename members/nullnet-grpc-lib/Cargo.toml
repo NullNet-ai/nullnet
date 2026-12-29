@@ -9,7 +9,7 @@ keywords = ["firewall", "network", "application", "centralized", "monitor"]
 categories = ["network-programming"]
 
 [dependencies]
-lru = "0.18"
+lru = "0.19"
 tonic = { workspace = true, features = ["_tls-any"] }
 prost.workspace = true
 tonic-prost.workspace = true
