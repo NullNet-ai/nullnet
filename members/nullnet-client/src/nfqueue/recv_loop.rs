@@ -8,7 +8,7 @@
 //! lockstep. Deferring the verdict is what *holds* the packet in the kernel until
 //! the datapath (DNAT / egress steer) is ready, so the original packet isn't lost.
 
-use nfq::{Message, Queue};
+use nfq::Message;
 use nullnet_grpc_lib::NullnetGrpcInterface;
 use nullnet_grpc_lib::nullnet_grpc::{
     AgentEvent, AgentNfqueueBindFailed, agent_event::Event as AgentEventKind,
@@ -42,7 +42,7 @@ pub fn spawn_queue_loop<H, Fut>(
     let runtime = tokio::runtime::Handle::current();
     let grpc = grpc.clone();
     std::thread::spawn(move || {
-        let mut queue = match Queue::open() {
+        let mut queue = match super::open_queue() {
             Ok(q) => q,
             Err(e) => {
                 eprintln!("[nfqueue] open queue {queue_id} failed: {e} (need CAP_NET_ADMIN)");

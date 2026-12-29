@@ -111,7 +111,20 @@ jobs:
         env:
           NULLNET_BIN_PATH: ${{ github.workspace }}/target/bpfel-unknown-none/debug/nullnet
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n
-        run: cargo test -p nullnet-client commands::egress_routes -- --ignored
+        run: |
+          cargo test -p nullnet-client commands::egress_routes -- --ignored
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -n unshare --net --" \
+            cargo test -p nullnet-client source_queue_rebinds -- --ignored
+          testbin=$(cargo test -p nullnet-client --bin nullnet-client --no-run --message-format=json |
+            jq -r 'select(.profile.test and .executable != null) | .executable')
+          for test in process_policy_blocks_pre_discovery_host_flow process_policy_retries_failed_removal; do
+            sudo unshare --mount --net --propagation private -- bash -ec '
+              mount -t bpf bpf /sys/fs/bpf
+              ip link set lo up
+              ip addr add 198.18.255.241/32 dev lo
+              exec "$1" "$2" --ignored
+            ' _ "$testbin" "$test"
+          done
 
       - name: release build
         run: cargo xtask build --release

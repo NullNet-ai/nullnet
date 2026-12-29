@@ -239,23 +239,6 @@ struct EgressDestJson {
     org: Option<String>,
 }
 
-/// Resolve the registered service name owning the replica `(ip, docker)`.
-fn service_of_replica(
-    services: &HashMap<String, ServiceInfo>,
-    ip: IpAddr,
-    docker: Option<&str>,
-) -> Option<String> {
-    services.iter().find_map(|(name, info)| {
-        let ServiceInfo::Registered(reg) = info else {
-            return None;
-        };
-        reg.replicas()
-            .iter()
-            .any(|r| r.ip() == ip && r.docker_container() == docker)
-            .then(|| name.clone())
-    })
-}
-
 pub(crate) fn render_graph_json(
     services: &HashMap<String, ServiceInfo>,
     egress_edges: &[EgressEdgeInfo],
@@ -331,9 +314,14 @@ pub(crate) fn render_graph_json(
     let mut egress: Vec<GraphEdgeJson> = egress_edges
         .iter()
         .filter_map(|e| {
-            let from = service_of_replica(services, e.initiator_ip, e.initiator_docker.as_deref())?;
+            if !services
+                .get(&e.service)?
+                .has_replica(e.initiator_ip, e.initiator_docker.as_deref())
+            {
+                return None;
+            }
             Some(GraphEdgeJson {
-                from,
+                from: e.service.clone(),
                 via_proxy: None,
                 to: e.proxy_ip.to_string(),
                 net_id: e.net_id,

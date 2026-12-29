@@ -15,6 +15,12 @@ pub(crate) enum ServiceChange {
     ReachabilityChanged { name: String, now_reachable: bool },
     /// All replicas on a specific IP were removed (node disconnected).
     ReplicasRemoved { name: String, ip: IpAddr },
+    /// A container default switched between task and process steering.
+    SourceModeChanged {
+        name: String,
+        ip: IpAddr,
+        docker_container: Option<String>,
+    },
     /// A single replica was removed (host re-registered without this container).
     ReplicaRemoved {
         name: String,
@@ -591,6 +597,22 @@ pub(crate) async fn apply_changes(
                         si.remove_replicas_on_ip(ip);
                     }
                 }
+            }
+            ServiceChange::SourceModeChanged {
+                name,
+                ip,
+                docker_container,
+            } => {
+                teardown_backend_edges(
+                    &name,
+                    ip,
+                    docker_container.as_deref(),
+                    None,
+                    None,
+                    services,
+                    orchestrator,
+                )
+                .await;
             }
             ServiceChange::ReplicaRemoved {
                 name,

@@ -27,7 +27,7 @@ configure_hotplug() {
 }
 
 apt-get update
-apt-get install -y iproute2 util-linux iptables libnftables1 conntrack ipset protobuf-compiler build-essential kmod procps udev
+apt-get install -y iproute2 util-linux iptables libnftables1 conntrack ipset protobuf-compiler build-essential clang kmod procps udev
 configure_conntrack
 configure_network_manager
 configure_hotplug

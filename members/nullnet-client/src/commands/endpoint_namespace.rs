@@ -180,12 +180,7 @@ impl EndpointNamespace {
                     text.lines()
                         .find_map(|line| line.strip_prefix("0::/").map(str::to_owned))
                 })
-                .filter(|path| {
-                    !path.is_empty()
-                        && path
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"/:._@-".contains(&b))
-                });
+                .filter(|path| !path.is_empty() && !path.starts_with('/'));
             Ok((file, process, cgroup))
         })
         .await?;

@@ -15,8 +15,8 @@ set both `port` and `timeout`.
 | --- | --- | --- |
 | `name` | Required | Service name, unique across all stacks. Also the default HTTP hostname. |
 | `docker_container` | Optional match key | Match the Swarm service label `com.docker.swarm.service.name` or the standalone container name. |
-| `process_path` | Optional match key | Match a listening host process by its executable path (`/proc/<pid>/exe`). |
-| `host_ip` | Optional, all hosts | Restrict either match to the node's IPv4 address as seen on the control channel. |
+| `process_path` | Optional match key | Match an executable path on the host or, with `docker_container`, inside that container. |
+| `host_ip` | Optional, all hosts | Restrict matching to the node's IPv4 address as seen on the control channel. |
 | `pausable` | Optional, `false` | Allow idle replicas to pause. Setting `true` requires `docker_container`. |
 | `port` | Required with `timeout`, otherwise optional | Workload listening port (1–65535). Also the destination port that triggers a backend connection. |
 | `timeout` | Optional, no proxy access | Per-client idle timeout in seconds. **`0` enables proxy access with no idle expiry.** |
@@ -29,8 +29,12 @@ set both `port` and `timeout`.
 
 ### Matching and idle replicas
 
-The server checks both match keys independently if you supply both. A workload can
-match several declarations. A shared container pauses only if all of them opt in.
+Processes need no listening port. Inside a container, a matching `process_path`
+takes precedence over the container default. For identical match keys, a matching
+`host_ip` wins over an unpinned service. Duplicate matches with the same or no
+host pin are invalid, even across stacks.
+
+A shared container pauses only if all its services opt in.
 Active chains and egress sessions keep it running. Leave `pausable` off for workers
 that need to wake up on their own. Disabling it requests a resume for paused replicas.
 

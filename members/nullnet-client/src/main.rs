@@ -24,7 +24,7 @@ use nullnet_grpc_lib::NullnetGrpcInterface;
 use nullnet_grpc_lib::nullnet_grpc::AgentServicesListUpdated;
 use nullnet_grpc_lib::nullnet_grpc::{
     AgentEvent, AgentFirewallRulesLoadFailed, AgentMssClampInstallFailed,
-    AgentServicesListUpdateFailed, Container, FirewallPolicy, Listener, ServiceReport,
+    AgentServicesListUpdateFailed, Container, FirewallPolicy, ServiceReport,
     agent_event::Event as AgentEventKind,
 };
 use nullnet_liberror::{Error, ErrorHandler, Location, location};
@@ -48,6 +48,7 @@ mod egress_policy;
 mod egress_state;
 mod env;
 mod host_mappings;
+mod inventory;
 mod nfqueue;
 mod triggers;
 
@@ -130,6 +131,7 @@ async fn main() -> Result<(), Error> {
         check_kernel,
     } = Args::parse();
     if check_kernel {
+        inventory::Inventory::check_kernel().handle_err(location!())?;
         commands::nat::check_kernel().handle_err(location!())?;
         if let Err(error) = commands::policy::check_kernel().await {
             eprintln!("Fatal: kernel does not support mandatory encrypted edges: {error}");
@@ -440,8 +442,10 @@ async fn declare_services(
     firewall_allow_ports: Arc<std::sync::Mutex<ebpf::FirewallAllowPorts>>,
     bridge_cache: nfqueue::BridgeIpCache,
     rtnetlink: RtNetLinkHandle,
-    mut task_queues: nfqueue::task_egress::TaskQueues,
+    queues: (nfqueue::task_egress::TaskQueues, nfqueue::source::Queues),
 ) -> Result<(), Error> {
+    let (mut task_queues, mut source_queues) = queues;
+    let mut inventory = inventory::Inventory::load().handle_err(location!())?;
     let mut last_snapshot: Vec<String> = Vec::new();
     let mut missing_namespaces = HashMap::<String, bool>::new();
     let mut last_docker_error = None;
@@ -449,11 +453,12 @@ async fn declare_services(
     let mut last_root_error = None;
     let mut last_rpc_error = None;
     let mut last_task_queue_error = None;
+    let mut last_source_error = None;
     let mut cached_root_conflicts: Option<(u64, Vec<String>)> = None;
     loop {
         // Report raw local observations; the server joins them against its
         // per-stack config to decide what this node hosts.
-        let mut containers = match get_running_docker_containers().await {
+        let (mut containers, ids) = match get_running_docker_containers().await {
             Ok(containers) => {
                 last_docker_error = None;
                 containers
@@ -545,37 +550,38 @@ async fn declare_services(
                 vec!["10.0.0.0/8".to_string()]
             }
         };
-        // One Listener per distinct listening process, keyed by exe path.
-        // Enumeration errors remain fatal so the supervisor recovers the client.
-        let mut paths: Vec<_> =
-            tokio::task::spawn_blocking(|| listeners::get_all().map_err(|e| e.to_string()))
-                .await
-                .handle_err(location!())?
-                .handle_err(location!())?
-                .into_iter()
-                .map(|listener| listener.process.path)
-                .collect();
-        paths.sort_unstable();
-        paths.dedup();
+        let cache = bridge_cache.clone();
+        let (reader, processes) = tokio::task::spawn_blocking(move || {
+            let roots = inventory::container_roots(&cache, ids);
+            let result = inventory.snapshot(&roots);
+            (inventory, result)
+        })
+        .await
+        .handle_err(location!())?;
+        inventory = reader;
         if bridge_cache.conflict_revision() != conflict_revision {
             cached_root_conflicts = None;
             continue;
         }
         let report = ServiceReport {
             containers,
-            listeners: paths.into_iter().map(|path| Listener { path }).collect(),
+            processes: processes.handle_err(location!())?,
             conflicting_cidrs,
         };
 
-        routine_log!("Reporting to gRPC server: {report:?}");
-        let num_services = (report.containers.len() + report.listeners.len()) as u32;
+        let num_services = (report.containers.len() + report.processes.len()) as u32;
 
         // canonical snapshot for change detection (order-independent)
         let mut snapshot: Vec<String> = report
             .containers
             .iter()
             .map(|c| format!("c:{}|{}", c.match_key, c.real_name))
-            .chain(report.listeners.iter().map(|l| format!("l:{}", l.path)))
+            .chain(
+                report
+                    .processes
+                    .iter()
+                    .map(|l| format!("p:{:?}|{}", l.container, l.path)),
+            )
             .collect();
         snapshot.sort_unstable();
 
@@ -636,12 +642,30 @@ async fn declare_services(
                         });
                     }
                 }
-                if let Err(error) = task_queues
+                if let Err(error) = source_queues
                     .reconcile(
-                        &bridge_cache,
-                        &response.local_encrypted_egress_containers,
-                        &trigger_owners,
+                        &mut inventory,
+                        response.sources,
+                        &response.process_containers,
+                        response.process_egress,
+                        &mut trigger_owners,
                     )
+                    .await
+                {
+                    report_services_list_failure(
+                        &grpc_server,
+                        &mut last_source_error,
+                        format!("Process source interception: {error}"),
+                        num_services,
+                    )
+                    .await;
+                } else {
+                    last_source_error = None;
+                }
+                let mut local = response.local_encrypted_egress_containers;
+                local.retain(|name| !response.process_containers.contains(name));
+                if let Err(error) = task_queues
+                    .reconcile(&bridge_cache, &local, &trigger_owners)
                     .await
                 {
                     report_services_list_failure(
@@ -734,12 +758,14 @@ async fn wait_for_declaration_refresh(docker_changed: &Notify) -> bool {
 }
 
 /// Report running and paused containers, using Swarm labels when present.
-async fn get_running_docker_containers() -> Result<Vec<Container>, String> {
+type DockerReport = (Vec<Container>, HashMap<String, String>);
+async fn get_running_docker_containers() -> Result<DockerReport, String> {
     let output = docker::run(
         &[
             "ps",
+            "--no-trunc",
             "--format",
-            "{{.Names}}\t{{.Label \"com.docker.swarm.service.name\"}}\t{{.State}}",
+            "{{.Names}}\t{{.Label \"com.docker.swarm.service.name\"}}\t{{.State}}\t{{.ID}}",
         ],
         "docker ps for service discovery",
     )
@@ -749,8 +775,9 @@ async fn get_running_docker_containers() -> Result<Vec<Container>, String> {
     )))
 }
 
-fn parse_container_report(output: &str) -> Vec<Container> {
-    output
+fn parse_container_report(output: &str) -> DockerReport {
+    let mut ids = HashMap::new();
+    let containers = output
         .lines()
         .filter_map(|line| {
             let mut parts = line.split('\t');
@@ -760,6 +787,7 @@ fn parse_container_report(output: &str) -> Vec<Container> {
             }
             let label = parts.next()?.trim();
             let state = parts.next()?.trim();
+            ids.insert(parts.next()?.trim().to_owned(), real_name.to_owned());
             Some(Container {
                 match_key: if label.is_empty() { real_name } else { label }.to_string(),
                 real_name: real_name.to_string(),
@@ -767,7 +795,8 @@ fn parse_container_report(output: &str) -> Vec<Container> {
                 conflicting_cidrs: Vec::new(),
             })
         })
-        .collect()
+        .collect();
+    (containers, ids)
 }
 
 // fn redirect_stdout_stderr_to_file()
@@ -821,8 +850,9 @@ mod container_report_tests {
 
     #[test]
     fn reports_pause_state_for_standalone_and_swarm() {
-        let report =
-            super::parse_container_report("web\t\trunning\nworker.1.x\tstack_worker\tpaused\n");
+        let (report, _) = super::parse_container_report(
+            "web\t\trunning\ta\nworker.1.x\tstack_worker\tpaused\tb\n",
+        );
         assert_eq!(report.len(), 2);
         assert_eq!(report[0].match_key, "web");
         assert!(!report[0].paused);

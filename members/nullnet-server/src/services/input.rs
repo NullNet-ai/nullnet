@@ -244,6 +244,7 @@ fn build_match_entries(services: &[ServiceToml]) -> Result<Vec<MatchEntry>, Erro
             host_ip,
         });
     }
+    super::sources::check_selectors(&entries).handle_err(location!())?;
     Ok(entries)
 }
 
@@ -288,6 +289,7 @@ impl ServicesToml {
             routes.insert(stack_name.clone(), route_entries);
             stacks.insert(stack_name, services);
         }
+        super::sources::check_selectors(index.values().flatten()).handle_err(location!())?;
         Ok((stacks, index, routes))
     }
 
@@ -993,8 +995,7 @@ pub(crate) struct ServiceToml {
     /// (`com.docker.swarm.service.name`) or, in standalone mode, the container
     /// name. A running container whose label equals this registers a replica.
     docker_container: Option<String>,
-    /// Host-match key for a non-Docker service: the listening process's exe path
-    /// (`/proc/<pid>/exe`). A listener with this path registers a replica.
+    /// Executable path on the host or inside the selected container.
     process_path: Option<String>,
     /// Optional node IPv4 address, as seen by the control channel.
     host_ip: Option<String>,

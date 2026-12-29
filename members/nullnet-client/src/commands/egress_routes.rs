@@ -118,11 +118,63 @@ pub(crate) async fn clear_task(handle: &Handle, unicast_only: bool) -> io::Resul
 }
 
 pub(crate) async fn task_rule(handle: &Handle, mark: u32, add: bool) -> io::Result<()> {
+    marked_rule(handle, mark, TASK_TABLE, add).await
+}
+
+pub(crate) async fn clear_process_routes(handle: &Handle) -> io::Result<()> {
+    for rule in rules(handle).await? {
+        for attr in &rule.attributes {
+            if let RuleAttribute::FwMark(mark) = attr
+                && mark & 0xff000000 == 0x2c000000
+                && rule.attributes.contains(&RuleAttribute::Table(*mark))
+                && rule.attributes.contains(&RuleAttribute::Protocol(PROTOCOL))
+                && rule.attributes.contains(&RuleAttribute::Priority(PRIORITY))
+            {
+                marked_rule(handle, *mark, *mark, false).await?;
+            }
+        }
+    }
+    flush_routes(handle, |table, route| {
+        table & 0xff000000 == 0x2c000000 && route.header.protocol == PROTOCOL
+    })
+    .await
+}
+
+pub(crate) async fn process_route(
+    handle: &Handle,
+    mark: u32,
+    target: Option<(&str, Ipv4Addr)>,
+) -> io::Result<()> {
+    if let Some((device, gateway)) = target {
+        let install = async {
+            marked_rule(handle, mark, mark, true).await?;
+            default_route(handle, device, gateway, mark, true).await
+        }
+        .await;
+        if install.is_ok() {
+            return Ok(());
+        }
+        remove_process_route(handle, mark).await?;
+        return install;
+    }
+    remove_process_route(handle, mark).await
+}
+
+async fn remove_process_route(handle: &Handle, mark: u32) -> io::Result<()> {
+    let rule = marked_rule(handle, mark, mark, false).await;
+    let routes = flush_routes(handle, |table, route| {
+        table == mark && route.header.protocol == PROTOCOL
+    })
+    .await;
+    rule.and(routes)
+}
+
+async fn marked_rule(handle: &Handle, mark: u32, table: u32, add: bool) -> io::Result<()> {
     if add {
         let unreachable = RouteMessageBuilder::<Ipv4Addr>::new()
             .kind(RouteType::Unreachable)
             .priority(32767)
-            .table_id(TASK_TABLE)
+            .table_id(table)
             .protocol(PROTOCOL)
             .build();
         handle
@@ -133,7 +185,7 @@ pub(crate) async fn task_rule(handle: &Handle, mark: u32, add: bool) -> io::Resu
             .await
             .map_err(io::Error::other)?;
     }
-    let mut request = rule(handle, PRIORITY, TASK_TABLE).fw_mark(mark);
+    let mut request = rule(handle, PRIORITY, table).fw_mark(mark);
     let expected = request.message_mut();
     let installed = rules(handle).await?.into_iter().find(|r| {
         r.header.action == RuleAction::ToTable
@@ -384,6 +436,39 @@ mod tests {
     async fn add(handle: &Handle, id: u32, source: Ipv4Addr) {
         let gateway = Ipv4Addr::from(0x0a00_0002 + id * 8);
         install(handle, id, source, "test0", gateway).await.unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires root and network namespaces"]
+    fn process_routes_retire_on_failure_removal_and_restart() {
+        isolated(async {
+            let (connection, handle, _) = rtnetlink::new_connection().unwrap();
+            tokio::spawn(connection);
+            let before = rules(&handle).await.unwrap();
+            let routes = || {
+                std::process::Command::new("ip")
+                    .args(["-4", "route", "show", "table", "all", "proto", "242"])
+                    .output()
+                    .unwrap()
+                    .stdout
+            };
+            let mark = 0x2c000001;
+            let target = Some(("test0", Ipv4Addr::new(10, 0, 0, 2)));
+            process_route(&handle, mark, target).await.unwrap();
+            assert_ne!(rules(&handle).await.unwrap(), before);
+            assert!(!routes().is_empty());
+            process_route(&handle, mark, None).await.unwrap();
+            assert_eq!(rules(&handle).await.unwrap(), before);
+            assert!(routes().is_empty());
+            process_route(&handle, mark, target).await.unwrap();
+            clear_process_routes(&handle).await.unwrap();
+            assert_eq!(rules(&handle).await.unwrap(), before);
+            assert!(routes().is_empty());
+            let local = Some(("test0", Ipv4Addr::new(10, 0, 0, 1)));
+            assert!(process_route(&handle, mark, local).await.is_err());
+            assert_eq!(rules(&handle).await.unwrap(), before);
+            assert!(routes().is_empty());
+        });
     }
 
     #[test]

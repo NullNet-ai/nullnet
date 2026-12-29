@@ -82,23 +82,33 @@ pub async fn flush_container_conntrack(
         }
     }
 
-    for ip in ips {
-        let Err(error) = crate::commands::clear_source(ip).await else {
-            continue;
-        };
-        eprintln!("[egress-policy] conntrack flush {ip}: {error}");
-        let error_message = error.to_string();
-        let grpc = grpc.clone();
-        let event = AgentEvent {
-            event: Some(AgentEventKind::ConntrackFlushFailed(
-                AgentConntrackFlushFailed {
-                    ip: ip.to_string(),
-                    error_message,
-                },
-            )),
-        };
-        tokio::spawn(async move {
-            let _ = grpc.report_event(event).await;
-        });
+    for (name, ns) in cache.source_routes.prepare_egress_flush().await {
+        if let Err(error) = crate::commands::clear_process_egress(ns, None).await {
+            let label = if name.is_empty() {
+                "host processes".to_owned()
+            } else {
+                name
+            };
+            report_flush_failure(grpc, label, error);
+        }
     }
+    for ip in ips {
+        if let Err(error) = crate::commands::clear_source(ip).await {
+            report_flush_failure(grpc, ip.to_string(), error);
+        }
+    }
+}
+
+fn report_flush_failure(grpc: &NullnetGrpcInterface, ip: String, error: std::io::Error) {
+    eprintln!("[egress-policy] conntrack flush {ip}: {error}");
+    let error_message = error.to_string();
+    let grpc = grpc.clone();
+    let event = AgentEvent {
+        event: Some(AgentEventKind::ConntrackFlushFailed(
+            AgentConntrackFlushFailed { ip, error_message },
+        )),
+    };
+    tokio::spawn(async move {
+        let _ = grpc.report_event(event).await;
+    });
 }

@@ -197,6 +197,23 @@ pub(crate) async fn dump_flows() -> io::Result<Vec<Flow>> {
     .await
 }
 
+pub(crate) async fn marked_flows(ns: Arc<EndpointNamespace>) -> io::Result<Vec<(u32, Flow)>> {
+    super::native_netlink::blocking(move || {
+        let mut flows = Vec::new();
+        let mut sockets = EndpointIo::open(Some(&ns.file))?;
+        sockets
+            .conntrack
+            .visit(CT_GET, REQUEST | 0x300, &IPV4, |entry| {
+                if let Some(flow) = crate::conntrack::marked_flow(conntrack_body(entry)?) {
+                    flows.push(flow);
+                }
+                Ok(())
+            })?;
+        Ok(flows)
+    })
+    .await
+}
+
 fn conntrack_body(entry: &[u8]) -> io::Result<&[u8]> {
     entry
         .get(4..)
@@ -236,10 +253,36 @@ fn delete_entry(socket: &mut NativeSocket, body: &[u8]) -> io::Result<()> {
 }
 
 pub(crate) async fn clear_source(source: Ipv4Addr) -> io::Result<()> {
+    clear_flows_in(None, move |body| {
+        crate::conntrack::original_source(body) == Some(source)
+    })
+    .await
+}
+
+pub(crate) async fn clear_process_egress(
+    ns: Arc<EndpointNamespace>,
+    mark: Option<u32>,
+) -> io::Result<()> {
+    clear_flows_in(Some(ns), move |body| {
+        crate::conntrack::marked_flow(body).is_some_and(|(actual, _)| {
+            actual & 0xff000000 == 0x2c000000 && mark.is_none_or(|m| m == actual)
+        })
+    })
+    .await
+}
+
+async fn clear_flows_in(
+    ns: Option<Arc<EndpointNamespace>>,
+    select: impl Fn(&[u8]) -> bool + Send + 'static,
+) -> io::Result<()> {
     super::native_netlink::blocking(move || {
-        clear_matching(&mut conntrack_socket()?, |entry| {
+        let mut socket = match ns {
+            Some(ns) => EndpointIo::open(Some(&ns.file))?.conntrack,
+            None => conntrack_socket()?,
+        };
+        clear_matching(&mut socket, |entry| {
             let body = conntrack_body(entry)?;
-            if crate::conntrack::original_source(body) != Some(source) {
+            if !select(body) {
                 return Ok(None);
             }
             deletion(entry, &attrs(body)?).map(Some)

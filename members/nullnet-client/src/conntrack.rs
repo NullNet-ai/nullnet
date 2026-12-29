@@ -15,11 +15,8 @@ use crate::commands::egress::is_internal_dst;
 use crate::nfqueue::egress_listener::{PendingDsts, mark_dst_liveness, new_pending_dsts};
 use crate::nfqueue::parse::{Flow, IPPROTO_TCP, IPPROTO_UDP};
 use crate::nfqueue::{TriggerOwners, service_for, watched_ports};
-#[cfg(test)]
 use netlink_sys::Socket;
-use netlink_sys::{
-    AsyncSocket, AsyncSocketExt, SocketAddr, TokioSocket, protocols::NETLINK_NETFILTER,
-};
+use netlink_sys::{AsyncSocketExt, SocketAddr, TokioSocket, protocols::NETLINK_NETFILTER};
 use nullnet_grpc_lib::NullnetGrpcInterface;
 use nullnet_grpc_lib::nullnet_grpc::{
     AgentConntrackSubscribeFailed, AgentEvent, agent_event::Event as AgentEventKind,
@@ -124,6 +121,23 @@ pub(crate) fn parse_orig_tuple(body: &[u8]) -> Option<Flow> {
 /// several messages back to back.
 pub fn parse_destroy_batch(buf: &[u8]) -> Vec<Flow> {
     let mut out = Vec::new();
+    visit_batch(buf, |kind, body| {
+        if kind == IPCTNL_MSG_CT_DELETE
+            && let Some(flow) = parse_orig_tuple(body)
+        {
+            out.push(flow);
+        }
+    });
+    out
+}
+
+pub(crate) fn marked_flow(body: &[u8]) -> Option<(u32, Flow)> {
+    const CTA_MARK: u16 = 8;
+    let mark = u32::from_be_bytes(find(body, CTA_MARK)?.try_into().ok()?);
+    Some((mark, parse_orig_tuple(body)?))
+}
+
+pub(crate) fn visit_batch(buf: &[u8], mut visit: impl FnMut(u16, &[u8])) {
     let mut off = 0usize;
     while off + NLMSG_HDR_LEN <= buf.len() {
         let len = u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
@@ -131,17 +145,12 @@ pub fn parse_destroy_batch(buf: &[u8]) -> Vec<Flow> {
         if len < NLMSG_HDR_LEN || off + len > buf.len() {
             break;
         }
-        if ty & 0xff == IPCTNL_MSG_CT_DELETE {
-            let body_start = off + NLMSG_HDR_LEN + NFGENMSG_LEN;
-            if body_start <= off + len
-                && let Some(flow) = parse_orig_tuple(&buf[body_start..off + len])
-            {
-                out.push(flow);
-            }
+        let body_start = off + NLMSG_HDR_LEN + NFGENMSG_LEN;
+        if body_start <= off + len && ty >> 8 == 1 {
+            visit(ty & 0xff, &buf[body_start..off + len]);
         }
         off += nla_align(len);
     }
-    out
 }
 
 /// Receive buffer for the event socket. Bigger means fewer drops under churn;
@@ -151,6 +160,10 @@ const RX_BUF_BYTES: usize = 1 << 21;
 /// Blocking twin of [`destroy_socket_async`], used by the live tests.
 #[cfg(test)]
 pub fn destroy_socket(rx_buf_bytes: usize) -> std::io::Result<Socket> {
+    event_socket(rx_buf_bytes)
+}
+
+fn event_socket(rx_buf_bytes: usize) -> std::io::Result<Socket> {
     let mut socket = Socket::new(NETLINK_NETFILTER)?;
     socket.bind(&SocketAddr::new(0, 0))?;
     let _ = socket.set_rx_buf_sz(rx_buf_bytes);
@@ -164,12 +177,29 @@ pub fn destroy_socket(rx_buf_bytes: usize) -> std::io::Result<Socket> {
 /// drops events either way, and we want to be told, because the cheapest correct
 /// response is an immediate reconcile rather than waiting for the periodic one.
 fn destroy_socket_async() -> std::io::Result<TokioSocket> {
-    let mut socket = TokioSocket::new(NETLINK_NETFILTER)?;
-    let inner = socket.socket_mut();
-    inner.bind(&SocketAddr::new(0, 0))?;
-    let _ = inner.set_rx_buf_sz(RX_BUF_BYTES);
-    inner.add_membership(libc::NFNLGRP_CONNTRACK_DESTROY as u32)?;
-    Ok(socket)
+    into_async(event_socket(RX_BUF_BYTES)?)
+}
+
+fn into_async(socket: Socket) -> std::io::Result<TokioSocket> {
+    use std::os::fd::{FromRawFd, IntoRawFd};
+    socket.set_non_blocking(true)?;
+    Ok(unsafe { TokioSocket::from_raw_fd(socket.into_raw_fd()) })
+}
+
+pub(crate) fn source_events(ns: &std::fs::File) -> std::io::Result<TokioSocket> {
+    use std::os::fd::AsRawFd;
+    let ns = ns.try_clone()?;
+    let socket = std::thread::spawn(move || {
+        if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let socket = event_socket(RX_BUF_BYTES)?;
+        socket.add_membership(libc::NFNLGRP_CONNTRACK_NEW as u32)?;
+        Ok(socket)
+    })
+    .join()
+    .map_err(|_| std::io::Error::other("source event thread panicked"))??;
+    into_async(socket)
 }
 
 /// Tell the server an initiator's open-connection count crossed 0<->1.
@@ -178,7 +208,11 @@ fn destroy_socket_async() -> std::io::Result<TokioSocket> {
 /// blocking the event loop on the control channel would stall every other
 /// container's events behind one slow RPC.
 pub async fn report_liveness(grpc: &NullnetGrpcInterface, container: String, active: bool) {
-    if let Err(e) = grpc.egress_liveness(container.clone(), active).await {
+    let (docker, service) = crate::nfqueue::source::split(&container);
+    if let Err(e) = grpc
+        .egress_liveness(service.into(), docker.into(), active)
+        .await
+    {
         eprintln!("[conntrack] egress_liveness({container}, active={active}) failed: {e}");
     }
 }
@@ -466,23 +500,31 @@ impl<K: Eq + std::hash::Hash + Clone> OpenFlows<K> {
     /// any suppression: we know something real again.
     pub fn insert(&mut self, owner: K, flow: Flow) -> Change<K> {
         self.changed(&owner);
-        self.suppressed.remove(&owner);
+        let flushed = self.suppressed.remove(&owner).is_some();
         let by_dst = self.per_owner.entry(owner.clone()).or_default();
+        let mut dsts = Vec::new();
+        if flushed {
+            by_dst.retain(|dst, set| {
+                if set.is_empty() && *dst != flow.dst_ip {
+                    dsts.push((*dst, false));
+                }
+                !set.is_empty()
+            });
+        }
         let owner_was_empty = by_dst.is_empty();
         let set = by_dst.entry(flow.dst_ip).or_default();
         let dst_was_empty = set.is_empty();
-        if !set.insert(flow) {
+        if !set.insert(flow) && dsts.is_empty() {
             return Change::none();
         }
         self.owner_of.insert(flow, owner.clone());
+        if dst_was_empty {
+            dsts.push((flow.dst_ip, true));
+        }
         Change {
             owner_key: Some(owner.clone()),
             owner: owner_was_empty.then(|| Transition::Active(owner)),
-            dsts: if dst_was_empty {
-                vec![(flow.dst_ip, true)]
-            } else {
-                Vec::new()
-            },
+            dsts,
         }
     }
 
@@ -494,12 +536,17 @@ impl<K: Eq + std::hash::Hash + Clone> OpenFlows<K> {
             return Change::none();
         };
         self.changed(&owner);
+        let suppressed = self.is_suppressed(&owner);
         let Some(by_dst) = self.per_owner.get_mut(&owner) else {
             return Change::none();
         };
         let mut dst_idle = false;
         if let Some(set) = by_dst.get_mut(&flow.dst_ip) {
             set.remove(flow);
+            // Keep the destination until a trusted snapshot can report its close.
+            if suppressed {
+                return Change::none();
+            }
             if set.is_empty() {
                 by_dst.remove(&flow.dst_ip);
                 dst_idle = true;
@@ -508,11 +555,6 @@ impl<K: Eq + std::hash::Hash + Clone> OpenFlows<K> {
         let owner_idle = by_dst.is_empty();
         if owner_idle {
             self.per_owner.remove(&owner);
-        }
-        // A suppressed owner's emptiness is our own doing, not a real close —
-        // at either grain.
-        if self.is_suppressed(&owner) {
-            return Change::none();
         }
         Change {
             owner_key: Some(owner.clone()),
@@ -576,6 +618,14 @@ impl<K: Eq + std::hash::Hash + Clone> OpenFlows<K> {
             by_dst.entry(f.dst_ip).or_default().insert(f);
         }
         let now_empty = by_dst.is_empty();
+        if now_empty && self.is_suppressed(&owner) {
+            if was_active {
+                by_dst.extend(old_dsts.into_iter().map(|dst| (dst, FlowSet::new())));
+                self.per_owner.insert(owner, by_dst);
+            }
+            return Change::none();
+        }
+        self.suppressed.remove(&owner);
         // Both directions: a destination the dump reveals we missed needs its
         // session opened just as much as a vanished one needs closing.
         let mut dsts: Vec<(Ipv4Addr, bool)> = by_dst
@@ -585,37 +635,27 @@ impl<K: Eq + std::hash::Hash + Clone> OpenFlows<K> {
             .collect();
         if !now_empty {
             self.per_owner.insert(owner.clone(), by_dst);
-            // A non-empty dump is first-hand evidence again.
-            self.suppressed.remove(&owner);
         }
         // Report only a real 1->0. An owner that was already empty has nothing
         // to transition from, and reporting it would send one pointless RPC per
         // container per pass — every container on the host, forever.
-        //
-        // An empty dump during suppression is expected — we emptied the table
-        // ourselves — so that must not be reported either. Same for the
-        // destinations it took with it.
-        let suppressed = self.is_suppressed(&owner);
-        if !suppressed {
-            let gone = old_dsts
-                .iter()
-                .filter(|d| {
-                    !self
-                        .per_owner
-                        .get(&owner)
-                        .is_some_and(|m| m.contains_key(d))
-                })
-                .map(|d| (*d, false));
-            dsts.extend(gone);
-        }
+        let gone = old_dsts
+            .iter()
+            .filter(|d| {
+                !self
+                    .per_owner
+                    .get(&owner)
+                    .is_some_and(|m| m.contains_key(d))
+            })
+            .map(|d| (*d, false));
+        dsts.extend(gone);
         Change {
             owner_key: Some(owner.clone()),
-            owner: (was_active && now_empty && !suppressed).then_some(Transition::Idle(owner)),
+            owner: (was_active && now_empty).then_some(Transition::Idle(owner)),
             dsts,
         }
     }
 
-    #[cfg(test)]
     pub fn is_active(&self, owner: &K) -> bool {
         self.per_owner.contains_key(owner)
     }
@@ -771,6 +811,41 @@ mod tests {
             change.dsts.is_empty(),
             "nor may its destinations be read as finished"
         );
+    }
+
+    #[test]
+    fn idle_after_policy_flush_is_reported_once() {
+        for destroy_received in [false, true] {
+            let mut flows = OpenFlows::new();
+            let f = flow(1000, [198, 18, 255, 241], 18080);
+            flows.insert("billing", f);
+            flows.suppress_for("billing", Duration::from_secs(120));
+            if destroy_received {
+                assert_eq!(flows.remove(&f), Change::none());
+            }
+            assert_eq!(flows.reconcile("billing", []), Change::none());
+            assert_eq!(flows.flow_count(&"billing"), 0);
+            flows.suppress_for("billing", Duration::ZERO);
+            let change = flows.reconcile("billing", []);
+            assert_eq!(change.owner, Some(Transition::Idle("billing")));
+            assert_eq!(change.dsts, vec![(f.dst_ip, false)]);
+            assert_eq!(flows.reconcile("billing", []).owner, None);
+        }
+    }
+
+    #[test]
+    fn resumed_traffic_retires_only_other_flushed_destinations() {
+        let mut flows = OpenFlows::new();
+        let a = flow(1000, [192, 0, 2, 1], 443);
+        let b = flow(1001, [192, 0, 2, 2], 443);
+        flows.insert("app", a);
+        flows.insert("app", b);
+        flows.suppress_for("app", Duration::from_secs(120));
+        flows.remove(&a);
+        flows.remove(&b);
+        let change = flows.insert("app", b);
+        assert_eq!(change.dsts, vec![(a.dst_ip, false), (b.dst_ip, true)]);
+        assert_eq!(flows.remove(&b).owner, Some(Transition::Idle("app")));
     }
 
     /// Suppression is bounded: once the window lapses, emptiness is trusted
@@ -1051,7 +1126,7 @@ mod tests {
 }
 
 /// How often to re-dump conntrack and correct drift from dropped events.
-const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Reconcile one owner's union from the shared snapshot; newer events win.
 async fn reconcile_container(

@@ -8,7 +8,7 @@ use crate::egress_state::{EgressRecord, EgressState};
 use crate::host_mappings::{
     HOSTS_MARKER, HostMappingsState, edit_container_hosts, hosts_file_lock, write_hosts_file,
 };
-use crate::nfqueue::BridgeIpCache;
+use crate::nfqueue::{BridgeIpCache, source::Target};
 use crate::triggers::TriggersState;
 use ipnetwork::Ipv4Network;
 use nullnet_grpc_lib::NullnetGrpcInterface;
@@ -179,6 +179,7 @@ pub(crate) async fn control_channel(
                 lifecycle.spawn(vxlan_teardown.vxlan_id, async move {
                     handle_vxlan_teardown(
                         vxlan_teardown,
+                        egress_gateway,
                         rtnetlink_handle,
                         triggers_state,
                         outbound,
@@ -368,6 +369,13 @@ async fn handle_vxlan_setup(
     // setup VXLAN on this machine (optionally attaching a Docker container)
     #[cfg(debug_assertions)]
     let init_t = std::time::Instant::now();
+    let source_container = message.docker_container.as_deref().unwrap_or("");
+    let service = message.source_service.as_deref().unwrap_or("");
+    let source_key = crate::nfqueue::source::key(source_container, service);
+    let process_egress = egress_steer
+        && !triggers_state
+            .peek_container_ip(&source_key, crate::triggers::EGRESS_TRIGGER_PORT)
+            .is_unspecified();
     let vxlan_params = crate::commands::vxlan::VxlanSetupParams {
         vxlan_id,
         ns_name: ns_name.clone(),
@@ -380,7 +388,7 @@ async fn handle_vxlan_setup(
         dstport,
         // A colocated encrypted gateway receives the original task packet over the encrypted edge.
         // Other egress routes are selected when the Docker packet reaches the host.
-        docker_container: if egress_steer && local_ip != remote_ip {
+        docker_container: if egress_steer && !process_egress && local_ip != remote_ip {
             None
         } else {
             message.docker_container.clone()
@@ -432,88 +440,143 @@ async fn handle_vxlan_setup(
         let snat_src = br_net.ip();
         let local_gateway = local_ip == remote_ip;
         let container_ip = egress_source(&triggers_state, message.docker_container.as_deref());
-        match (proxy_gw, container_ip) {
-            (Some(gw), Some(cip)) => {
-                let installed = if local_gateway {
-                    let container = message
-                        .docker_container
-                        .as_deref()
-                        .ok_or("Missing egress task")
-                        .handle_err(location!())?;
-                    let ns = bridge_cache
-                        .namespace(container)
-                        .await
-                        .handle_err(location!())?;
-                    match bridge_cache
-                        .task_routes
-                        .install(container, &ns, &format!("{ns_name}-in"), gw)
-                        .await
-                    {
-                        Ok(()) => {
-                            bridge_cache.expect_encrypted_egress(container, &ns_name, ns_net.ip());
-                            true
-                        }
-                        Err(e) => {
-                            eprintln!("Task egress route: {e}");
-                            false
-                        }
-                    }
-                } else {
-                    egress::install_steer(&rtnetlink_handle, vxlan_id, &br_name, gw, snat_src, cip)
-                        .await
-                };
-                if !local_gateway {
-                    egress_state.record(
-                        vxlan_id,
-                        EgressRecord::Steer {
-                            br_name: br_name.clone(),
-                            snat_src,
-                            container_ip: cip,
+        if process_egress {
+            let result = if let Some(gw) = proxy_gw {
+                bridge_cache
+                    .source_routes
+                    .install(
+                        &triggers_state,
+                        source_container,
+                        service,
+                        0,
+                        Target {
+                            id: vxlan_id,
+                            ip: gw,
+                            local_output: local_gateway && message.docker_container.is_none(),
                         },
-                    );
-                }
-                if installed {
-                    // Record local steering; NetReady releases packets only
-                    // after the gateway also acknowledges setup.
-                    if let Some(container) = message.docker_container.as_deref() {
-                        triggers_state.mark_prepared(
-                            container,
-                            crate::triggers::EGRESS_TRIGGER_PORT,
-                            vxlan_id,
-                            gw,
-                            cip,
-                        );
-                    }
-                } else {
-                    // Mirrors the DNAT path below: without steering the held
-                    // packet is never woken and drops at ACTIVE_TIMEOUT.
-                    fire_event(
-                        &grpc,
-                        AgentEventKind::EgressSteerInstallFailed(AgentEgressSteerInstallFailed {
-                            vxlan_id,
-                            docker_container: message.docker_container.clone(),
-                            error_message: "steer rules failed to install".to_string(),
-                        }),
-                    );
-                    return Err("egress steering installation failed").handle_err(location!());
-                }
-            }
-            _ => {
-                eprintln!(
-                    "[vxlan_setup] egress steer missing gateway/container_ip \
-                     (gw={proxy_gw:?}, cip={container_ip:?}); steering not installed"
-                );
+                    )
+                    .await
+            } else {
+                Ok(false)
+            };
+            let result = if matches!(result, Ok(true))
+                && local_gateway
+                && message.docker_container.is_some()
+                && !bridge_cache.bind_process_egress(&ns_name, ns_net.ip(), source_key.clone())
+            {
+                Err(std::io::Error::other("missing process egress overlay"))
+            } else {
+                result
+            };
+            if !matches!(result, Ok(true)) {
+                let error = format!("process egress setup failed: {result:?}");
                 fire_event(
                     &grpc,
                     AgentEventKind::EgressSteerInstallFailed(AgentEgressSteerInstallFailed {
                         vxlan_id,
                         docker_container: message.docker_container.clone(),
-                        error_message: format!(
-                            "missing gateway/container_ip (gw={proxy_gw:?}, cip={container_ip:?})"
-                        ),
+                        error_message: error.clone(),
                     }),
                 );
-                return Err("egress steering has no gateway or source").handle_err(location!());
+                return Err(error).handle_err(location!());
+            }
+        } else {
+            match (proxy_gw, container_ip) {
+                (Some(gw), Some(cip)) => {
+                    let installed = if local_gateway {
+                        let container = message
+                            .docker_container
+                            .as_deref()
+                            .ok_or("Missing egress task")
+                            .handle_err(location!())?;
+                        let ns = bridge_cache
+                            .namespace(container)
+                            .await
+                            .handle_err(location!())?;
+                        match bridge_cache
+                            .task_routes
+                            .install(container, &ns, &format!("{ns_name}-in"), gw)
+                            .await
+                        {
+                            Ok(()) => {
+                                bridge_cache.expect_encrypted_egress(
+                                    container,
+                                    &ns_name,
+                                    ns_net.ip(),
+                                );
+                                true
+                            }
+                            Err(e) => {
+                                eprintln!("Task egress route: {e}");
+                                false
+                            }
+                        }
+                    } else {
+                        egress::install_steer(
+                            &rtnetlink_handle,
+                            vxlan_id,
+                            &br_name,
+                            gw,
+                            snat_src,
+                            cip,
+                        )
+                        .await
+                    };
+                    if !local_gateway {
+                        egress_state.record(
+                            vxlan_id,
+                            EgressRecord::Steer {
+                                br_name: br_name.clone(),
+                                snat_src,
+                                container_ip: cip,
+                            },
+                        );
+                    }
+                    if installed {
+                        // Record local steering; NetReady releases packets only
+                        // after the gateway also acknowledges setup.
+                        if let Some(container) = message.docker_container.as_deref() {
+                            triggers_state.mark_prepared(
+                                container,
+                                crate::triggers::EGRESS_TRIGGER_PORT,
+                                vxlan_id,
+                                gw,
+                                cip,
+                            );
+                        }
+                    } else {
+                        // Mirrors the DNAT path below: without steering the held
+                        // packet is never woken and drops at ACTIVE_TIMEOUT.
+                        fire_event(
+                            &grpc,
+                            AgentEventKind::EgressSteerInstallFailed(
+                                AgentEgressSteerInstallFailed {
+                                    vxlan_id,
+                                    docker_container: message.docker_container.clone(),
+                                    error_message: "steer rules failed to install".to_string(),
+                                },
+                            ),
+                        );
+                        return Err("egress steering installation failed").handle_err(location!());
+                    }
+                }
+                _ => {
+                    eprintln!(
+                        "[vxlan_setup] egress steer missing gateway/container_ip \
+                     (gw={proxy_gw:?}, cip={container_ip:?}); steering not installed"
+                    );
+                    fire_event(
+                        &grpc,
+                        AgentEventKind::EgressSteerInstallFailed(AgentEgressSteerInstallFailed {
+                            vxlan_id,
+                            docker_container: message.docker_container.clone(),
+                            error_message: format!(
+                                "missing gateway/container_ip (gw={proxy_gw:?}, cip={container_ip:?})"
+                            ),
+                        }),
+                    );
+                    return Err("egress steering has no gateway or source").handle_err(location!());
+                }
             }
         }
     } else if egress_intercept {
@@ -560,16 +623,50 @@ async fn handle_vxlan_setup(
             && let Ok(overlay_ip) = host_mapping.ip.parse::<Ipv4Addr>()
         {
             let container_key = message.docker_container.as_deref().unwrap_or("");
-            if !dnat::install(
-                &triggers_state,
-                &sets,
-                container_key,
-                dnat_port,
-                vxlan_id,
-                overlay_ip,
-            )
-            .await
+            let service = message
+                .source_service
+                .as_deref()
+                .ok_or("missing backend service")
+                .handle_err(location!())?;
+            let installed = match bridge_cache
+                .source_routes
+                .install(
+                    &triggers_state,
+                    container_key,
+                    service,
+                    dnat_port,
+                    Target {
+                        id: vxlan_id,
+                        ip: overlay_ip,
+                        local_output: false,
+                    },
+                )
+                .await
             {
+                Ok(true) => true,
+                Ok(false)
+                    if !container_key.is_empty()
+                        && !triggers_state
+                            .peek_container_ip(container_key, dnat_port)
+                            .is_unspecified() =>
+                {
+                    dnat::install(
+                        &triggers_state,
+                        &sets,
+                        container_key,
+                        dnat_port,
+                        vxlan_id,
+                        overlay_ip,
+                    )
+                    .await
+                }
+                Ok(false) => false,
+                Err(error) => {
+                    eprintln!("backend output setup failed: {error}");
+                    false
+                }
+            };
+            if !installed {
                 fire_event(
                     &grpc,
                     AgentEventKind::DnatInstallFailed(AgentDnatInstallFailed {
@@ -626,6 +723,7 @@ async fn handle_vxlan_setup(
 #[allow(clippy::too_many_arguments)]
 async fn handle_vxlan_teardown(
     message: VxlanTeardown,
+    egress_gateway: bool,
     rtnetlink_handle: RtNetLinkHandle,
     triggers_state: Arc<TriggersState>,
     outbound: Sender<MsgId>,
@@ -638,8 +736,16 @@ async fn handle_vxlan_teardown(
 ) {
     let ack_id = message.msg_id.clone();
     let group_cleanup_ok = if message.group {
-        match crate::commands::policy::retire(&message.ns_name, &bridge_cache).await {
-            Ok(_) => true,
+        let result = async {
+            crate::commands::policy::retire(&message.ns_name, &bridge_cache).await?;
+            if !egress_gateway {
+                crate::commands::policy::retire_idle_host().await?;
+            }
+            Ok::<_, String>(())
+        }
+        .await;
+        match result {
+            Ok(()) => true,
             Err(error) => {
                 eprintln!("Group revocation failed: {error}");
                 false
@@ -674,14 +780,27 @@ async fn handle_vxlan_teardown(
     // drop this peer's firewall allowance (refcounted; only removed if unused)
     firewall_peers.remove(NetId(message.vxlan_id));
 
-    // Port zero denotes egress steering, already removed via EgressState.
+    // Process routes also own port zero (egress) in the originating namespace.
+    let mut retry_source = None;
     if !message.group
         && let Some((container, port, overlay_ip, container_ip)) =
             triggers_state.remove_by_vxlan(message.vxlan_id)
-        && port != crate::triggers::EGRESS_TRIGGER_PORT
-        && !dnat::remove(&sets, &container, port, overlay_ip, container_ip).await
+        && (port != crate::triggers::EGRESS_TRIGGER_PORT || container.starts_with('/'))
+        && !(if container.starts_with('/') {
+            bridge_cache
+                .source_routes
+                .remove(&container, message.vxlan_id)
+                .await
+                .is_ok()
+        } else {
+            dnat::remove(&sets, &container, port, overlay_ip, container_ip).await
+        })
     {
-        local_cleanup_ok = false;
+        if container.starts_with('/') {
+            retry_source = Some(container);
+        } else {
+            local_cleanup_ok = false;
+        }
         fire_event(
             &grpc,
             AgentEventKind::DnatRemovalFailed(AgentDnatRemovalFailed {
@@ -729,6 +848,13 @@ async fn handle_vxlan_teardown(
         );
         if let Err(e) = &teardown_result {
             eprintln!("[vxlan_teardown] {}", e.to_str());
+        }
+    }
+
+    if let Some(key) = retry_source {
+        tokio::select! {
+            () = bridge_cache.source_routes.retry_remove(&key, net_id) => {}
+            () = outbound.closed() => return,
         }
     }
 
@@ -1056,6 +1182,7 @@ mod failure_tests {
                 dstport: u32::from(crate::DEFAULT_VXLAN_DSTPORT),
                 ..Default::default()
             },
+            false,
             RtNetLinkHandle::disconnected(),
             Arc::default(),
             outbound,

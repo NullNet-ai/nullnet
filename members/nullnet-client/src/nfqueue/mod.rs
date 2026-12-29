@@ -3,6 +3,7 @@ pub mod egress_listener;
 mod listener;
 pub(crate) mod parse;
 mod recv_loop;
+pub(crate) mod source;
 pub(crate) mod task_egress;
 
 pub use cache::BridgeIpCache;
@@ -18,6 +19,7 @@ use listener::{HANDLER_CONCURRENCY, ListenerCtx, spawn_recv_thread};
 use nullnet_grpc_lib::NullnetGrpcInterface;
 use nullnet_grpc_lib::nullnet_grpc::AgentEvent;
 use std::collections::HashSet;
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -27,6 +29,15 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 static EVENT_TASKS: Semaphore = Semaphore::const_new(8);
 static EVENT_OVERFLOW_REPORTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn open_queue() -> std::io::Result<nfq::Queue> {
+    let queue = nfq::Queue::open()?;
+    // nfq 0.2 opens an inheritable socket. A helper retaining it prevents rebinding.
+    if unsafe { libc::fcntl(queue.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(queue)
+}
 
 fn fire_event(grpc: &NullnetGrpcInterface, event: AgentEvent) {
     let Ok(permit) = EVENT_TASKS.try_acquire() else {
@@ -67,7 +78,7 @@ pub fn spawn_listener(
     cache: BridgeIpCache,
     verdicts: Arc<PolicyVerdicts>,
     sets: LivenessSets,
-) -> task_egress::TaskQueues {
+) -> (task_egress::TaskQueues, source::Queues) {
     // Shared with the liveness machinery, which resolves the same
     // container -> service/port ownership when an edge goes quiet.
     let trigger_owners: TriggerOwners = sets.owners.clone();
@@ -99,7 +110,7 @@ pub fn spawn_listener(
     // Backstop: netlink event sockets drop under churn, so a delta-only set
     // drifts. This repairs it; it is not the liveness signal.
     spawn_reconcile_task(sets.clone(), cache.clone(), grpc.clone());
-    let queues = spawn_egress_recv_thread(
+    let (queues, egress) = spawn_egress_recv_thread(
         grpc.clone(),
         cache.clone(),
         triggers_state.clone(),
@@ -116,8 +127,8 @@ pub fn spawn_listener(
         semaphore: Arc::new(Semaphore::new(HANDLER_CONCURRENCY)),
         open_flows: sets.triggers,
     };
-    spawn_recv_thread(ctx);
-    queues
+    spawn_recv_thread(ctx.clone());
+    (queues, source::Queues::new(ctx, egress))
 }
 
 async fn consume_config(

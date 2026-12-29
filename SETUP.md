@@ -34,6 +34,11 @@ The component instructions below also support manual installation.
   ```
 
 The setup scripts use APT to install packages and systemd to manage services.
+Client builds require Clang with a BPF target (select the binary with `BPF_CLANG`).
+Process discovery requires cgroup v2, kernel BTF and the BPF task iterator.
+Source attribution also needs BPF socket storage and fentry support for TCP and UDP
+connect and send operations and `__ip_local_out`. The client preflight verifies a
+loopback UDP send against the process inventory.
 
 Linux client kernels must load the supplied TC classifiers, including bounded BPF loops, BTF-typed spin locks and hash-of-maps policy shards. Cross-host ingress needs metadata VXLAN with VNI filtering and GBP. Gateway-local task interception needs cgroup v2, the iptables cgroup path matcher and NFQUEUE. The client also uses the iptables u32 matcher. Kernel version alone does not establish compatibility.
 
@@ -403,6 +408,9 @@ Reserve queue 240, packet mark `0x4e6e0001`, conntrack mark bit `0x40000000`,
 routing table 51441 and chain `NN_TASK_EGRESS`
 inside those task namespaces. The hook remains while the task is registered. The route
 through the encrypted interface disappears when its egress network is retired.
+Give each container matched by `process_path` its own network namespace.
+Reserve NFQUEUE 241 and packet and connection marks `0x2c000000/0xfe000000`
+for process attribution on the host and in those namespaces.
 Reserve host NFQUEUE 244 and the bpffs pin `/sys/fs/bpf/nullnet-gso-v1` for
 dedicated edge segmentation. The iptables BPF matcher selects only GSO buffers.
 The kernel preflight verifies that Linux splits them before TC encryption without a userspace verdict.
